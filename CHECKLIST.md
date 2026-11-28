@@ -67,7 +67,7 @@ Decided with Mike on 28 November: PLAN.md section 4, "Identity"; tasks in IMPLEM
 - [x] Design written into PLAN.md, IMPLEMENTATION.md and the ground rules (v0.6.4)
 - [x] I.1 Names module in core (v0.6.5; nothing uses it yet)
 - [~] I.2 Core keyed by id, with the version 1 log conversion (contracts and storage done; engine in progress)
-- [ ] I.3 SQLite and Postgres stores
+- [x] I.3 SQLite and Postgres stores (to be rerun without test shims once core loads)
 - [ ] I.4 Server and sync protocol version 2
 - [ ] I.5 CLI
 - [ ] I.6 Web app
