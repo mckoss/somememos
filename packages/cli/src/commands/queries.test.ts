@@ -217,7 +217,8 @@ describe('on a brain with imported history', () => {
       time: number;
       op: string | null;
       message: string | null;
-      paths: string[];
+      notes: string[];
+      paths: (string | null)[];
     };
     const changes = async (args: string[]) =>
       (await json<{ changes: Change[] }>(dir, ['log', ...args])).changes;
@@ -237,7 +238,7 @@ describe('on a brain with imported history', () => {
     it('filters by path, op, time and dated-only changes', async () => {
       const all = await changes(['--all', '--limit', '0']);
       const shown = await changes(['--limit', '0']);
-      const datedOnly = all.filter((c) => c.paths.every((p) => p.startsWith('diary/')));
+      const datedOnly = all.filter((c) => c.paths.every((p) => (p ?? '').startsWith('diary/')));
       expect(datedOnly.length).toBeGreaterThan(0);
       expect(shown.length).toBe(all.length - datedOnly.length);
 
@@ -303,8 +304,10 @@ describe('read', () => {
     expect(r.code).toBe(EXIT_OK);
     expect(r.stdout).toBe(readFileSync(join(dir, 'memos/kiln.md'), 'utf8'));
     expect((await eventCounts(dir)).read).toBe(1);
-    const hot = await json<{ results: { item: string }[] }>(dir, ['hot']);
-    expect(hot.results.map((x) => x.item)).toEqual(['memos/kiln.md']);
+    const hot = await json<{ results: { item: string; path: string }[] }>(dir, ['hot']);
+    const kiln = await json<{ id: string }>(dir, ['read', '--no-record', 'memos/kiln.md']);
+    expect(hot.results.map((x) => x.item)).toEqual([kiln.id]);
+    expect(hot.results.map((x) => x.path)).toEqual(['memos/kiln.md']);
   });
 
   it('logs nothing for a dated entry or with --no-record', async () => {
@@ -409,8 +412,12 @@ describe('export and import-log', () => {
       .trimEnd()
       .split('\n')
       .map((l) => JSON.parse(l) as { type: string; time: number });
+    // Format 2: the header, the name records in replay order, then events and changes in time order.
+    expect(lines[0]).toMatchObject({ type: 'format', version: 2 });
+    expect(lines.some((l) => l.type === 'name')).toBe(true);
     expect(lines.some((l) => l.type === 'change')).toBe(true);
-    const times = lines.map((l) => l.time);
+    const timed = lines.filter((l) => l.type === 'log' || l.type === 'change');
+    const times = timed.map((l) => l.time);
     expect([...times].sort((x, y) => x - y)).toEqual(times);
 
     const file = join(tmp.dir, 'events.jsonl');
@@ -423,7 +430,9 @@ describe('export and import-log', () => {
     writeTestConfig(b, { roles: ROLES });
     const first = await cli(b, ['import-log', file]);
     expect(first.code, first.stderr).toBe(EXIT_OK);
-    expect(first.stdout).toMatch(/^imported \d+ log entries and \d+ change records; skipped 0/);
+    expect(first.stdout).toMatch(
+      /^imported \d+ name records, \d+ events and \d+ change records; skipped 0/,
+    );
     expectScoresClose(await scoresOf(b), await scoresOf(a));
     expect((await json<{ changes: number }>(b, ['status'])).changes).toBe(
       (await json<{ changes: number }>(a, ['status'])).changes,

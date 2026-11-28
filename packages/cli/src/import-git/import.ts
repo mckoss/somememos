@@ -30,12 +30,18 @@
 // - deletes, and anything in an excluded folder, log nothing.
 // Ignored commits log only their rename records. Change records: one per
 // commit that touched a note.
+//
+// The history is read by path, as git keeps it, into the version 1 shapes
+// (`storage.V1LogEntry`, `storage.V1Change`: events keyed by path or dangling
+// key, rename records). `./store.ts` then turns them into version 2 with
+// core's `storage.convertV1`: an id for each note as its path appears, git's
+// renames as name records, events and change records by id.
 
 import { indexing, markdown, storage } from '@somememos/core';
 import { BlobReader, GitError, runGit, streamLog, type LogCommit } from './git.js';
 import { importId } from './ids.js';
 
-/** The client recorded on every imported event, rename and change record. */
+/** The client recorded on every imported event and change record. */
 export const IMPORT_CLIENT = 'import-git';
 
 /**
@@ -63,7 +69,7 @@ export interface ImportGitOptions {
    * Where to write, and where the first-index time is read from. Required
    * unless `dryRun`; a dry run with no stores uses "now" as the cutoff.
    */
-  readonly stores?: Pick<storage.Stores, 'events' | 'meta'> | null;
+  readonly stores?: Pick<storage.Stores, 'meta'> | null;
   /** Commits (any revision git can resolve) whose events and change records are skipped. */
   readonly ignoreCommits?: readonly string[];
   /**
@@ -110,10 +116,6 @@ export interface ImportGitResult {
     readonly dangling: number;
   };
   readonly changeRecords: number;
-  /** What the stores newly stored; null for a dry run. */
-  readonly appended: { readonly log: number; readonly changes: number } | null;
-  /** Ids already stored (a repeated import); null for a dry run. */
-  readonly duplicates: { readonly log: number; readonly changes: number } | null;
   /** Link resolvers built: one per commit that changed the note paths and had links to resolve. */
   readonly resolverBuilds: number;
   readonly blobs: { readonly read: number; readonly skipped: number };
@@ -190,20 +192,27 @@ async function readFirstIndexedAt(
   return Number.isSafeInteger(n) ? n : undefined;
 }
 
+/** What the history holds, by path (version 1 shapes; `./store.ts` converts and stores them). */
+export interface ImportedHistory {
+  /** Events and rename records, in time order (history order within a second). */
+  readonly log: storage.V1LogEntry[];
+  readonly changes: storage.V1Change[];
+}
+
 /**
- * Reads the git history of the repository containing `options.brainDir` and
- * appends its events, rename records and change records to the event log,
- * oldest first. Ids are derived from the commits, so running it again appends
- * nothing. Does not fold: call `storage.foldPending` afterwards.
+ * Reads the git history of the repository containing `options.brainDir`, by
+ * path, oldest first. Ids are derived from the commits, so storing the result
+ * again adds nothing. Writes nothing: `storeImport` (./store.ts) converts and
+ * stores it.
  */
-export async function importGitHistory(options: ImportGitOptions): Promise<ImportGitResult> {
+export async function importGitHistory(
+  options: ImportGitOptions,
+): Promise<ImportGitResult & { readonly history: ImportedHistory }> {
   const started = performance.now();
   const { brainDir, config } = options;
   const dryRun = options.dryRun ?? false;
   const stores = options.stores ?? null;
-  if (!dryRun && !stores) throw new TypeError('importGitHistory needs stores unless dryRun');
   const now = options.now ?? storage.unixNow();
-  const batchSize = options.batchSize ?? DEFAULT_IMPORT_BATCH_SIZE;
   const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
 
   // Is this a git work tree? (`--show-prefix` fails outside one.)
@@ -318,10 +327,10 @@ export async function importGitHistory(options: ImportGitOptions): Promise<Impor
     });
   };
 
-  const entries: { entry: storage.LogInput; order: number }[] = [];
-  const changes: storage.ChangeInput[] = [];
+  const entries: { entry: storage.V1LogEntry; order: number }[] = [];
+  const changes: storage.V1Change[] = [];
   let order = 0;
-  const push = (entry: storage.LogInput): void => void entries.push({ entry, order: order++ });
+  const push = (entry: storage.V1LogEntry): void => void entries.push({ entry, order: order++ });
 
   const counts = { edit: 0, mention: 0, gitRenames: 0, danglingRenames: 0 };
   const commits = { read: 0, imported: 0, ignored: 0, withoutNotes: 0, afterCutoff: 0 };
@@ -534,25 +543,6 @@ export async function importGitHistory(options: ImportGitOptions): Promise<Impor
   entries.sort((a, b) => a.entry.time - b.entry.time || a.order - b.order);
   changes.sort((a, b) => a.time - b.time);
 
-  let appended: ImportGitResult['appended'] = null;
-  let duplicates: ImportGitResult['duplicates'] = null;
-  if (!dryRun && stores) {
-    const totals = { log: 0, changes: 0, logDup: 0, changesDup: 0 };
-    for (let i = 0; i < entries.length; i += batchSize) {
-      const batch = entries.slice(i, i + batchSize).map((e) => e.entry);
-      const r = await stores.events.append(batch, { now });
-      totals.log += r.appended;
-      totals.logDup += r.duplicates;
-    }
-    for (let i = 0; i < changes.length; i += batchSize) {
-      const r = await stores.events.appendChanges(changes.slice(i, i + batchSize), { now });
-      totals.changes += r.appended;
-      totals.changesDup += r.duplicates;
-    }
-    appended = { log: totals.log, changes: totals.changes };
-    duplicates = { log: totals.logDup, changes: totals.changesDup };
-  }
-
   return {
     dryRun,
     commits,
@@ -561,11 +551,10 @@ export async function importGitHistory(options: ImportGitOptions): Promise<Impor
     events: { edit: counts.edit, mention: counts.mention },
     renames: { git: counts.gitRenames, dangling: counts.danglingRenames },
     changeRecords: changes.length,
-    appended,
-    duplicates,
     resolverBuilds,
     blobs: { read: blobsRead, skipped: blobsSkipped },
     elapsedMs: Math.round(performance.now() - started),
+    history: { log: entries.map((e) => e.entry), changes },
   };
 }
 

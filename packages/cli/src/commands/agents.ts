@@ -21,13 +21,13 @@ whether the brain is a local folder or on a server (remote mode):
 5. Commit with a reason: \`somememos commit -m "<op> <summary>"\` (op: ingest,
    update, session, query or lint). In remote mode, if someone changed a note
    meanwhile, commit saves theirs as <name>.server.md: merge it into your
-   file, delete the .server.md, and commit again. Delete and rename only with
-   \`somememos rm\` and \`somememos mv\`; never write changelog files.
+   file, delete the .server.md, and commit again. Never write changelog files.
+6. Rename, move, delete only with \`somememos mv\` / \`rm\` (notes or folders):
+   links follow; a file renamed by other means is reported with what to run.
 
-Every command reminds you of uncommitted edits. \`--json\` gives full records.
-Exit codes: 0 ok, 1 error, 2 bad usage. \`somememos help setup\` covers remote
-mode (set SOMEMEMOS_CLIENT_ID to name your session in \`somememos history\`);
-\`somememos help <command>\` explains any command.
+Every command reminds you of uncommitted edits; \`--json\` gives full records;
+exit codes are 0 ok, 1 error, 2 bad usage. \`somememos help setup\` covers
+remote mode; \`somememos help <command>\` explains any command.
 `;
 
 /** Placeholder for the bundle's download URL: there is no release yet. */

@@ -20,12 +20,16 @@ import type { Command } from './types.js';
 
 const exportUsage = `Usage: somememos export [--output <file>]
 
-Write the event log (read, edit and mention events and rename records) and
-the change records as JSON lines, one record per line in time order: the
-brain's original data, from which scores and the index can always be
-rebuilt. Load it into another brain with 'somememos import-log'.
+Write the event log as JSON lines (format 2): a header line, the name
+records (every create, rename, move and delete of a note, folder or link,
+in the order they apply), then the read, edit and mention events and the
+change records in time order. That is the brain's original data, from which
+the name table, scores and the index can always be rebuilt. Events and
+change records name notes by their permanent ids; the name records say
+which path each id had when. Load it into another brain with 'somememos
+import-log'.
 
-The export is private: it lists note paths and change messages. It is
+The export is private: it holds note names and change messages. It is
 written to standard output unless --output is given, and export refuses to
 write a file inside a somememos source checkout.
 
@@ -35,10 +39,12 @@ Options:
 
 ${GLOBAL_OPTIONS_HELP}
 
-Output: the JSON lines, each {"type":"log","id","kind","item","to"?,"time",
-"client"} or {"type":"change","id","time","client","message","op","paths"}.
-With --output, one line saying what was written; with --output and --json,
-{output, records, log, changes}. (--json without --output changes nothing:
+Output: the JSON lines: first {"type":"format","version":2,"namesRevision"},
+then {"type":"name","id","record","time","client","mutation"},
+{"type":"log","id","kind","item","time","client"} and {"type":"change","id",
+"time","client","message","op","notes","conflictOf"}. With --output, one
+line saying what was written; with --output and --json, {output, records,
+names, log, changes}. (--json without --output changes nothing:
 the export is JSON already.)
 
 Examples:
@@ -49,15 +55,21 @@ Examples:
 const importUsage = `Usage: somememos import-log <file>
 
 Load an export (from 'somememos export') into this brain's event log: each
-event, rename record and change record whose id the log already has is
+name record, event and change record whose id the log already has is
 skipped, so importing the same file twice adds nothing. Then fold the new
 events into scores. Nothing here is a new event: the records keep their
 original ids, times and clients.
 
+Both formats are accepted. A version 1 export (from somememos 0.6 or
+earlier, keyed by path, with rename records) is converted first: every path
+gets an id, following its renames, and an item that ends at a path this
+brain already has joins that note.
+
 ${GLOBAL_OPTIONS_HELP}
 
 Output: one line of counts. With --json: {log: {appended, duplicates},
-changes: {appended, duplicates}, folded: {events, renames}}.
+names: {appended, duplicates}, changes: {appended, duplicates}, folded:
+{events}, converted: null | {notes, placed, unplaced, folders, renames, ...}}.
 
 Examples:
   somememos import-log ~/backup/events.jsonl
@@ -67,6 +79,7 @@ Examples:
 export interface ExportRecordSummary {
   output: string;
   records: number;
+  names: number;
   log: number;
   changes: number;
 }
@@ -94,14 +107,17 @@ export const exportCommand: Command = {
       writeFileSync(output, text, 'utf8');
       const lines = text === '' ? [] : text.trimEnd().split('\n');
       const changes = lines.filter((l) => l.startsWith('{"type":"change"')).length;
+      const names = lines.filter((l) => l.startsWith('{"type":"name"')).length;
+      const header = lines.filter((l) => l.startsWith('{"type":"format"')).length;
       const summary: ExportRecordSummary = {
         output,
         records: lines.length,
-        log: lines.length - changes,
+        names,
+        log: lines.length - changes - names - header,
         changes,
       };
       emit(ctx, globals.json, summary, (s) => [
-        `wrote ${plural(s.records, 'record')} (${plural(s.log, 'log entry', 'log entries')}, ${plural(s.changes, 'change record')}) to ${s.output}`,
+        `wrote ${plural(s.records, 'record')} (${plural(s.names, 'name record')}, ${plural(s.log, 'event')}, ${plural(s.changes, 'change record')}) to ${s.output}`,
       ]);
       return EXIT_OK;
     });
@@ -131,7 +147,12 @@ export const importLogCommand: Command = {
     return withBrain(ctx, brainOptions(globals), async (brain) => {
       const result: engine.ImportResult = await brain.engine.importLog(text);
       emit(ctx, globals.json, result, (r) => [
-        `imported ${plural(r.log.appended, 'log entry', 'log entries')} and ${plural(r.changes.appended, 'change record')}; skipped ${r.log.duplicates + r.changes.duplicates} already present; folded ${plural(r.folded.events, 'event')}, ${plural(r.folded.renames, 'rename')}`,
+        ...(r.converted
+          ? [
+              `converted a version 1 export: ${plural(r.converted.notes, 'note')}, ${plural(r.converted.folders, 'folder')}, ${plural(r.converted.renames.applied, 'rename')} replayed`,
+            ]
+          : []),
+        `imported ${plural(r.names.appended, 'name record')}, ${plural(r.log.appended, 'event')} and ${plural(r.changes.appended, 'change record')}; skipped ${r.names.duplicates + r.log.duplicates + r.changes.duplicates} already present; folded ${plural(r.folded.events, 'event')}`,
       ]);
       return EXIT_OK;
     });

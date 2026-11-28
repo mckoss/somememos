@@ -27,7 +27,7 @@ import {
 import { type RemoteEngine, type RemoteNoteVersion, createRemoteEngine } from '../remote/engine.js';
 import { sync as coreSync } from '@somememos/core';
 import { syncWithServer } from './clone.js';
-import { refreshFromServer } from '../remote/flow.js';
+import { refreshFromServer, syncNames } from '../remote/flow.js';
 import { checkNotePath } from '../remote/workfolder.js';
 import { formatLocalTime } from './log.js';
 import { oneLineText, parseLimit, resolveNotePath } from './shared.js';
@@ -35,9 +35,9 @@ import type { Command } from './types.js';
 
 const historyUsage = `Usage: somememos history <path> [--limit N]
 
-List a note's versions on the server, newest first, following renames back
-to its earlier paths: when, which commit, which client, and the change's
-message. Needs a server, since only the server keeps versions: run it in a
+List a note's versions on the server, newest first: when, which commit,
+which client, and the change's message. A note keeps its id for life, so its
+history includes the versions from before it was renamed or moved. Needs a server, since only the server keeps versions: run it in a
 working folder (see 'somememos help setup') or in an offline copy made with
 'somememos clone', which asks its server.
 
@@ -48,12 +48,9 @@ ${GLOBAL_OPTIONS_HELP}
 
 Output: one line per version:
   <YYYY-MM-DD HH:MM>  <commit>  <client>  <message>
-with "(deleted)", "(renamed to <path>)" or "(renamed from <path>)" on the
-version that did that (a rename is one version, at its new path), and
-"[<path>]" when the version is from an earlier path. Times are local. With
---json: {path, versions: [{path, mutation, commit, hash, renamedTo,
-renamedFrom, time,
-client, message}]}.
+with "(deleted)" on a version that deleted it, and "[<path>]" when the note
+had another path at that version. Times are local. With --json: {id, path,
+versions: [{path, mutation, commit, hash, time, client, message}]}.
 
 Examples:
   somememos history memos/compost-tea.md
@@ -127,10 +124,8 @@ async function online<T>(what: string, fn: () => Promise<T>): Promise<T> {
 export function formatVersion(session: Session, path: string, v: RemoteNoteVersion): string {
   const parts = [formatLocalTime(v.time), v.commit.slice(0, 12), v.client];
   let message = oneLineText(v.message.split('\n')[0] ?? '', 100) || '(no message)';
-  if (v.renamedTo) message += ` (renamed to ${session.displayPath(v.renamedTo)})`;
-  else if (v.renamedFrom) message += ` (renamed from ${session.displayPath(v.renamedFrom)})`;
-  else if (v.hash === null) message += ' (deleted)';
-  if (v.path !== path) message += ` [${session.displayPath(v.path)}]`;
+  if (v.hash === null) message += ' (deleted)';
+  if (v.path !== null && v.path !== path) message += ` [${session.displayPath(v.path)}]`;
   parts.push(message);
   return parts.join('  ');
 }
@@ -155,7 +150,8 @@ export const historyCommand: Command = {
     return withSession(ctx, brainOptions(globals), async (session) => {
       const server = needsServer(ctx, session, 'history');
       const path = checkNotePath(resolveNotePath(session, positionals[0] as string));
-      const history = await online('history', () => server.engine.history(path, limit));
+      const id = await noteIdOf(server, path, session);
+      const history = await online('history', () => server.engine.history(id, limit));
       emit(ctx, globals.json, history, (h) =>
         h.versions.map((v) => formatVersion(session, path, v)),
       );
@@ -187,17 +183,18 @@ export const restoreCommand: Command = {
     return withSession(ctx, brainOptions(globals), async (session) => {
       const server = needsServer(ctx, session, 'restore');
       const path = checkNotePath(resolveNotePath(session, positionals[0] as string));
-      const full = await online('restore', () => resolveCommit(server.engine, path, commit));
+      const id = await noteIdOf(server, path, session);
+      const full = await online('restore', () => resolveCommit(server.engine, id, commit));
       const clone = server.clone;
       let baseHash: string | null | undefined;
       if (clone) {
         // Send this copy's changes first, so the restore is made against the
         // server's current version and nothing here is overwritten unseen.
         await online('restore', () => syncWithServer(ctx, clone.brain, clone.remote));
-        baseHash = (await coreSync.readSyncState(clone.brain.stores.meta)).bases[path] ?? null;
+        baseHash = (await coreSync.readSyncState(clone.brain.stores.meta)).bases[id] ?? null;
       }
       const result = await online('restore', () =>
-        server.engine.restore(path, full, {
+        server.engine.restore(id, full, {
           ...(message ? { message } : {}),
           ...(baseHash !== undefined ? { baseHash } : {}),
         }),
@@ -226,10 +223,28 @@ export const restoreCommand: Command = {
   },
 };
 
+/** The note's permanent id: from the offline copy, or the working folder's copy of the names. */
+async function noteIdOf(server: VersionServer, path: string, session: Session): Promise<string> {
+  if (server.clone) {
+    try {
+      return (await server.clone.brain.engine.readNote(path, { record: false })).id;
+    } catch {
+      throw new CommandError(`this copy has no note at ${session.displayPath(path)}`);
+    }
+  }
+  const remote = server.remote as RemoteSession;
+  await online('history', () => syncNames(remote));
+  const id = remote.folder.names().table.lookupNote(path);
+  if (id === undefined) {
+    throw new CommandError(`the server has no note at ${session.displayPath(path)}`);
+  }
+  return id;
+}
+
 /** A full commit id from a prefix, using the note's history. */
-async function resolveCommit(engine: RemoteEngine, path: string, prefix: string): Promise<string> {
+async function resolveCommit(engine: RemoteEngine, id: string, prefix: string): Promise<string> {
   if (prefix.length === 40 || prefix.length === 64) return prefix;
-  const { versions } = await engine.history(path, 1000);
+  const { versions } = await engine.history(id, 1000);
   const matches = [...new Set(versions.map((v) => v.commit).filter((c) => c.startsWith(prefix)))];
   if (matches.length === 1) return matches[0] as string;
   throw new CommandError(

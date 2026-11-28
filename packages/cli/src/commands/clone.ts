@@ -3,8 +3,10 @@
 // and "Sync protocol"). The copy is an ordinary local-mode brain; its server
 // is remembered in `.somememos/remote.json` (core's config.json rejects
 // unknown keys, so it stays core's shape), and `sync` runs core's `runSync`
-// against `POST …/sync`: it pushes local events, change records and edits,
-// and pulls what changed. Conflicts keep both versions.
+// against `POST …/sync` (protocol 2: an op queue of name records, writes and
+// deletes by note id, in stored form): it pushes local name records, edits,
+// events and change records, and pulls what changed. Names that arrive
+// respell the copy's files. Conflicts keep both versions.
 
 import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -12,6 +14,7 @@ import { engine, storage, sync as coreSync } from '@somememos/core';
 import {
   type Brain,
   CommandError,
+  META_V1_CLONE,
   GLOBAL_OPTIONS_HELP,
   brainOptions,
   emit,
@@ -73,16 +76,20 @@ Examples:
 
 const syncUsage = `Usage: somememos sync [--server <url> --brain-id <id>] [--token-file <path>]
 
-Sync this offline copy with its server: push the notes edited, created,
-deleted or renamed here (each with the version it was based on), the events
-and the change records logged here, and pull everything that changed on the
-server since the last sync. Scores are never sent: each copy computes them
-from the event log.
+Sync this offline copy with its server: push what was done here (renames,
+moves, new notes and folders, links and deletes as name records; edits,
+each with the version it was based on; the events and change records logged
+here), and pull everything that changed on the server since the last sync.
+Renames made elsewhere arrive as name records: the files move, and links
+that name them are respelled (files with uncommitted edits too; that is not
+an edit). Scores are never sent: each copy computes them from the event log.
 
 A note changed both here and on the server is a conflict: the server's
-version takes its path, and this copy's is kept beside it as
+version stays, and this copy's is kept beside it as a new note,
 <name>.conflict-<client>-<date>.md (nothing is lost). Merge it by hand and
-delete the conflict file.
+delete the conflict file. A rename to a name already taken on the server,
+or a folder moved inside itself, is refused: the server's name stays, and
+sync says so.
 
 The brain's shared config (everything in .somememos/config.json but
 clientId: folder roles, half-lives, weights, ...) syncs too. Edit it here and
@@ -107,12 +114,14 @@ Options:
 ${GLOBAL_OPTIONS_HELP}
 
 Output: one summary line, then one line per conflict. With --json: {server,
-brainId, rounds, mutation, pushed: {edits, applied, duplicates, events,
-changes}, received: {notes, events, changes}, conflicts: [{path, status, code,
-conflictPath}], waiting, config: "in-step"|"pushed"|"pulled", tooLarge, nameClash}.
+brainId, rounds, mutation, pushed: {ops, applied, duplicates, events,
+changes}, received: {names, notes, events, changes}, conflicts: [{id, path,
+status, reason, conflictId, conflictPath}], waiting: [{id, path}], config:
+"in-step"|"pushed"|"pulled", tooLarge: [{id, path}], renamed}.
 A note too large to sync (over 2 MB) stays in this copy, and sync names it.
-So does a note the server cannot store because a folder has the same name
-(a.md beside a.md/b.md): rename it to sync it.
+
+An offline copy made with somememos 0.6 or earlier (protocol 1) cannot sync
+after it is upgraded: sync says how to start a fresh copy.
 
 Examples:
   somememos sync
@@ -124,16 +133,17 @@ export interface SyncRecord {
   brainId: string;
   rounds: number;
   mutation: number;
-  pushed: { edits: number; applied: number; duplicates: number; events: number; changes: number };
-  received: { notes: number; events: number; changes: number };
+  pushed: { ops: number; applied: number; duplicates: number; events: number; changes: number };
+  received: { names: number; notes: number; events: number; changes: number };
   conflicts: engine.SyncConflict[];
-  waiting: string[];
+  /** Notes changed on both sides, still waiting for the next round. */
+  waiting: engine.NoteName[];
   /** The shared config: unchanged, this copy's change sent, or the server's taken. */
   config: engine.ConfigStep;
   /** Notes too large to sync: they stay in this copy only. */
-  tooLarge: string[];
-  /** Notes the server cannot store beside a folder of the same name: in this copy only. */
-  nameClash: string[];
+  tooLarge: engine.NoteName[];
+  /** True when the server's names reordered this copy's own (files were respelled). */
+  renamed: boolean;
 }
 
 const SYNC_MAX_MB = coreSync.SYNC_LIMITS.maxNoteBytes / (1024 * 1024);
@@ -157,7 +167,7 @@ export function cloneConfigSync(
     async apply(next) {
       await engine.applyConfigChange({
         stores: brain.stores,
-        content: brain.content,
+        text: brain.working,
         from: config,
         to: next,
         now: brain.now,
@@ -166,9 +176,13 @@ export function cloneConfigSync(
       config = next;
       current = engine.createEngine({
         stores: brain.stores,
-        content: brain.content,
+        text: brain.working,
         config: next,
         now: brain.now,
+        onConfigChange: (c) => {
+          writeFileSync(configPath(brain.root), storage.serializeBrainConfig(c));
+          config = c;
+        },
       });
     },
     get: () => server.getConfig(),
@@ -191,6 +205,8 @@ export async function syncWithServer(
   remote: CloneRemote,
   allowInsecure = false,
 ): Promise<SyncRecord> {
+  const converted = await brain.stores.meta.get(META_V1_CLONE);
+  if (converted !== undefined) throw convertedCloneError(brain, remote);
   const token = resolveToken(ctx.env, remote.tokenFile, ctx.cwd);
   const client = createRemoteClient({
     server: remote.server,
@@ -212,41 +228,67 @@ export async function syncWithServer(
   }
   const sum = (pick: (o: engine.SyncOutcome) => number) =>
     result.outcomes.reduce((n, o) => n + pick(o), 0);
+  const named = async (ids: readonly string[]): Promise<engine.NoteName[]> => {
+    if (ids.length === 0) return [];
+    const titles = new Map((await shared.engine().noteTitles()).map((t) => [t.id, t.path]));
+    return ids.map((id) => ({ id, path: titles.get(id) ?? null }));
+  };
   return {
     server: remote.server,
     brainId: remote.brainId,
     rounds: result.rounds,
     mutation: result.mutation,
     pushed: {
-      edits: sum((o) => o.pushed.edits),
+      ops: sum((o) => o.pushed.ops),
       applied: sum((o) => o.pushed.applied),
       duplicates: sum((o) => o.pushed.duplicates),
       events: sum((o) => o.pushed.events),
       changes: sum((o) => o.pushed.changes),
     },
     received: {
+      names: sum((o) => o.received.names),
       notes: sum((o) => o.received.notes),
       events: sum((o) => o.received.events),
       changes: sum((o) => o.received.changes),
     },
     conflicts: result.conflicts,
-    waiting: result.waiting,
+    waiting: await named(result.waiting),
     config: result.config ?? 'in-step',
-    tooLarge: result.tooLarge,
-    nameClash: result.nameClash,
+    tooLarge: await named(result.tooLarge),
+    renamed: result.outcomes.some((o) => o.renamed),
   };
 }
 
+const REJECTED: Readonly<Record<string, string>> = {
+  'name-taken': 'its new name is taken on the server, so it keeps the server’s name',
+  cycle: 'a folder cannot move inside itself, so it stays where the server has it',
+  claimed: 'another copy placed it first',
+  'source-immutable': 'sources are immutable once they exist',
+  excluded: 'its folder is excluded on the server',
+  'depends-on-rejected': 'it depended on another change that was refused',
+};
+
+/** A copy converted from version 1 cannot sync: its ids are its own (PLAN.md section 4, "Upgrading"). */
+function convertedCloneError(brain: Brain, remote: CloneRemote): CommandError {
+  return new CommandError(
+    `this offline copy was upgraded from somememos 0.6 or earlier, and its notes got ids of their own, so it cannot sync with brain ${remote.brainId} on ${remote.server}. Start a fresh copy: if this copy has changes that were never synced, save them first (copy the notes you changed somewhere else, or run 'somememos export --output <file>'); then run 'somememos clone ${remote.server} ${remote.brainId} <new folder>', copy your changed notes into it, and run 'somememos commit' and 'somememos sync' there. ${brain.root} itself is left as it is`,
+  );
+}
+
 function conflictLine(brain: Brain, c: engine.SyncConflict): string {
-  const what = c.status === 'refused' ? `refused (${c.code ?? 'refused'})` : 'conflict';
+  const where = c.path === null ? c.id : brain.displayPath(c.path);
+  if (c.status === 'rejected') {
+    const why = REJECTED[c.reason ?? ''] ?? `the server refused it (${c.reason ?? 'rejected'})`;
+    return `not synced: ${where}: ${why}`;
+  }
   const kept = c.conflictPath
     ? `this copy's version is kept as ${brain.displayPath(c.conflictPath)}`
     : 'this copy had no version to keep';
-  return `${what}: ${brain.displayPath(c.path)} now has the server's version; ${kept}; merge by hand, then delete the conflict file and sync again`;
+  return `conflict: ${where} now has the server's version; ${kept}; merge by hand, then delete the conflict file and sync again`;
 }
 
 function formatSync(r: SyncRecord): string {
-  return `synced with brain ${r.brainId} on ${r.server}: pushed ${plural(r.pushed.edits, 'edit')} (${r.pushed.applied} applied), ${plural(r.pushed.events, 'event')}, ${plural(r.pushed.changes, 'change record')}; received ${plural(r.received.notes, 'note')}, ${plural(r.received.events, 'event')}, ${plural(r.received.changes, 'change record')}${r.conflicts.length > 0 ? `; ${plural(r.conflicts.length, 'conflict')}` : ''}${r.config === 'pushed' ? '; sent this copy’s shared config' : r.config === 'pulled' ? '; took the server’s shared config' : ''}`;
+  return `synced with brain ${r.brainId} on ${r.server}: pushed ${plural(r.pushed.ops, 'change')} (${r.pushed.applied} applied), ${plural(r.pushed.events, 'event')}, ${plural(r.pushed.changes, 'change record')}; received ${plural(r.received.names, 'name record')}, ${plural(r.received.notes, 'note')}, ${plural(r.received.events, 'event')}, ${plural(r.received.changes, 'change record')}${r.conflicts.length > 0 ? `; ${plural(r.conflicts.length, 'conflict')}` : ''}${r.config === 'pushed' ? '; sent this copy’s shared config' : r.config === 'pulled' ? '; took the server’s shared config' : ''}`;
 }
 
 export const cloneCommand: Command = {
@@ -387,14 +429,7 @@ export const syncCommand: Command = {
           const one = record.tooLarge.length === 1;
           warn(
             ctx,
-            `${plural(record.tooLarge.length, 'note')} too large to sync (over ${SYNC_MAX_MB} MB) ${one ? 'stays' : 'stay'} in this copy only: ${record.tooLarge.map((p) => brain.displayPath(p)).join(', ')}; split ${one ? 'it' : 'them'} to sync`,
-          );
-        }
-        if (record.nameClash.length > 0) {
-          const one = record.nameClash.length === 1;
-          warn(
-            ctx,
-            `${plural(record.nameClash.length, 'note')} ${one ? 'shares its' : 'share their'} name with a folder on the server, so ${one ? 'it stays' : 'they stay'} in this copy only: ${record.nameClash.map((p) => brain.displayPath(p)).join(', ')}; rename ${one ? 'it' : 'them'} to sync`,
+            `${plural(record.tooLarge.length, 'note')} too large to sync (over ${SYNC_MAX_MB} MB) ${one ? 'stays' : 'stay'} in this copy only: ${record.tooLarge.map((n) => (n.path === null ? n.id : brain.displayPath(n.path))).join(', ')}; split ${one ? 'it' : 'them'} to sync`,
           );
         }
       }

@@ -7,6 +7,13 @@
 // with note metadata and links as of that commit too, so text the commit (or
 // anything later) added can't leak the answer. No checkout, nothing written.
 //
+// Ranking names notes by id. A path from history maps to the id of the note
+// at that path now (`idOf`); a path no note has now (renamed or deleted
+// since) gets a stable id of its own, so the snapshot and the case agree,
+// though the events logged under the note's real id do not reach it. That
+// undercounts activity for notes renamed since: an approximation to measure
+// against, not a choice of parameter.
+//
 // Everything here is private when the brain is real: cases name notes and
 // carry commit messages. Only aggregates leave the brain.
 
@@ -38,6 +45,8 @@ export interface GitCasesOptions {
   readonly maxAnswers?: number;
   /** Only commits with an author time strictly before this (Unix seconds). */
   readonly before?: number;
+  /** A path's note id (default: the path itself). */
+  readonly idOf?: (path: string) => string;
 }
 
 export interface GitCasesResult {
@@ -65,7 +74,7 @@ export async function buildGitCases(options: GitCasesOptions): Promise<GitCasesR
   try {
     for await (const commit of log) {
       read++;
-      const c = caseOf(commit, scored, maxAnswers);
+      const c = caseOf(commit, scored, maxAnswers, options.idOf ?? ((p) => p));
       if (c && (options.before === undefined || c.time < options.before)) eligible.push(c);
     }
     await log.done();
@@ -88,6 +97,7 @@ function caseOf(
   commit: LogCommit,
   scored: (path: string) => boolean,
   maxAnswers: number,
+  idOf: (path: string) => string,
 ): GitCase | null {
   const parent = commit.parents[0];
   const query = commit.message.trim();
@@ -97,7 +107,7 @@ function caseOf(
     if (!isFileMode(c.oldMode)) continue;
     const modified = c.status === 'M' && c.oldSha !== c.newSha;
     const renamed = c.status === 'R';
-    if ((modified || renamed) && scored(c.oldPath)) answers.add(c.oldPath);
+    if ((modified || renamed) && scored(c.oldPath)) answers.add(idOf(c.oldPath));
   }
   if (answers.size === 0 || answers.size > maxAnswers) return null;
   return {
@@ -113,7 +123,10 @@ function caseOf(
 /** What a case is evaluated against: the brain as of one commit. */
 export interface Snapshot {
   readonly index: keyword.MemoryKeywordIndex;
+  /** By note id (`idOf` of the path). */
   readonly notes: ReadonlyMap<string, ranking.NoteMeta>;
+  /** Dangling link targets as of the commit, by id. */
+  readonly dangling: ReadonlySet<string>;
   /** The link graph, built on first use (only settings that spread need it). */
   links(): ranking.LinkGraph;
 }
@@ -128,15 +141,18 @@ export class GitSnapshots {
   private readonly analyzer: keyword.AnalyzerOptions;
   private readonly blobs: BlobReader;
   private readonly texts = new Map<string, string | null>();
+  private readonly idOf: (path: string) => string;
 
   constructor(
     brainDir: string,
     classifier: markdown.RoleClassifier,
     analyzer: keyword.AnalyzerOptions,
+    idOf: (path: string) => string = (p) => p,
   ) {
     this.brainDir = brainDir;
     this.classifier = classifier;
     this.analyzer = analyzer;
+    this.idOf = idOf;
     this.blobs = new BlobReader(brainDir, MAX_FILE_BYTES);
   }
 
@@ -162,14 +178,18 @@ export class GitSnapshots {
 
     const index = new keyword.MemoryKeywordIndex({ analyzer: this.analyzer });
     const notes = new Map<string, ranking.NoteMeta>();
+    const paths: string[] = [];
     const targets = new Map<string, string[]>();
+    const idOf = this.idOf;
     for (const f of files) {
       const text = this.texts.get(f.sha);
       if (text === null || text === undefined) continue;
       const parsed = markdown.parseNote(f.path, text);
-      notes.set(f.path, { path: f.path, title: parsed.title, role: f.role });
+      const id = idOf(f.path);
+      notes.set(id, { path: f.path, title: parsed.title, role: f.role });
+      paths.push(f.path);
       parsed.sections.forEach((s, i) => {
-        index.add(storage.sectionId(f.path, i), {
+        index.add(storage.sectionId(id, i), {
           title: parsed.title,
           heading: s.heading ?? '',
           body: s.body,
@@ -179,27 +199,29 @@ export class GitSnapshots {
     }
 
     const classifier = this.classifier;
-    let graph: ranking.LinkGraph | null = null;
+    const resolver = markdown.createLinkResolver(paths);
+    const excludedLinks = new indexing.ExcludedLinks(
+      (path) => classifier.classify(path)?.role,
+      excluded,
+    );
+    // Link items by path or dangling key, then by id (a key gets a stable id of its own).
+    const itemId = (item: string) =>
+      markdown.isMarkdownPath(item) ? idOf(item) : idOf(`dangling:${item}`);
+    const outgoing = new Map<string, string[]>();
+    const dangling = new Set<string>();
+    for (const [source, list] of targets) {
+      const items = indexing.linkItemsOf(list, source, resolver, excludedLinks);
+      for (const l of items) if (!markdown.isMarkdownPath(l.target)) dangling.add(itemId(l.target));
+      outgoing.set(
+        idOf(source),
+        items.map((l) => itemId(l.target)),
+      );
+    }
     return {
       index,
       notes,
-      links() {
-        if (graph) return graph;
-        const resolver = markdown.createLinkResolver(notes.keys());
-        const excludedLinks = new indexing.ExcludedLinks(
-          (path) => classifier.classify(path)?.role,
-          excluded,
-        );
-        const outgoing = new Map<string, string[]>();
-        for (const [source, list] of targets) {
-          outgoing.set(
-            source,
-            indexing.linkItemsOf(list, source, resolver, excludedLinks).map((l) => l.target),
-          );
-        }
-        graph = ranking.linkGraphFromMaps(outgoing);
-        return graph;
-      },
+      dangling,
+      links: () => ranking.linkGraphFromMaps(outgoing),
     };
   }
 

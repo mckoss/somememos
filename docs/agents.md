@@ -6,7 +6,7 @@ There is no MCP server yet, so an agent without a shell cannot use a brain today
 
 ## 1. Paste the agent guide into the brain's instructions
 
-The CLI prints a short guide meant to be pasted into a brain's `AGENTS.md` (or `CLAUDE.md`, or whatever instructions file your agent reads). **`somememos help agents` is the source of this text**: copy it from the CLI you install, so it matches that version. For version 0.5.0 it reads:
+The CLI prints a short guide meant to be pasted into a brain's `AGENTS.md` (or `CLAUDE.md`, or whatever instructions file your agent reads). **`somememos help agents` is the source of this text**: copy it from the CLI you install, so it matches that version. It reads:
 
 ```markdown
 ## Working in a brain with somememos
@@ -27,17 +27,20 @@ whether the brain is a local folder or on a server (remote mode):
 5. Commit with a reason: `somememos commit -m "<op> <summary>"` (op: ingest,
    update, session, query or lint). In remote mode, if someone changed a note
    meanwhile, commit saves theirs as <name>.server.md: merge it into your
-   file, delete the .server.md, and commit again. Delete and rename only with
-   `somememos rm` and `somememos mv`; never write changelog files.
+   file, delete the .server.md, and commit again. Never write changelog files.
+6. Rename, move, delete only with `somememos mv` / `rm` (notes or folders):
+   links follow; a file renamed by other means is reported with what to run.
 
-Every command reminds you of uncommitted edits. `--json` gives full records.
-Exit codes: 0 ok, 1 error, 2 bad usage. `somememos help setup` covers remote
-mode; `somememos help <command>` explains any command.
+Every command reminds you of uncommitted edits; `--json` gives full records;
+exit codes are 0 ok, 1 error, 2 bad usage. `somememos help setup` covers
+remote mode; `somememos help <command>` explains any command.
 ```
 
 To refresh it after upgrading: `somememos help agents > /tmp/somememos-agents.md` and paste the result over the old section.
 
-If the brain's instructions say anything that conflicts (for example "append to a changelog file", "orient with grep", or "read notes with cat"), remove those lines: somememos keeps the change log itself, from commit messages.
+If the brain's instructions say anything that conflicts (for example "append to a changelog file", "orient with grep", "read notes with cat" or "rename with git mv"), remove those lines: somememos keeps the change log itself, from commit messages, and records renames itself.
+
+If several agents read different instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`), keep one note and give it the other names with `somememos ln AGENTS.md CLAUDE.md`: every name is the same note, so they never drift apart.
 
 ## 2. Give the agent access
 
@@ -62,7 +65,7 @@ The token is never stored by the CLI and never printed, not even in error messag
 
 ## Why `somememos read` and not `cat`
 
-The hot list is built from what was actually used. A note an agent reads with `cat` leaves no trace, so the notes it relies on most never rise; read with `somememos read`, the same note gains a `read` event and ranks higher in `hot` and in hot-mode search the next time any agent or person looks. `read` prints the text exactly as stored, byte for byte, so nothing is lost by using it. In remote mode, `read` is also how the note reaches the working folder, with the version it was based on, so a later `commit` can tell whether someone else changed it in the meantime.
+The hot list is built from what was actually used. A note an agent reads with `cat` leaves no trace, so the notes it relies on most never rise; read with `somememos read`, the same note gains a `read` event and ranks higher in `hot` and in hot-mode search the next time any agent or person looks. `read` prints the note's file exactly, byte for byte, so nothing is lost by using it. In remote mode, `read` is also how the note reaches the working folder, with the version it was based on, so a later `commit` can tell whether someone else changed it in the meantime.
 
 Searching does not count: appearing in `search` or `hot` output records nothing, so a note does not become popular just by being listed.
 
@@ -72,8 +75,9 @@ Searching does not count: appearing in `search` or `hot` output records nothing,
 |---|---|
 | `somememos hot`, `trending`, `neglected`, `search`, `log`, `status` | Nothing. |
 | `somememos read <memo or blog post>` | One `read` event for that note, at the current time, under the agent's client id. Reading a diary entry or a source records nothing. `--no-record` skips the event. |
-| `somememos commit -m "update …"` | For each changed memo or blog post, an `edit` event; for each `[[link]]` the change added, a `mention` event for the note (or not-yet-written note) it points to; and a change record with the time, the client id, the notes and the message. In local mode that is one change record for the whole commit; in remote mode each note is saved separately, so each gets its own change record and its own git commit on the server, all with the same message. |
-| `somememos mv` | A `rename` record, so the note keeps its history, plus a change record. |
+| `somememos commit -m "update …"` | For each changed memo or blog post, an `edit` event; for each `[[link]]` the change added, a `mention` event for the note (or not-yet-written note) it points to; and one change record with the time, the client id, the notes (by permanent id) and the message. In remote mode the whole commit is one change set on the server: all of it lands, or none. |
+| `somememos mv` | Name records (the note or folder's new name), plus a change record. No note gets a new version and no event is logged: scores belong to the note's id, not its path. Files that link to it are respelled, which is not an edit. |
+| `somememos ln` | A name record for the link, plus a change record. |
 | `somememos diary` | Creates today's entry if needed; the entry itself is not scored. |
 
 Repeated events on one note within an hour count once when scores are computed (the burst rule; see [concepts.md](concepts.md#the-burst-rule)), so an agent that reads the same note five times in a session does not inflate it. Every event is still kept in the log.
@@ -87,7 +91,5 @@ An agent that reads whatever the hot list shows it will push those notes further
 ## Known limitations
 
 - **No release download**, so a cloud session needs the bundle supplied by hand (above).
-- **`somememos rm` fails against the real server** in 0.5.0 (see [cli.md](cli.md#known-limitations)). Tell agents to rename unwanted notes out of the way, or to leave deletion to a person, until it is fixed.
 - **No packaged skill**, only the pasted guide.
 - **No MCP server**: agents without a shell can't use a brain yet.
-- `somememos help setup` does not mention `SOMEMEMOS_CLIENT_ID`.

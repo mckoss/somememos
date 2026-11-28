@@ -5,7 +5,8 @@
 import { mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { storage } from '@somememos/core';
-import { type SqliteFileStores, openSqliteFiles } from '@somememos/sqlite-store/node';
+import type { V1UpgradeSource } from '@somememos/sqlite-store';
+import { type SqliteFileStores, openSqliteFiles, v1BackupPath } from '@somememos/sqlite-store/node';
 
 /** The sidecar directory inside a brain. */
 export const SIDECAR_DIR = '.somememos';
@@ -15,6 +16,12 @@ export const INDEX_FILE = 'index.sqlite';
 export interface OpenBrainStoresOptions extends storage.StoresOptions {
   /** How long to wait for another process's write lock, in ms. Default 5000. */
   readonly busyTimeoutMs?: number;
+  /**
+   * What converting a version 1 `events.sqlite` needs: the brain's current
+   * note paths (read only when the file is version 1). The file is first
+   * copied to `events.v1.sqlite` beside it.
+   */
+  readonly v1?: V1UpgradeSource;
 }
 
 /** A brain's SQLite stores. */
@@ -28,12 +35,15 @@ export function brainPaths(brainDir: string): {
   sidecarDir: string;
   eventsPath: string;
   indexPath: string;
+  /** Where a version 1 `events.sqlite` is kept when it is converted. */
+  v1BackupPath: string;
 } {
   const sidecarDir = join(resolve(brainDir), SIDECAR_DIR);
   return {
     sidecarDir,
     eventsPath: join(sidecarDir, EVENTS_FILE),
     indexPath: join(sidecarDir, INDEX_FILE),
+    v1BackupPath: v1BackupPath(join(sidecarDir, EVENTS_FILE)),
   };
 }
 
@@ -51,6 +61,7 @@ export function openBrainStores(
   mkdirSync(paths.sidecarDir, { recursive: true });
   const stores = openSqliteFiles({
     ...options,
+    backupV1: true,
     eventsPath: paths.eventsPath,
     indexPath: paths.indexPath,
   });
