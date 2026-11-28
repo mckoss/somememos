@@ -181,8 +181,10 @@ Nothing is lost. The server takes changes in the order they arrive, and More →
 - **A note deleted here but changed elsewhere** is kept, with the other device's changes. Delete it again if you no longer want it.
 - **A rename to a name another device gave something else first** is refused, and the note or folder keeps the name the server has: "Renaming or moving “memos/Plums.md” on this device couldn't be applied: another device gave something else that name in the same folder first. It keeps the name the server has, “memos/Stone fruit.md”." Rename it again to a free name if you like.
 - **A folder move that, with a move made elsewhere, would put a folder inside itself** is refused the same way.
-- **Two new notes with the same name in one folder** are both kept: the later one gets a conflict name, and appears under Review with the other beside it.
+- **Two new notes with the same name in one folder** are both kept: the later one gets a conflict name, and appears under Review with the other beside it. The device whose note was renamed is told so: "Another device gave a note the name “Soup.md” first, so the note made on this device is kept under a different name, …".
 - A change to a **source** (which can't change once it exists), or into an **excluded** folder, is refused; this device's version is kept as a note of its own where one was made.
+- A note or folder **the server can't keep where it is** (a name too long or with characters a synced path can't carry, or a folder with no role) is refused with a message saying so; rename or move it and it syncs at the next try.
+- **A server behind this device** (restored from a backup, or recreated) stops automatic sync with a message and **Compare again**, which sends this device's notes afresh; nothing is deleted.
 
 ## Storage and "Keep my data"
 
