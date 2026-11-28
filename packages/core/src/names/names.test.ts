@@ -612,6 +612,24 @@ describe('merged ids (aliases)', () => {
     expect(t.asOf(17).get(n('s2'))?.name).toBe('someday');
   });
 
+  it('merges an id it has never seen: it is an alias at once', () => {
+    const t = merged();
+    expect(
+      t.apply(
+        mergeRecord({ id: f('fresh'), object: 'folder', parent: null, name: null }, f('m2a')),
+        19,
+      ).ok,
+    ).toBe(true);
+    expect(
+      t.apply(mergeRecord({ id: n('nope'), object: 'note', parent: null, name: 'x' }, n('s1')), 20)
+        .ok,
+    ).toBe(true);
+    expect(t.resolveAlias(f('fresh'))).toBe(f('m2a'));
+    expect(t.apply(createNoteRecord(n('kid'), f('fresh'), 'Kid'), 21).ok).toBe(true);
+    expect(t.path(n('kid'))).toBe('memos2/Kid.md');
+    expect(t.resolveAlias(n('nope'))).toBe(n('s1'));
+  });
+
   it('puts a record made for a merged folder in its survivor', () => {
     const t = merged();
     expect(t.apply(createNoteRecord(n('late'), f('m2b'), 'Queued'), 19).ok).toBe(true);
@@ -687,11 +705,6 @@ describe('merged ids (aliases)', () => {
         'a folder with children',
         (t) => mergeRecord(t.get(f('arch'))!, f('memos')),
         { reason: 'folder-not-empty' },
-      ],
-      [
-        'an unknown id',
-        () => mergeRecord({ id: n('nope'), object: 'note', parent: null, name: 'x' }, n('s1')),
-        { reason: 'unknown-id' },
       ],
       [
         'an alias, again',

@@ -604,10 +604,16 @@ export class NameTable implements NameView {
   #checkMerge(record: NameRecord, old: HeadState | undefined): NameRejection | null {
     const { id, object } = record;
     const into = record.into as string;
-    if (!old) return { reason: 'unknown-id' };
+    // An id this table has never seen may be merged too: it becomes an alias
+    // at once. That is how a server records a folder (or a dangling target)
+    // another replica created with a name already taken: the replica's own
+    // records naming the id then land in the survivor (`sync`, PLAN.md
+    // section 4, "When two replicas disagree").
     if (into === id)
       return { reason: 'invalid-merge', detail: 'an object cannot merge into itself' };
-    if (object === 'folder') {
+    if (!old) {
+      // fall through to the survivor checks
+    } else if (object === 'folder') {
       if (old.parent === null) return { reason: 'unknown-id' };
       if ((this.#entries.get(id)?.size ?? 0) > 0) return { reason: 'folder-not-empty' };
     } else if (old.parent !== null) {
