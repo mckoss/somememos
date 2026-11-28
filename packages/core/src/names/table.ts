@@ -534,8 +534,8 @@ export class NameTable implements NameView {
   #linksByTarget = new Map<string, Set<string>>();
   /** Aliases by the id they were merged into. */
   #mergedFrom = new Map<string, Set<string>>();
-  /** Objects other than aliases by `normalizeDanglingKey` of their name. */
-  #nameKeys = new Map<string, Set<string>>();
+  /** Objects other than aliases by `normalizeDanglingKey` of their name (built on first use). */
+  #nameKeys: Map<string, Set<string>> | null = null;
   /** Each object's place in order of first appearance. */
   #order = new Map<string, number>();
   #nextOrder = 0;
@@ -591,7 +591,7 @@ export class NameTable implements NameView {
     t.#dangling = copySets(this.#dangling);
     t.#linksByTarget = copySets(this.#linksByTarget);
     t.#mergedFrom = copySets(this.#mergedFrom);
-    t.#nameKeys = copySets(this.#nameKeys);
+    t.#nameKeys = this.#nameKeys ? copySets(this.#nameKeys) : null;
     t.#order = new Map(this.#order);
     t.#nextOrder = this.#nextOrder;
     t.#revision = this.#revision;
@@ -712,7 +712,7 @@ export class NameTable implements NameView {
       addTo(this.#mergedFrom, s.into, id);
       return;
     }
-    if (s.name !== null) addTo(this.#nameKeys, nameKeyOf(s.name), id);
+    if (s.name !== null && this.#nameKeys) addTo(this.#nameKeys, nameKeyOf(s.name), id);
     if (s.parent !== null && s.name !== null) {
       let map = this.#entries.get(s.parent);
       if (!map) this.#entries.set(s.parent, (map = new Map()));
@@ -728,7 +728,7 @@ export class NameTable implements NameView {
       removeFrom(this.#mergedFrom, s.into, id);
       return;
     }
-    if (s.name !== null) removeFrom(this.#nameKeys, nameKeyOf(s.name), id);
+    if (s.name !== null && this.#nameKeys) removeFrom(this.#nameKeys, nameKeyOf(s.name), id);
     if (s.parent !== null && s.name !== null) {
       const map = this.#entries.get(s.parent);
       const key = entryKey(s.object, s.name);
@@ -875,6 +875,14 @@ export class NameTable implements NameView {
 
   /** As `NameSnapshot.withNameKey`, at the head. */
   withNameKey(key: string): string[] {
+    if (!this.#nameKeys) {
+      // Built on first use, then kept up to date.
+      this.#nameKeys = new Map();
+      for (const [id, st] of this.#head) {
+        if (st.into === undefined && st.name !== null)
+          addTo(this.#nameKeys, nameKeyOf(st.name), id);
+      }
+    }
     const set = this.#nameKeys.get(key);
     if (!set) return [];
     return [...set].sort((a, b) => (this.#order.get(a) as number) - (this.#order.get(b) as number));

@@ -592,7 +592,25 @@ async function indexChanges(
       role: file.role,
       date: file.date,
     });
-    await terms.replaceSections(file.id, parsed.title, parsed.sections);
+    // Text the same as indexed (a moved note, say): keep its sections unless
+    // they would change, so a folder move does not re-analyze every note in it.
+    let same = false;
+    if (!rebuild && sameText.has(file.id)) {
+      const old = await terms.sectionsOf(file.id);
+      same =
+        old.length === parsed.sections.length &&
+        old.every((o, i) => {
+          const n = parsed.sections[i] as markdown.Section;
+          return (
+            o.title === parsed.title &&
+            o.heading === n.heading &&
+            o.body === n.body &&
+            o.startLine === n.startLine &&
+            o.endLine === n.endLine
+          );
+        });
+    }
+    if (!same) await terms.replaceSections(file.id, parsed.title, parsed.sections);
     // Links into excluded territory are not indexed (no backlink, no
     // dangling target, no mention can name an excluded note).
     const links: NoteLink[] = linkedIds(stored, names)

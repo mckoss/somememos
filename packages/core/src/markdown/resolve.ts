@@ -25,9 +25,17 @@ export interface LinkResolver {
   resolve(target: string, sourcePath: string): LinkResolution;
 }
 
+// eslint-disable-next-line no-control-regex
+const ASCII = /^[\u0000-\u007f]*$/;
+
+/** `s.normalize('NFC')`, without the cost for plain ASCII (which NFC never changes). */
+export function nfc(s: string): string {
+  return ASCII.test(s) ? s : s.normalize('NFC');
+}
+
 /** Case- and Unicode-normalization-insensitive form used for name matching. */
 export function foldName(s: string): string {
-  return s.normalize('NFC').toLowerCase();
+  return nfc(s).toLowerCase();
 }
 
 const fold = foldName;
@@ -47,7 +55,7 @@ export function normalizeDanglingKey(target: string): string {
  * `normalizeDanglingKey` is the link's key.
  */
 export function danglingDisplay(target: string): string {
-  return stripMd(target.trim()).trim().normalize('NFC').replace(/\s+/g, ' ');
+  return nfc(stripMd(target.trim()).trim()).replace(/\s+/g, ' ');
 }
 
 /** The item a resolution refers to: the resolved path, or the dangling key. */
@@ -99,7 +107,7 @@ export class PathResolver implements LinkResolver {
     this.#byName = new Map();
     this.#owned = new Set();
     for (const path of paths) {
-      this.#exact.set(path.normalize('NFC'), path);
+      this.#exact.set(nfc(path), path);
       const key = fold(stripMd(baseName(path)));
       const list = this.#byName.get(key);
       if (list) list.push(path);
@@ -137,7 +145,7 @@ export class PathResolver implements LinkResolver {
   }
 
   add(path: string): void {
-    this.#exact.set(path.normalize('NFC'), path);
+    this.#exact.set(nfc(path), path);
     const list = this.#list(fold(stripMd(baseName(path))));
     let i = 0;
     while (i < list.length && byLengthThenName(list[i] as string, path) < 0) i++;
@@ -145,8 +153,8 @@ export class PathResolver implements LinkResolver {
   }
 
   remove(path: string): void {
-    const nfc = path.normalize('NFC');
-    if (this.#exact.get(nfc) === path) this.#exact.delete(nfc);
+    const exact = nfc(path);
+    if (this.#exact.get(exact) === path) this.#exact.delete(exact);
     const key = fold(stripMd(baseName(path)));
     if (!this.#byName.has(key)) return;
     const list = this.#list(key);
@@ -159,8 +167,8 @@ export class PathResolver implements LinkResolver {
   }
 
   #lookup(candidate: string): string | undefined {
-    const nfc = candidate.normalize('NFC');
-    return this.#exact.get(nfc) ?? this.#exact.get(`${nfc}.md`);
+    const n = nfc(candidate);
+    return this.#exact.get(n) ?? this.#exact.get(`${n}.md`);
   }
 
   resolve(rawTarget: string, sourcePath: string): LinkResolution {

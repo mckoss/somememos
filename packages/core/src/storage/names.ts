@@ -255,7 +255,7 @@ export class NamesReplay {
     for (let conflicts = 0; ; conflicts++) {
       try {
         if (!options.full) {
-          const quick = await this.#incremental(log, store);
+          const quick = (await this.#incremental(log, store)) ?? (await this.#adopt(log, store));
           if (quick) return quick;
         }
         return await this.#full(log, store);
@@ -325,6 +325,35 @@ export class NamesReplay {
       forked: false,
       refused: s.refused,
     };
+  }
+
+  /**
+   * Takes over the table the last `refreshNames` on these stores replayed,
+   * when nothing was appended and the head has not moved since: the table
+   * at a head is the same whoever replayed it. (A host refreshes, then opens
+   * the engine: the engine need not replay again.)
+   */
+  async #adopt(log: EventLog, store: NameStore): Promise<NamesRefresh | null> {
+    if (this.#state) return null;
+    const last = lastFull.get(store);
+    if (!last || last.log !== log) return null;
+    lastFull.delete(store);
+    if (last.table.revision !== last.head) return null;
+    if ((await store.head()) !== last.head || (await log.lastSeq()) !== last.lastSeq) return null;
+    this.#state = { ...last, refused: [...last.refused] };
+    return {
+      previous: last.head,
+      head: last.head,
+      table: last.table,
+      changed: false,
+      forked: false,
+      refused: this.#state.refused,
+    };
+  }
+
+  /** What the last full replay found, for `refreshNames` to hand on (`#adopt`). */
+  get replayed(): Readonly<ReplayState> | null {
+    return this.#state;
   }
 
   /** Replays every entry once against the stored chain. */
@@ -427,5 +456,13 @@ export async function refreshNames(
   store: NameStore,
   options: { readonly maxConflictRetries?: number } = {},
 ): Promise<NamesRefresh> {
-  return new NamesReplay().refresh(log, store, { ...options, full: true });
+  const replay = new NamesReplay();
+  const r = await replay.refresh(log, store, { ...options, full: true });
+  const state = replay.replayed;
+  // The caller owns the table returned; a copy is kept for the next replay.
+  if (state) lastFull.set(store, { ...state, table: r.table.clone() });
+  return r;
 }
+
+/** The latest `refreshNames` result of each store, until a `NamesReplay` takes it over. */
+const lastFull = new WeakMap<NameStore, ReplayState>();

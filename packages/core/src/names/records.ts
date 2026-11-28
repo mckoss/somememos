@@ -1,6 +1,7 @@
 // Name records: every change to an object's (parent folder, name) pair, and
 // to a link's target. The name table is derived by replaying them in order.
 
+import { nfc } from '../markdown/resolve.js';
 import { isNoteId, type ObjectKind } from './ids.js';
 
 /**
@@ -98,7 +99,7 @@ export function validateDanglingName(name: string): NameProblem | null {
 }
 
 function commonProblem(name: string): NameProblem | null {
-  if (name.normalize('NFC') !== name) return 'not-nfc';
+  if (nfc(name) !== name) return 'not-nfc';
   if (CONTROL.test(name)) return 'control';
   if (name.trim() !== name) return 'whitespace';
   return null;
