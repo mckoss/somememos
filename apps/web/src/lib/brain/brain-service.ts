@@ -171,6 +171,16 @@ export async function openBrainService(
     // A config change interrupted before its re-index finished is finished now.
     await engine.reconcileConfig({ stores, text, config });
     current = makeEngine();
+    // The conversion stores the notes' text but indexes nothing: without a
+    // first index pass the converted notes are in no list, search or link
+    // index. Run it here, as a baseline (no events), until it has run once.
+    if (
+      stores.storedV1Conversion() !== null &&
+      (await current.status()).firstIndexedAt === null &&
+      (await text.list()).length > 0
+    ) {
+      await current.index();
+    }
     await settleUpgrade(stores.meta, async () => (await current.status()).changes);
   };
 
