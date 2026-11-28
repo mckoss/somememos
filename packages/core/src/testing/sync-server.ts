@@ -1,0 +1,296 @@
+// A small, faithful in-memory model of a sync protocol 2 server (PLAN.md
+// section 7, "Sync protocol, version 2", and the conflict table in section 4,
+// "When two replicas disagree"). Tests sync engine replicas through it; the
+// real server (`packages/server`) reads it as the reference for the rules.
+// It keeps no git history, pages nothing, and has no shared config.
+//
+// The rules, applied per request in `seq` order on top of the server's names:
+//
+// - Every accepted change (a name record, a note version or delete, an event,
+//   a change record) takes the next mutation number. The name table replays
+//   accepted records with seq = mutation.
+// - `name` ops (deduplicated by the entry's id: a retry is `duplicate`):
+//   - the same object renamed or moved by two replicas: the later arrival wins;
+//   - a rename or move to a name already taken in that folder: `rejected`,
+//     `name-taken`, with `name` = the object's name on the server;
+//   - a folder moved inside itself: `rejected`, `cycle`;
+//   - a new note whose name is taken in its folder: accepted as
+//     `<name>.conflict-<client>-<date>` (`result.name`, and the record applied
+//     comes back in `names`);
+//   - a new folder whose name is taken by a folder: merged, the new id an
+//     alias of the old (`mergedInto`), so records placing things in it land
+//     in the survivor;
+//   - a new dangling target (a note with no folder) whose key matches an
+//     unplaced note: merged into it the same way;
+//   - placing a note another replica already placed, or that is an alias
+//     (a dangling target claimed twice): `rejected`, `claimed`;
+//   - a name in excluded territory: `rejected`, `excluded`;
+//   - anything else the table refuses: `rejected`, `invalid`.
+// - `write` ops: applied when `baseHash` is the note's current hash (null:
+//   no text); the same text again is `duplicate`; otherwise `conflict` with the
+//   current hash and text. A write to an existing `source` note is `rejected`,
+//   `source-immutable`; to an excluded note, `rejected`, `excluded`.
+// - `delete` ops: the same base check; deleting text that is already gone is
+//   `duplicate`.
+// - Dependencies: an op on an object whose earlier op in the request failed
+//   (rejected, or a stale write or delete), or whose folder or link target
+//   failed, is `rejected`, `depends-on-rejected`. So a stale delete keeps the
+//   note whole: its delete name record after it is rejected too.
+// - Every failed `write` or `delete` carries the server's current hash and
+//   text (null when it has none), so the copy can take them.
+// - Events and change records are deduplicated by id.
+// - The response holds every name entry, note state, event and change record
+//   after the request's `since` (the copy's own included), and the counter.
+
+import { createRoleClassifier, type RoleClassifier } from '../markdown/roles.js';
+import { normalizeDanglingKey } from '../markdown/resolve.js';
+import { mergeRecord, type NameRecord } from '../names/records.js';
+import { NameTable, entryKey } from '../names/table.js';
+import type { BrainConfig } from '../storage/config.js';
+import { contentHash } from '../storage/content.js';
+import type { ChangeInput, EventInput, NoteId, RejectReason } from '../storage/types.js';
+import { conflictName, type SyncOpResult, type SyncResponse } from '../sync/protocol.js';
+import { SyncRequestSchema, issueMessage, parseWith } from '../sync/schema.js';
+
+interface Entry {
+  readonly id: string;
+  readonly record: NameRecord;
+  readonly time: number;
+  readonly client: string;
+  readonly mutation: number;
+}
+
+export interface ModelServerOptions {
+  /** The brain's folder roles (for `source` and `excluded`). Default: none declared. */
+  readonly roles?: BrainConfig['roles'];
+  /** The clock, Unix seconds, for conflict names' dates. */
+  readonly now?: () => number;
+}
+
+/** The model server (see the top of this file). */
+export class ModelSyncServer {
+  mutation = 0;
+  readonly table = new NameTable();
+  readonly entries: Entry[] = [];
+  readonly texts = new Map<NoteId, { text: string; hash: string }>();
+  readonly #classifier: RoleClassifier;
+  readonly #now: () => number;
+  readonly #entryIds = new Map<string, number>();
+  readonly #noteChanged = new Map<NoteId, number>();
+  readonly #events: { e: EventInput; mutation: number }[] = [];
+  readonly #eventIds = new Set<string>();
+  readonly #changes: { c: ChangeInput; mutation: number }[] = [];
+  readonly #changeIds = new Set<string>();
+  /** Every request's results, in order, for tests that check what was reported. */
+  readonly log: { client: string; results: SyncOpResult[] }[] = [];
+
+  constructor(options: ModelServerOptions = {}) {
+    this.#classifier = createRoleClassifier(options.roles ?? {});
+    this.#now = options.now ?? (() => Math.floor(Date.now() / 1000));
+  }
+
+  /** Answers one sync request (as `POST /api/brains/{brain}/sync` would). Throws on a malformed request. */
+  async handle(request: unknown): Promise<SyncResponse> {
+    const parsed = parseWith(SyncRequestSchema, JSON.parse(JSON.stringify(request)));
+    if (!parsed.ok) throw new Error(`bad request: ${issueMessage(parsed.issue)}`);
+    const req = parsed.value;
+    const client = req.client ?? 'unknown';
+    const failed = new Set<string>();
+    const results: SyncOpResult[] = [];
+    for (const op of req.ops) {
+      if (op.op === 'name') results.push(this.#name(op, client, failed));
+      else results.push(await this.#text(op, failed));
+    }
+    for (const e of req.events) {
+      if (this.#eventIds.has(e.id)) continue;
+      this.#eventIds.add(e.id);
+      this.#events.push({ e: { ...e }, mutation: ++this.mutation });
+    }
+    for (const c of req.changes) {
+      if (this.#changeIds.has(c.id)) continue;
+      this.#changeIds.add(c.id);
+      const change: ChangeInput = {
+        id: c.id,
+        time: c.time,
+        client: c.client,
+        message: c.message ?? null,
+        op: c.op ?? null,
+        notes: [...(c.notes ?? [])],
+        conflictOf: c.conflictOf ?? null,
+      };
+      this.#changes.push({ c: change, mutation: ++this.mutation });
+    }
+    this.log.push({ client, results });
+    const since = req.since;
+    const notes: SyncResponse['notes'][number][] = [];
+    for (const [id, m] of [...this.#noteChanged].sort((a, b) => a[1] - b[1])) {
+      if (m <= since) continue;
+      const t = this.texts.get(id);
+      notes.push(t ? { id, hash: t.hash, text: t.text } : { id, deleted: true });
+    }
+    const response: SyncResponse = {
+      protocol: 2,
+      mutation: this.mutation,
+      more: false,
+      results,
+      names: this.entries
+        .filter((e) => e.mutation > since)
+        .map((e) => ({
+          mutation: e.mutation,
+          id: e.id,
+          time: e.time,
+          client: e.client,
+          record: e.record,
+        })),
+      notes,
+      events: this.#events.filter((x) => x.mutation > since).map((x) => x.e),
+      changes: this.#changes
+        .filter((x) => x.mutation > since)
+        .map((x) => ({ ...x.c, conflictOf: x.c.conflictOf ?? null })),
+    };
+    return JSON.parse(JSON.stringify(response)) as SyncResponse;
+  }
+
+  /** Every accepted event's id (the server's log). */
+  eventIds(): string[] {
+    return this.#events.map((x) => x.e.id);
+  }
+
+  #rejected(seq: number, reason: RejectReason, extra: Partial<SyncOpResult> = {}): SyncOpResult {
+    return { seq, status: 'rejected', reason, ...extra };
+  }
+
+  #excludedPath(record: NameRecord): boolean {
+    if (record.parent === null || record.name === null) return false;
+    const folder = this.table.path(this.table.resolveAlias(record.parent));
+    if (folder === null) return false;
+    const file = record.object === 'folder' ? `${record.name}/x.md` : `${record.name}.md`;
+    const path = folder === '' ? file : `${folder}/${file}`;
+    return this.#classifier.classify(path)?.role === 'excluded';
+  }
+
+  #name(
+    op: { seq: number; id: string; time: number; record: NameRecord },
+    client: string,
+    failed: Set<string>,
+  ): SyncOpResult {
+    const done = this.#entryIds.get(op.id);
+    if (done !== undefined) return { seq: op.seq, status: 'duplicate', mutation: done };
+    const rec = op.record;
+    const deps = [rec.id, rec.parent, rec.target].filter((d): d is string => typeof d === 'string');
+    if (deps.some((d) => failed.has(d))) {
+      failed.add(rec.id);
+      return this.#rejected(op.seq, 'depends-on-rejected');
+    }
+    if (this.#excludedPath(rec)) {
+      failed.add(rec.id);
+      return this.#rejected(op.seq, 'excluded');
+    }
+    const t = this.table;
+    let applied: NameRecord = rec;
+    const extra: Partial<SyncOpResult> = {};
+    const next = this.mutation + 1;
+    if (rec.op === 'create' && rec.object === 'note' && rec.parent !== null) {
+      const existing = t.get(rec.id);
+      if (t.isAlias(rec.id) || (existing && existing.parent !== null)) {
+        failed.add(rec.id);
+        return this.#rejected(op.seq, 'claimed');
+      }
+      const check = t.check(rec, next);
+      if (!check.ok && check.reason === 'name-taken') {
+        const parent = t.resolveAlias(rec.parent);
+        const taken = (candidate: string) =>
+          t
+            .children(parent)
+            .some(
+              (c) => c.name !== null && entryKey(c.object, c.name) === entryKey('note', candidate),
+            );
+        const date = new Date(this.#now() * 1000).toISOString().slice(0, 10);
+        const name = conflictName(rec.name as string, client, date, taken);
+        applied = { ...rec, name };
+        extra.name = name;
+      }
+    } else if (rec.op === 'create' && rec.object === 'note' && rec.parent === null) {
+      if (!t.get(rec.id) && rec.name !== null) {
+        const first = t.danglingByKey(normalizeDanglingKey(rec.name))[0];
+        if (first !== undefined) {
+          applied = mergeRecord({ id: rec.id, object: 'note', parent: null, name: null }, first);
+          extra.mergedInto = first;
+        }
+      }
+    } else if (rec.op === 'create' && rec.object === 'folder') {
+      const check = t.check(rec, next);
+      if (
+        !check.ok &&
+        check.reason === 'name-taken' &&
+        check.object === 'folder' &&
+        !t.get(rec.id)
+      ) {
+        applied = mergeRecord(
+          { id: rec.id, object: 'folder', parent: null, name: null },
+          check.existing,
+        );
+        extra.mergedInto = check.existing;
+      }
+    }
+    const result = t.apply(applied, next);
+    if (!result.ok) {
+      failed.add(rec.id);
+      if (result.reason === 'name-taken') {
+        const name = t.get(rec.id)?.name;
+        return this.#rejected(op.seq, 'name-taken', name ? { name } : {});
+      }
+      if (result.reason === 'cycle') return this.#rejected(op.seq, 'cycle');
+      return this.#rejected(op.seq, 'invalid');
+    }
+    this.mutation = next;
+    this.entries.push({ id: op.id, record: applied, time: op.time, client, mutation: next });
+    this.#entryIds.set(op.id, next);
+    return { seq: op.seq, status: 'applied', mutation: next, ...extra };
+  }
+
+  async #text(
+    op:
+      | { seq: number; op: 'write'; id: string; baseHash: string | null; text: string }
+      | { seq: number; op: 'delete'; id: string; baseHash: string },
+    failed: Set<string>,
+  ): Promise<SyncOpResult> {
+    const cur = this.texts.get(op.id);
+    const current = { currentHash: cur?.hash ?? null, currentText: cur?.text ?? null };
+    if (failed.has(op.id)) return this.#rejected(op.seq, 'depends-on-rejected', current);
+    if (this.table.isAlias(op.id)) {
+      failed.add(op.id);
+      return this.#rejected(op.seq, 'claimed', current);
+    }
+    const path = this.table.path(op.id);
+    const role = path === null ? null : (this.#classifier.classify(path)?.role ?? null);
+    if (role === 'excluded') {
+      failed.add(op.id);
+      return this.#rejected(op.seq, 'excluded', current);
+    }
+    const curHash = cur?.hash ?? null;
+    if (op.op === 'write') {
+      if (cur && cur.text === op.text) return { seq: op.seq, status: 'duplicate', hash: cur.hash };
+      if (op.baseHash !== curHash) {
+        failed.add(op.id);
+        return { seq: op.seq, status: 'conflict', ...current };
+      }
+      if (role === 'source' && cur) {
+        failed.add(op.id);
+        return this.#rejected(op.seq, 'source-immutable', current);
+      }
+      const hash = await contentHash(op.text);
+      this.texts.set(op.id, { text: op.text, hash });
+      this.#noteChanged.set(op.id, ++this.mutation);
+      return { seq: op.seq, status: 'applied', mutation: this.mutation, hash };
+    }
+    if (curHash === null) return { seq: op.seq, status: 'duplicate' };
+    if (op.baseHash !== curHash) {
+      failed.add(op.id);
+      return { seq: op.seq, status: 'conflict', ...current };
+    }
+    this.texts.delete(op.id);
+    this.#noteChanged.set(op.id, ++this.mutation);
+    return { seq: op.seq, status: 'applied', mutation: this.mutation };
+  }
+}

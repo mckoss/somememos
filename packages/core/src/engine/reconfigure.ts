@@ -16,7 +16,7 @@
 //    record ever names an excluded path.
 //
 // Nothing is deleted: the note text of a newly excluded folder stays where
-// it is (files on disk, the browser's content table, the server's git
+// it is (files on disk, the browser's text table, the server's git
 // repository). It is only no longer indexed, logged, shown or synced, and it
 // returns if the folder stops being excluded.
 //
@@ -24,20 +24,21 @@
 // a host whose config can change behind its back (the CLI's `config.json`)
 // can notice and reconcile (`reconcileConfig`).
 
-import { runIndexPass, type IndexSummary } from '../indexing/pass.js';
+import type { IndexSummary } from '../indexing/pass.js';
 import { readUncommitted, writeUncommitted } from '../indexing/state.js';
 import * as markdown from '../markdown/index.js';
 import { parseBrainConfig, serializeBrainConfig, type BrainConfig } from '../storage/config.js';
-import type { ContentStore } from '../storage/content.js';
+import type { NoteTextStore, WorkingFolder } from '../storage/content.js';
 import type { Stores } from '../storage/types.js';
 import { sharedConfigKey } from '../sync/config.js';
+import { BrainContext, META_APPLIED_CONFIG } from './context.js';
 
-/** Durable meta: the config the index was last built for (`serializeBrainConfig`). */
-export const META_APPLIED_CONFIG = 'config.applied';
+export { META_APPLIED_CONFIG } from './context.js';
 
 export interface ConfigChangeOptions {
   readonly stores: Stores;
-  readonly content: ContentStore;
+  /** The brain's text (`EngineOptions.text`). */
+  readonly text: NoteTextStore | WorkingFolder;
   /** The config the brain was indexed with. */
   readonly from: BrainConfig;
   /** The config to use from now on. */
@@ -47,21 +48,18 @@ export interface ConfigChangeOptions {
 
 /** Re-indexes a brain for a new config (see the top of this file). Returns the rebuild's summary. */
 export async function applyConfigChange(options: ConfigChangeOptions): Promise<IndexSummary> {
-  const { stores, content, from, to } = options;
+  const { stores, text, from, to } = options;
   const now = options.now ? { now: options.now } : {};
-  await runIndexPass({ stores, content, config: from, ...now });
-  const summary = await runIndexPass({
-    stores,
-    content,
-    config: to,
-    ...now,
-    rebuild: true,
-    record: false,
-  });
+  await new BrainContext({ stores, text, config: from, ...now }).pass();
+  const after = new BrainContext({ stores, text, config: to, ...now });
+  const summary = await after.pass({ rebuild: true, record: false });
   const classifier = markdown.createRoleClassifier(to.roles);
+  const { table } = await after.names();
   const pending = await readUncommitted(stores.meta);
-  const kept = pending.filter((p) => {
-    const role = classifier.classify(p)?.role;
+  const kept = pending.filter((id) => {
+    const path = table.path(id);
+    if (path === null) return true;
+    const role = classifier.classify(path)?.role;
     return role !== undefined && role !== 'excluded';
   });
   if (kept.length !== pending.length) await writeUncommitted(stores.meta, kept);
@@ -77,7 +75,7 @@ export async function applyConfigChange(options: ConfigChangeOptions): Promise<I
  */
 export async function reconcileConfig(options: {
   readonly stores: Stores;
-  readonly content: ContentStore;
+  readonly text: NoteTextStore | WorkingFolder;
   readonly config: BrainConfig;
   readonly now?: () => number;
 }): Promise<IndexSummary | null> {
