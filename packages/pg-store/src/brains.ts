@@ -2,7 +2,7 @@
 
 import { type Queryable, query } from './db.js';
 
-/** Creates the brain's rows if they are missing (its `brains` and `index_state` rows). */
+/** Creates the brain's rows if they are missing (its `brains` and `index_state` rows). A new brain is log format 2. */
 export async function ensureBrain(q: Queryable, brainId: string, now: number): Promise<void> {
   if (typeof brainId !== 'string' || brainId === '') {
     throw new RangeError('brainId must be a non-empty string');
@@ -35,6 +35,21 @@ export async function mutationSeq(q: Queryable, brainId: string): Promise<number
   );
   if (!rows[0]) throw new RangeError(`no such brain: ${brainId}`);
   return rows[0].mutation_seq;
+}
+
+/**
+ * The brain's log format (PLAN.md section 4, "Migration"): 1 for a brain
+ * stored before migration 6 and not converted yet (`convertBrainV1`), 2
+ * otherwise. Throws a RangeError for a brain that does not exist.
+ */
+export async function logFormat(q: Queryable, brainId: string): Promise<1 | 2> {
+  const { rows } = await query<{ log_format: number }>(
+    q,
+    `SELECT log_format FROM brains WHERE brain_id = $1`,
+    [brainId],
+  );
+  if (!rows[0]) throw new RangeError(`no such brain: ${brainId}`);
+  return rows[0].log_format === 1 ? 1 : 2;
 }
 
 /**
