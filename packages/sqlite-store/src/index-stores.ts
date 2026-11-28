@@ -1,7 +1,7 @@
 // The derived stores over `index.sqlite`: scores and the fold cursor, notes
 // and links, and the term index. Synchronous, like the event log.
 
-import { keyword, storage, timescore } from '@somememos/core';
+import { keyword, names, storage, timescore } from '@somememos/core';
 import { atomic, type Db } from './db.js';
 
 const { compareStrings } = storage;
@@ -166,21 +166,8 @@ export class SqliteScoreStore implements storage.ScoreStore {
         storage.assertValidScoreOp(op, batch.halfLives);
         if (op.type === 'add') {
           add(op.item, op.kind, op.halfLife, op.logScore);
-        } else if (op.type === 'last') {
+        } else {
           putLast.run({ item: op.item, kind: op.kind, time: op.time });
-        } else if (op.from !== op.to) {
-          const rows = db.all<ScoreRow>(
-            `SELECT item, kind, half_life, log_score FROM scores WHERE item = :item`,
-            { item: op.from },
-          );
-          for (const row of rows) add(op.to, row.kind, row.half_life, row.log_score);
-          db.run(`DELETE FROM scores WHERE item = :item`, { item: op.from });
-          const lasts = db.all<{ kind: string; time: number }>(
-            `SELECT kind, time FROM burst_last WHERE item = :item`,
-            { item: op.from },
-          );
-          for (const row of lasts) putLast.run({ item: op.to, kind: row.kind, time: row.time });
-          db.run(`DELETE FROM burst_last WHERE item = :item`, { item: op.from });
         }
       }
       setMeta(db, META_FOLD_CURSOR, String(batch.toCursor));
@@ -205,6 +192,7 @@ export class SqliteScoreStore implements storage.ScoreStore {
 // Notes and links
 
 interface NoteRow {
+  id: string;
   path: string;
   title: string;
   content_hash: string;
@@ -215,6 +203,7 @@ interface NoteRow {
 
 function toNote(row: NoteRow): storage.NoteRecord {
   return {
+    id: row.id,
     path: row.path,
     title: row.title,
     contentHash: row.content_hash,
@@ -223,6 +212,8 @@ function toNote(row: NoteRow): storage.NoteRecord {
     date: row.date,
   };
 }
+
+const NOTE_COLUMNS = 'id, path, title, content_hash, mtime, role, date';
 
 export class SqliteNoteStore implements storage.NoteStore {
   private readonly db: Db;
@@ -233,12 +224,13 @@ export class SqliteNoteStore implements storage.NoteStore {
   upsertNote(note: storage.NoteRecord): void {
     storage.assertValidNote(note);
     this.db.run(
-      `INSERT INTO notes (path, title, content_hash, mtime, role, date)
-       VALUES (:path, :title, :hash, :mtime, :role, :date)
-       ON CONFLICT (path) DO UPDATE SET title = excluded.title,
+      `INSERT INTO notes (${NOTE_COLUMNS})
+       VALUES (:id, :path, :title, :hash, :mtime, :role, :date)
+       ON CONFLICT (id) DO UPDATE SET path = excluded.path, title = excluded.title,
          content_hash = excluded.content_hash, mtime = excluded.mtime,
          role = excluded.role, date = excluded.date`,
       {
+        id: note.id,
         path: note.path,
         title: note.title,
         hash: note.contentHash,
@@ -249,64 +241,59 @@ export class SqliteNoteStore implements storage.NoteStore {
     );
   }
 
-  removeNote(path: string): boolean {
+  removeNote(id: storage.NoteId): boolean {
     return atomic(this.db, () => {
-      this.db.run(`DELETE FROM links WHERE source = :path`, { path });
-      return this.db.run(`DELETE FROM notes WHERE path = :path`, { path }).changes > 0;
+      this.db.run(`DELETE FROM links WHERE source = :id`, { id });
+      return this.db.run(`DELETE FROM notes WHERE id = :id`, { id }).changes > 0;
     });
   }
 
-  getNote(path: string): storage.NoteRecord | undefined {
-    const row = this.db.get<NoteRow>(`SELECT * FROM notes WHERE path = :path`, { path });
+  getNote(id: storage.NoteId): storage.NoteRecord | undefined {
+    const row = this.db.get<NoteRow>(`SELECT ${NOTE_COLUMNS} FROM notes WHERE id = :id`, { id });
     return row ? toNote(row) : undefined;
   }
 
   listNotes(filter?: { readonly role?: storage.NoteRole }): storage.NoteRecord[] {
     const rows =
       filter?.role === undefined
-        ? this.db.all<NoteRow>(`SELECT * FROM notes`)
-        : this.db.all<NoteRow>(`SELECT * FROM notes WHERE role = :role`, { role: filter.role });
-    return rows.map(toNote).sort((a, b) => compareStrings(a.path, b.path));
+        ? this.db.all<NoteRow>(`SELECT ${NOTE_COLUMNS} FROM notes`)
+        : this.db.all<NoteRow>(`SELECT ${NOTE_COLUMNS} FROM notes WHERE role = :role`, {
+            role: filter.role,
+          });
+    // Sorted in JavaScript (UTF-16 order), as every store sorts.
+    return rows
+      .map(toNote)
+      .sort((a, b) => compareStrings(a.path, b.path) || compareStrings(a.id, b.id));
   }
 
-  replaceLinks(source: string, links: readonly storage.NoteLink[]): void {
-    const byTarget = new Map<string, { dangling: boolean; display: string | null }>();
+  replaceLinks(source: storage.NoteId, links: readonly storage.NoteLink[]): void {
+    const byTarget = new Map<string, boolean>();
     for (const link of links) {
-      if (typeof link.target !== 'string' || link.target === '') {
-        throw new RangeError('link target must be a non-empty string');
-      }
-      byTarget.set(link.target, {
-        dangling: Boolean(link.dangling),
-        display: storage.linkDisplay(link) ?? null,
-      });
+      storage.assertValidLink(link);
+      byTarget.set(link.target, Boolean(link.dangling));
     }
     atomic(this.db, () => {
       this.db.run(`DELETE FROM links WHERE source = :source`, { source });
       const insert = this.db.prepare(
-        `INSERT INTO links (source, target, dangling, display)
-         VALUES (:source, :target, :dangling, :display)`,
+        `INSERT INTO links (source, target, dangling) VALUES (:source, :target, :dangling)`,
       );
-      for (const [target, { dangling, display }] of byTarget) {
-        insert.run({ source, target, dangling: dangling ? 1 : 0, display });
+      for (const [target, dangling] of byTarget) {
+        insert.run({ source, target, dangling: dangling ? 1 : 0 });
       }
     });
   }
 
-  linksFrom(source: string): storage.NoteLink[] {
+  linksFrom(source: storage.NoteId): storage.NoteLink[] {
     return this.db
-      .all<{ target: string; dangling: number; display: string | null }>(
-        `SELECT target, dangling, display FROM links WHERE source = :source`,
+      .all<{ target: string; dangling: number }>(
+        `SELECT target, dangling FROM links WHERE source = :source`,
         { source },
       )
-      .map((r) =>
-        r.display === null
-          ? { target: r.target, dangling: r.dangling !== 0 }
-          : { target: r.target, dangling: r.dangling !== 0, display: r.display },
-      )
+      .map((r) => ({ target: r.target, dangling: r.dangling !== 0 }))
       .sort((a, b) => compareStrings(a.target, b.target));
   }
 
-  backlinks(target: string): string[] {
+  backlinks(target: storage.NoteId): storage.NoteId[] {
     return this.db
       .all<{ source: string }>(`SELECT source FROM links WHERE target = :target`, { target })
       .map((r) => r.source)
@@ -315,9 +302,9 @@ export class SqliteNoteStore implements storage.NoteStore {
 
   danglingTargets(): storage.DanglingCount[] {
     return storage.danglingCounts(
-      this.db.all<{ key: string; display: string | null }>(
-        `SELECT target AS key, display FROM links WHERE dangling = 1`,
-      ),
+      this.db
+        .all<{ target: string }>(`SELECT target FROM links WHERE dangling = 1`)
+        .map((r) => r.target),
     );
   }
 }
@@ -326,7 +313,7 @@ export class SqliteNoteStore implements storage.NoteStore {
 // Term index
 
 interface SectionRow {
-  path: string;
+  note: string;
   idx: number;
   title: string;
   heading: string | null;
@@ -340,8 +327,8 @@ interface SectionRow {
 
 function toSection(row: SectionRow): storage.StoredSection {
   return {
-    id: storage.sectionId(row.path, row.idx),
-    path: row.path,
+    id: storage.sectionId(row.note, row.idx),
+    note: row.note,
     index: row.idx,
     title: row.title,
     heading: row.heading,
@@ -353,7 +340,7 @@ function toSection(row: SectionRow): storage.StoredSection {
 }
 
 const SECTION_COLUMNS =
-  'path, idx, title, heading, body, start_line, end_line, title_len, heading_len, body_len';
+  'note, idx, title, heading, body, start_line, end_line, title_len, heading_len, body_len';
 
 export class SqliteTermIndex implements storage.TermIndex {
   private readonly db: Db;
@@ -378,17 +365,23 @@ export class SqliteTermIndex implements storage.TermIndex {
     return storage.compareAnalyzers(this.current, requested);
   }
 
-  replaceSections(path: string, title: string, sections: readonly storage.SectionInput[]): void {
-    if (typeof path !== 'string' || path === '') throw new RangeError('path must be non-empty');
+  replaceSections(
+    note: storage.NoteId,
+    title: string,
+    sections: readonly storage.SectionInput[],
+  ): void {
+    if (typeof note !== 'string' || !names.isNoteId(note)) {
+      throw new RangeError('note must be a note id');
+    }
     const analyzed = sections.map((s) =>
       keyword.analyzeSection({ title, heading: s.heading ?? '', body: s.body }, this.current),
     );
     const db = this.db;
     atomic(db, () => {
-      this.removeSections(path);
+      this.removeSections(note);
       const insertSection = db.prepare(
         `INSERT INTO sections (${SECTION_COLUMNS})
-         VALUES (:path, :idx, :title, :heading, :body, :start, :end, :tl, :hl, :bl)`,
+         VALUES (:note, :idx, :title, :heading, :body, :start, :end, :tl, :hl, :bl)`,
       );
       const insertPosting = db.prepare(
         `INSERT INTO postings (term, section, title_tf, heading_tf, body_tf, positions)
@@ -397,7 +390,7 @@ export class SqliteTermIndex implements storage.TermIndex {
       sections.forEach((s, idx) => {
         const a = analyzed[idx] as keyword.AnalyzedSection;
         const { lastInsertRowid: section } = insertSection.run({
-          path,
+          note,
           idx,
           title,
           heading: s.heading,
@@ -422,13 +415,13 @@ export class SqliteTermIndex implements storage.TermIndex {
     });
   }
 
-  removeSections(path: string): boolean {
+  removeSections(note: storage.NoteId): boolean {
     return atomic(this.db, () => {
       this.db.run(
-        `DELETE FROM postings WHERE section IN (SELECT id FROM sections WHERE path = :path)`,
-        { path },
+        `DELETE FROM postings WHERE section IN (SELECT id FROM sections WHERE note = :note)`,
+        { note },
       );
-      return this.db.run(`DELETE FROM sections WHERE path = :path`, { path }).changes > 0;
+      return this.db.run(`DELETE FROM sections WHERE note = :note`, { note }).changes > 0;
     });
   }
 
@@ -436,16 +429,16 @@ export class SqliteTermIndex implements storage.TermIndex {
     const parsed = storage.parseSectionId(id);
     if (!parsed) return undefined;
     const row = this.db.get<SectionRow>(
-      `SELECT ${SECTION_COLUMNS} FROM sections WHERE path = :path AND idx = :idx`,
-      { path: parsed.path, idx: parsed.index },
+      `SELECT ${SECTION_COLUMNS} FROM sections WHERE note = :note AND idx = :idx`,
+      { note: parsed.note, idx: parsed.index },
     );
     return row ? toSection(row) : undefined;
   }
 
-  sectionsOf(path: string): storage.StoredSection[] {
+  sectionsOf(note: storage.NoteId): storage.StoredSection[] {
     return this.db
-      .all<SectionRow>(`SELECT ${SECTION_COLUMNS} FROM sections WHERE path = :path ORDER BY idx`, {
-        path,
+      .all<SectionRow>(`SELECT ${SECTION_COLUMNS} FROM sections WHERE note = :note ORDER BY idx`, {
+        note,
       })
       .map(toSection);
   }
@@ -489,9 +482,9 @@ export class SqliteTermIndex implements storage.TermIndex {
     );
   }
 
-  postings(term: string, options: { readonly withPositions: boolean }): keyword.Posting[] {
+  postings(term: string, options?: { readonly withPositions?: boolean }): keyword.Posting[] {
     const rows = this.db.all<{
-      path: string;
+      note: string;
       idx: number;
       title_len: number;
       heading_len: number;
@@ -501,7 +494,7 @@ export class SqliteTermIndex implements storage.TermIndex {
       body_tf: number;
       positions: Uint8Array;
     }>(
-      `SELECT s.path, s.idx, s.title_len, s.heading_len, s.body_len,
+      `SELECT s.note, s.idx, s.title_len, s.heading_len, s.body_len,
               p.title_tf, p.heading_tf, p.body_tf, p.positions
        FROM postings p JOIN sections s ON s.id = p.section
        WHERE p.term = :term`,
@@ -510,10 +503,10 @@ export class SqliteTermIndex implements storage.TermIndex {
     return rows.map((r) => {
       const tf = { title: r.title_tf, heading: r.heading_tf, body: r.body_tf };
       const posting: keyword.Posting = {
-        id: storage.sectionId(r.path, r.idx),
+        id: storage.sectionId(r.note, r.idx),
         tf,
         lengths: { title: r.title_len, heading: r.heading_len, body: r.body_len },
-        ...(options.withPositions ? { positions: storage.decodePositions(r.positions, tf) } : {}),
+        ...(options?.withPositions ? { positions: storage.decodePositions(r.positions, tf) } : {}),
       };
       return posting;
     });
