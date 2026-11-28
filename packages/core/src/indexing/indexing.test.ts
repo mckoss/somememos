@@ -1,15 +1,32 @@
 import { describe, expect, it } from 'vitest';
 import { createRoleClassifier } from '../markdown/roles.js';
 import { hasNonMarkdownExtension } from '../markdown/paths.js';
+import { ROOT_FOLDER_ID, derivedId as idFor } from '../names/ids.js';
+import { createFolderRecord, createNoteRecord, renameRecord } from '../names/records.js';
+import { NameTable } from '../names/table.js';
 import { parseBrainConfig } from '../storage/config.js';
-import { createMemoryContentStore, type ContentStore } from '../storage/content.js';
+import { createMemoryTextStore, type NoteTextStore } from '../storage/content.js';
 import { createMemoryStores } from '../storage/memory.js';
-import { derivedId, listContent, runIndexPass } from './pass.js';
+import { derivedId, listNotes, runIndexPass } from './pass.js';
 
+// All data here is invented.
 const config = parseBrainConfig({
   clientId: 'c',
   roles: { memo: ['memos/'], excluded: ['private/'] },
 });
+const memos = idFor('folder', 'memos');
+const priv = idFor('folder', 'private');
+const n = (name: string) => idFor('note', name);
+
+/** A table with memos/ and private/, and the given notes in memos/. */
+function table(...names: string[]): NameTable {
+  const t = new NameTable();
+  let seq = 0;
+  t.apply(createFolderRecord(memos, ROOT_FOLDER_ID, 'memos'), ++seq);
+  t.apply(createFolderRecord(priv, ROOT_FOLDER_ID, 'private'), ++seq);
+  for (const name of names) t.apply(createNoteRecord(n(name), memos, name), ++seq);
+  return t;
+}
 
 describe('derivedId', () => {
   it('is ix- plus SHA-256 of the parts joined by NUL (ids already in event logs)', async () => {
@@ -30,70 +47,85 @@ describe('attachment targets', () => {
   });
 });
 
-describe('listContent', () => {
-  it('classifies markdown files, keeps excluded ones apart, and ignores the rest', async () => {
-    const content = createMemoryContentStore({ now: () => 1 });
-    for (const path of ['memos/a.md', 'private/p.md', 'other/x.md', 'memos/photo.png']) {
-      await content.write(path, 'x');
-    }
-    const listing = await listContent(content, createRoleClassifier(config.roles));
-    expect([...listing.files.keys()]).toEqual(['memos/a.md']);
-    expect([...listing.excluded]).toEqual(['private/p.md']);
+describe('listNotes', () => {
+  it('lists placed notes by their current path, leaving out excluded and unplaced ones', async () => {
+    const t = table('a');
+    t.apply(createNoteRecord(n('secret'), priv, 'secret'), 10);
+    t.apply(createNoteRecord(n('dangling'), null, 'dangling'), 11);
+    const text = createMemoryTextStore({ now: () => 1 });
+    for (const name of ['a', 'secret', 'dangling']) await text.write(n(name), 'x');
+    const listing = await listNotes(text, t, createRoleClassifier(config.roles));
+    expect([...listing.values()].map((f) => [f.id, f.path])).toEqual([[n('a'), 'memos/a.md']]);
   });
 });
 
-describe('runIndexPass paths', () => {
-  it('re-reads the given paths even when their fingerprint did not change', async () => {
-    const files = createMemoryContentStore({ now: () => 100 });
+describe('runIndexPass', () => {
+  it('re-reads the given ids even when their fingerprint did not change', async () => {
+    const t = table('a', 'b');
+    const files = createMemoryTextStore({ now: () => 100 });
     // A store whose fingerprint never changes (a coarse clock and no hash).
-    const coarse: ContentStore = {
+    const coarse: NoteTextStore = {
       ...files,
       list: async () =>
-        (await files.list()).map(({ hash: _h, ...e }) => ({ ...e, fingerprint: 'same' })),
+        (await files.list()).map((e) => ({
+          id: e.id,
+          size: e.size,
+          mtime: e.mtime,
+          fingerprint: 'same',
+        })),
     };
     const stores = createMemoryStores({ now: () => 200 });
-    await files.write('memos/a.md', '# A\n');
-    await runIndexPass({ stores, content: coarse, config, now: () => 200 });
-    await files.write('memos/a.md', '# A\n\n[[b]]\n');
-    const missed = await runIndexPass({ stores, content: coarse, config, now: () => 200 });
-    expect(missed.indexed).toBe(0);
-    const seen = await runIndexPass({
-      stores,
-      content: coarse,
-      config,
-      now: () => 200,
-      paths: ['memos/a.md'],
-    });
-    expect(seen).toMatchObject({ indexed: 1, events: { edit: 1, mention: 1, rename: 0 } });
+    const pass = (ids?: string[]) =>
+      runIndexPass({
+        stores,
+        text: coarse,
+        config,
+        names: t,
+        namesRevision: t.revision,
+        now: () => 200,
+        ...(ids ? { ids } : {}),
+      });
+    await files.write(n('a'), '# A\n');
+    await pass();
+    await files.write(n('a'), `# A\n\n[[id:${n('b')}]]\n`);
+    expect((await pass()).indexed).toBe(0);
+    const seen = await pass([n('a')]);
+    expect(seen).toMatchObject({ indexed: 1, events: { edit: 1, mention: 1 } });
+    const events = (await stores.events.readAfter(0)).map((e) => [
+      e.kind,
+      'item' in e ? e.item : null,
+    ]);
+    expect(events).toEqual([
+      ['edit', n('a')],
+      ['mention', n('b')],
+    ]);
   });
-});
 
-describe('blog posts in the index pass', () => {
-  const blogConfig = parseBrainConfig({
-    clientId: 'c',
-    roles: { memo: ['memos/'], blog: ['blog/{YYYY}/{YYYY}-{MM}-{DD}-*.md', 'blog/'] },
-  });
-
-  it('logs edits and mentions like a memo, and moves history between memo and blog', async () => {
-    const content = createMemoryContentStore({ now: () => 100 });
+  it('renders the notes linking to a renamed note again, logging nothing', async () => {
+    const t = table('tea', 'garden');
+    const text = createMemoryTextStore({ now: () => 100 });
     const stores = createMemoryStores({ now: () => 300 });
-    const pass = (now: number) =>
-      runIndexPass({ stores, content, config: blogConfig, now: () => now });
-    await content.write('memos/kite.md', '# Kite\n', { mtime: 100 });
-    await pass(100);
-    await content.write('blog/2026/2026-04-01-spring.md', '# Spring\n\n[[kite]]\n', {
-      mtime: 200,
-    });
-    const first = await pass(200);
-    expect(first.events).toEqual({ edit: 1, mention: 1, rename: 0 });
-    const note = await stores.notes.getNote('blog/2026/2026-04-01-spring.md');
-    expect(note).toMatchObject({ role: 'blog', date: '2026-04-01' });
-
-    // Promote the memo to a post, unchanged: a rename, not a new note.
-    await content.rename('memos/kite.md', 'blog/kite.md');
-    const moved = await pass(300);
-    expect(moved.events).toEqual({ edit: 0, mention: 0, rename: 1 });
-    const renames = (await stores.events.readAfter(0)).filter((e) => e.kind === 'rename');
-    expect(renames).toMatchObject([{ item: 'memos/kite.md', to: 'blog/kite.md' }]);
+    await text.write(n('tea'), '# Tea\n');
+    await text.write(n('garden'), `# Garden\n\nBrew [[id:${n('tea')}]] daily.\n`);
+    const pass = (names: NameTable) =>
+      runIndexPass({
+        stores,
+        text,
+        config,
+        names,
+        namesRevision: names.revision,
+        namesAt: async (rev) => names.asOf(rev),
+        now: () => 300,
+      });
+    await pass(t);
+    const before = await stores.terms.sectionsOf(n('garden'));
+    expect(before.map((s) => s.body).join(' ')).toContain('[[tea]]');
+    t.apply(renameRecord(t.get(n('tea'))!, 'Infusion'), t.revision + 1);
+    const after = await pass(t);
+    expect(after).toMatchObject({ indexed: 0, rerendered: 1, events: { edit: 0, mention: 0 } });
+    const sections = await stores.terms.sectionsOf(n('garden'));
+    expect(sections.map((s) => s.body).join(' ')).toContain('[[Infusion]]');
+    expect((await stores.notes.getNote(n('tea')))?.path).toBe('memos/Infusion.md');
+    expect(await stores.events.lastSeq()).toBe(0);
   });
 });

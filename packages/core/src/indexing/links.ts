@@ -1,10 +1,13 @@
-// Link rules shared by the index pass and `import-git`, so both log the same
-// items for the same text.
+// Link rules shared by reading text back (the engine) and `import-git`, so
+// both treat the same text the same way.
 //
-// - A link into excluded territory is dropped entirely, so it can never
-//   become a dangling key that names a private note. "Into excluded
-//   territory" means the target resolves to an excluded file, or names a path
-//   (as written, or relative to the linking note) whose role is `excluded`.
+// - A link into excluded territory is kept exactly as typed when text is read
+//   back (`names.readBack`'s `keepTarget`; PLAN.md section 4: excluded notes
+//   keep their links as typed), so it never becomes a dangling target whose
+//   name reveals a private note, and never reaches another replica as a
+//   name. "Into excluded territory" means the target resolves to an excluded
+//   file, or names a path (as written, or relative to the linking note) whose
+//   role is `excluded`.
 // - A link or embed of an attachment (a target whose file extension is not
 //   `.md`, such as `![[photo.png]]`) is ignored unless it resolves to a note:
 //   no dangling item, no mention.
@@ -23,7 +26,6 @@ import {
   normalizePath,
 } from '../markdown/paths.js';
 import type { FolderRole } from '../markdown/roles.js';
-import type { NoteLink } from '../storage/types.js';
 
 /** A path's configured role (`excluded` included), or null/undefined for none. */
 export type RoleOf = (path: string) => FolderRole | null | undefined;
@@ -103,19 +105,27 @@ export function countsAsLink(
   return !excluded.has(target, source) && !isAttachmentLink(target, source, resolver);
 }
 
+/** A link item of a path-keyed text (`linkItemsOf`): a note path, or a dangling key. */
+export interface PathLinkItem {
+  readonly target: string;
+  readonly dangling: boolean;
+  /** For a dangling link: its display form (`markdown.danglingDisplay`) as first written. */
+  readonly display?: string;
+}
+
 /**
- * The distinct link items of `targets` linked from `source`, in first-link
- * order, as stored links: self-links, links into excluded territory and
- * attachment links dropped. A dangling link carries its `display` form
- * (`markdown.danglingDisplay`) as first written in the note.
+ * The distinct link items of `targets` linked from `source`, by path (for
+ * history read by path, such as `import-git`), in first-link order:
+ * self-links, links into excluded territory and attachment links dropped. A
+ * dangling link carries its `display` form as first written in the note.
  */
 export function linkItemsOf(
   targets: readonly string[],
   source: string,
   resolver: LinkResolver,
   excluded: ExcludedLinks,
-): NoteLink[] {
-  const out = new Map<string, NoteLink>();
+): PathLinkItem[] {
+  const out = new Map<string, PathLinkItem>();
   for (const target of targets) {
     if (excluded.has(target, source)) continue;
     const r = resolver.resolve(target, source);
@@ -132,4 +142,14 @@ export function linkItemsOf(
     );
   }
   return [...out.values()];
+}
+
+/**
+ * `names.ReadBackOptions.keepTarget` for a brain: a typed target is kept as
+ * typed when it points into excluded territory (`ExcludedLinks.has`).
+ */
+export function keepExcludedTargets(
+  excluded: ExcludedLinks,
+): (target: string, sourcePath: string) => boolean {
+  return (target, sourcePath) => excluded.has(target, sourcePath);
 }

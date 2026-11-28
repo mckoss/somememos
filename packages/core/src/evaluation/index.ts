@@ -17,12 +17,12 @@ export {
 } from './metrics.js';
 export {
   collapseBursts,
-  isRename,
+  isEvent,
   timeOrdered,
   type BurstOptions,
   type ReplayEntry,
   type ReplayEvent,
-  type ReplayRename,
+  type ReplayName,
 } from './log.js';
 export {
   buildOrientationCases,

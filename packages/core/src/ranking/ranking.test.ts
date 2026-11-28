@@ -24,7 +24,8 @@ import {
   type RankContext,
   type RankedResult,
 } from './rank.js';
-import { rankActivation, rankSearch } from './stores.js';
+import { rankActivation as rankActivationById, rankSearch as rankSearchById } from './stores.js';
+import { derivedId } from '../names/ids.js';
 
 // All data here is invented.
 const NOW = 1_800_000_000;
@@ -38,14 +39,42 @@ interface NoteSpec {
   links?: string[];
 }
 
+// The stores key notes by id; these tests name them by path (or dangling
+// key) and translate at the edges.
+const byName = new Map<string, string>();
+const nameOf = new Map<string, string>();
+function idOf(name: string): string {
+  let id = byName.get(name);
+  if (id === undefined) {
+    id = derivedId('note', `ranking-test\0${name}`);
+    byName.set(name, id);
+    nameOf.set(id, name);
+  }
+  return id;
+}
+const named = (results: readonly RankedResult[]): RankedResult[] =>
+  results.map((r) => ({
+    ...r,
+    item: nameOf.get(r.item) ?? r.item,
+    sectionId:
+      r.sectionId === null ? null : r.sectionId.replace(/^[^#]+/, (id) => nameOf.get(id) ?? id),
+  }));
+const rankActivation = async (...args: Parameters<typeof rankActivationById>) =>
+  named(await rankActivationById(...args));
+const rankSearch = async (...args: Parameters<typeof rankSearchById>) =>
+  named(await rankSearchById(...args));
+
 async function brain(
   notes: NoteSpec[],
   events: [item: string, kind: EventKind, daysAgo: number][],
 ): Promise<MemoryStores> {
   const stores = createMemoryStores({ now: () => NOW });
+  const dangling = new Set<string>();
+  for (const [item] of events) if (!item.endsWith('.md')) dangling.add(item);
   for (const n of notes) {
     const title = n.title ?? n.path.replace(/^.*\//, '').replace(/\.md$/, '');
     await stores.notes.upsertNote({
+      id: idOf(n.path),
       path: n.path,
       title,
       contentHash: n.path,
@@ -53,17 +82,25 @@ async function brain(
       role: n.role ?? 'memo',
       date: n.role === 'dated' ? '2026-01-01' : null,
     });
-    await stores.terms.replaceSections(n.path, title, [{ heading: null, body: n.body ?? '' }]);
+    await stores.terms.replaceSections(idOf(n.path), title, [
+      { heading: null, body: n.body ?? '' },
+    ]);
     if (n.links) {
+      for (const t of n.links) if (!t.endsWith('.md')) dangling.add(t);
       await stores.notes.replaceLinks(
-        n.path,
-        n.links.map((t) => ({ target: t, dangling: !t.endsWith('.md') })),
+        idOf(n.path),
+        n.links.map((t) => ({ target: idOf(t), dangling: !t.endsWith('.md') })),
       );
     }
   }
+  // Dangling targets are what notes link to: a source that is not a note links each one.
+  await stores.notes.replaceLinks(
+    idOf('(links)'),
+    [...dangling].map((t) => ({ target: idOf(t), dangling: true })),
+  );
   await stores.events.append(
     events.map(([item, kind, daysAgo]) =>
-      newEvent({ item, kind, client: 'test', time: NOW - Math.round(daysAgo * DAY) }),
+      newEvent({ item: idOf(item), kind, client: 'test', time: NOW - Math.round(daysAgo * DAY) }),
     ),
   );
   await foldPending(stores.events, stores.scores);
@@ -297,8 +334,13 @@ describe('pure ranking', () => {
   ];
 
   it('groups sections, keeping each note’s best', () => {
-    const ctx = ctxFrom([], notes);
-    const r = rankKeywordHits(hits, ctx, 'all', resolveRankingParams());
+    // Section ids carry note ids.
+    const ctx: RankContext = {
+      scores: new Map(),
+      notes: new Map(notes.map((n) => [idOf(n.path), n])),
+    };
+    const byId = hits.map((h) => ({ ...h, id: h.id.replace(/^[^#]+/, (p) => idOf(p)) }));
+    const r = named(rankKeywordHits(byId, ctx, 'all', resolveRankingParams()));
     expect(r.map((x) => [x.item, x.sectionId])).toEqual([
       ['memos/a.md', 'memos/a.md#1'],
       ['memos/b.md', 'memos/b.md#0'],
