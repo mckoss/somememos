@@ -68,10 +68,10 @@ Decided with Mike on 28 November: PLAN.md section 4, "Identity"; tasks in IMPLEM
 - [x] I.1 Names module in core (v0.6.5; nothing uses it yet)
 - [x] I.2 Core keyed by id, with the version 1 log conversion
 - [x] I.3 SQLite and Postgres stores
-- [~] I.4 Server and sync protocol version 2 (agent running)
-- [~] I.5 CLI (agent running; remote mode waits on the server routes)
-- [~] I.6 Web app (agent running)
-- [ ] I.7 Replica property tests and docs
+- [x] I.4 Server and sync protocol version 2
+- [x] I.5 CLI, including `mv` for folders and `ln`
+- [x] I.6 Web app (client side; end-to-end run against the real server in progress)
+- [~] I.7 Replica property tests and docs (in progress: core speed and convergence fixes, web and server end to end)
 - [ ] I.8 Links: a second name for a note
 - [x] The web app says "second brain" wherever a person reads it
 
