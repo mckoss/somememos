@@ -440,12 +440,27 @@ describe('stored and visible text properties', () => {
         fc.array(fc.nat(), { minLength: 1, maxLength: 8 }),
         (ops, seed, picks) => {
           const { table } = build(ops, seed);
+          // Every run links at least one alias: a dangling target merged into
+          // a note (made first when the ops left none), as a server records two
+          // replicas' targets for one name.
+          const newId = idGenerator(seededRandom(seed + 1));
+          let survivor = table.entries().find((e) => e.object === 'note')?.id;
+          if (survivor === undefined) {
+            survivor = newId('note');
+            table.apply(createNoteRecord(survivor, null, 'survivor'), table.revision + 1);
+          }
+          const alias = newId('note');
+          for (const r of [
+            createNoteRecord(alias, null, 'merged target'),
+            mergeRecord({ id: alias, object: 'note', parent: null, name: null }, survivor),
+          ]) {
+            expect(table.apply(r, table.revision + 1).ok).toBe(true);
+          }
           const ids = [
             ...table.aliases().filter((e) => e.object === 'note'),
             ...table.entries().filter((e) => e.object === 'note'),
           ].map((e) => e.id);
-          if (ids.length === 0) return;
-          const chosen = picks.map((p) => pick(ids, p) as string);
+          const chosen = [alias, ...picks.map((p) => pick(ids, p) as string)];
           aliasLinks += chosen.filter((x) => table.isAlias(x)).length;
           const stored = chosen.map((x, i) => `[[id:${x}#h${i}|l${i}]]`).join(' and ');
           const src = sourceFor(table, seed);
