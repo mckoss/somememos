@@ -59,3 +59,13 @@ Collected while Mike was away overnight (from 2026-11-27). None of these blocked
 19. **Zip export limits.** The three bespoke pieces are now packages (v0.6.2). One trade-off is yours: `fflate` is fast (20,000 notes export in about 4 seconds) but cannot write archives over 65,535 files or 4 GB, and does not keep each note's modified time on import. The alternative library tried, `zip.js`, has no such limits but took 13 seconds to write and about 30 to read the same brain, and used far more memory.
     - *Meanwhile:* `fflate`, with a plain refusal past the limits and notes dated at import time.
 
+20. **Identity design: choices made while writing it up** (PLAN.md section 4, "Identity"). You set the direction; these details are mine and easy to change before the code lands.
+    - Stored links look like `[[id:n_4k2m…|label]]`, with ids of 16 random base-32 characters.
+    - A plain folder of notes (local mode, working folders, clones) holds only visible text. The stored form is worked out from it when needed, so there is no second copy of every note on disk.
+    - The server's git repository stores one file per note id. A raw copy of it is not readable notes; an export is.
+    - An export is visible text at current paths, with the name records in `events.jsonl`.
+    - Two folders created with the same name on two replicas are merged. Two notes created with the same name are both kept, the later one under a conflict name.
+    - A file renamed or deleted with another tool is reported and changes nothing, so a note's history can't be dropped by accident.
+    - Links are resolved once, when saved. A note created later with the same name never takes over an existing link.
+    - Markdown links (`[text](path.md)`) are not followed today and stay as typed; only `[[wiki-links]]` and embeds use ids.
+
