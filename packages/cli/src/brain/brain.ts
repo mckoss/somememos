@@ -148,6 +148,12 @@ export interface WithBrainOptions {
   readonly remind?: boolean;
   /** `--json`: no reminder. */
   readonly json?: boolean;
+  /**
+   * Print the files that do not match their notes (a missing note, new
+   * files) after the automatic pass. Default true; `mv`, `rm` and `status`
+   * turn it off: they settle or list them themselves.
+   */
+  readonly reportUnmatched?: boolean;
 }
 
 /** `WithBrainOptions` from parsed global options. */
@@ -375,8 +381,14 @@ export function unmatchedLines(
       ? `${plural(missing.length, 'note')} missing and ${plural(unknown.length, 'new file')}; nothing changes until you say which is which:`
       : `${plural(missing.length, 'note')} missing (deleted or moved with another tool); nothing changes until you say which:`;
   lines.push(what);
-  for (const m of missing) lines.push(`  missing: ${show(m.path)}`);
-  for (const u of unknown) lines.push(`  new:     ${show(u)}`);
+  const SHOWN = 10;
+  for (const m of missing.slice(0, SHOWN)) lines.push(`  missing: ${show(m.path)}`);
+  if (missing.length > SHOWN)
+    lines.push(
+      `  … and ${missing.length - SHOWN} more missing (somememos status --json lists them)`,
+    );
+  for (const u of unknown.slice(0, SHOWN)) lines.push(`  new:     ${show(u)}`);
+  if (unknown.length > SHOWN) lines.push(`  … and ${unknown.length - SHOWN} more new`);
   lines.push(
     `  renamed or moved:  somememos mv <missing> <new>`,
     `  deleted:           somememos rm <missing>`,
@@ -444,7 +456,7 @@ export async function withBrain<T>(
       const pass = await engine.index(opts.rebuild ? { rebuild: true } : {});
       const summary = bulk.length > 0 ? { ...pass, adopted: [...bulk, ...pass.adopted] } : pass;
       for (const w of summary.warnings) warn(ctx, w);
-      if (!options.json) {
+      if (!options.json && options.reportUnmatched !== false) {
         for (const line of unmatchedLines(summary.missing, summary.unknown, brain.displayPath)) {
           ctx.stderr(`somememos: ${line}\n`);
         }

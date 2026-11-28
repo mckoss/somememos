@@ -43,9 +43,10 @@ async function json<T>(args: string[]): Promise<T> {
 }
 
 /** A small history: a note created, linked, renamed, and a symbolic link to it. */
-function history(): void {
+function history(extra = 0): void {
   git(dir, ['init', '--quiet', '--initial-branch=main']);
   write('.gitignore', '.somememos/\n');
+  for (let i = 0; i < extra; i++) write(`memos/shelf/cup-${i}.md`, `# Cup ${i}\n`);
   write('memos/kettle.md', '# Kettle\n');
   write('memos/teapot.md', '# Teapot\n\nNext to [[kettle]] and [[saucer]].\n');
   commitAll(T0, 'ingest two notes');
@@ -61,7 +62,8 @@ function history(): void {
 
 describe('import-git storing version 2', () => {
   it('into a brain never indexed: name records for the whole history', async () => {
-    history();
+    history(20); // enough files that the CLI adopts in bulk, which must find them named
+
     const r = await json<{ fresh: boolean; nameRecords: number; links: number }>(['import-git']);
     expect(r.fresh).toBe(true);
     expect(r.links).toBe(1);
@@ -70,6 +72,12 @@ describe('import-git storing version 2', () => {
       const table = await storage.namesAt(stores.names);
       const boiler = table.lookupNote('memos/boiler.md') as string;
       expect(boiler).toMatch(/^n_/);
+      // The files were not adopted again after the import: every placed note
+      // was named by the import itself.
+      const local = (await stores.events.names()).filter(
+        (e) => e.client !== 'import-git' && e.record.object !== 'link',
+      );
+      expect(local.filter((e) => e.record.parent !== null)).toEqual([]);
       // The rename is a name record: the note was created as kettle, then renamed.
       const records = (await stores.events.names()).map((n) => n.record);
       const own = records.filter((rec) => rec.id === boiler);

@@ -131,6 +131,7 @@ export function prepareImport(input: StoreImportInput): PreparedImport {
 /** Appends a prepared import in batches. Returns what was new and what was already stored. */
 export async function appendImport(
   events: storage.EventLog,
+  nameStore: storage.NameStore,
   prepared: PreparedImport,
   options: { readonly now: number; readonly batchSize?: number },
 ): Promise<{
@@ -156,5 +157,6 @@ export async function appendImport(
     appended.changes += r.appended;
     duplicates.changes += r.duplicates;
   }
+  await storage.refreshNames(events, nameStore);
   return { appended, duplicates };
 }

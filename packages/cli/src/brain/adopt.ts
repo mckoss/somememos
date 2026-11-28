@@ -40,8 +40,9 @@ export async function adoptInBulk(
   const { stores, working, files, config } = options;
   const classifier = markdown.createRoleClassifier(config.roles);
   const roleAt = (path: string) => classifier.classify(path)?.role ?? null;
-  // The folder must be at the current names first, or its scan is of another revision.
-  const head = await stores.names.head();
+  // The names must be current (entries appended since the last refresh, an
+  // import's say), and the folder at them, or its scan is of another revision.
+  const { head } = await storage.refreshNames(stores.events, stores.names);
   if ((await working.revision()) !== head) return [];
   const scan = await working.scan();
   if (scan.missing.some((m) => roleAt(m.path) !== 'excluded')) return [];

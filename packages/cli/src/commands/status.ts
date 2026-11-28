@@ -150,43 +150,47 @@ export const statusCommand: Command = {
       ctx.stdout(usage);
       return EXIT_OK;
     }
-    return withSession(ctx, brainOptions(globals, { remind: false }), async (session) => {
-      if (session.remote) return statusRemote(ctx, session.remote, session, globals.json);
-      const brain = session.local as Brain;
-      const status = await brain.engine.status();
-      const broken = await brain.engine.brokenLinks();
-      const record: StatusRecord = {
-        root: brain.root,
-        ...status,
-        notes: { ...status.notes },
-        events: { ...status.events },
-        fold: { ...status.fold },
-        names: { ...status.names },
-        config: { ...status.config },
-        brokenLinks: broken.map((l) => ({ id: l.id, path: l.path, target: l.target })),
-        index: brain.index,
-      };
-      const show = brain.displayPath;
-      const remote = readCloneRemote(brain.root);
-      if (remote) {
-        const sync = await brain.engine.syncStatus();
-        const full: StatusRecord & { sync: object } = {
-          ...record,
-          sync: { server: remote.server, brainId: remote.brainId, ...sync },
+    return withSession(
+      ctx,
+      brainOptions(globals, { remind: false, reportUnmatched: false }),
+      async (session) => {
+        if (session.remote) return statusRemote(ctx, session.remote, session, globals.json);
+        const brain = session.local as Brain;
+        const status = await brain.engine.status();
+        const broken = await brain.engine.brokenLinks();
+        const record: StatusRecord = {
+          root: brain.root,
+          ...status,
+          notes: { ...status.notes },
+          events: { ...status.events },
+          fold: { ...status.fold },
+          names: { ...status.names },
+          config: { ...status.config },
+          brokenLinks: broken.map((l) => ({ id: l.id, path: l.path, target: l.target })),
+          index: brain.index,
         };
-        emit(ctx, globals.json, full, (r) => [
-          ...formatStatus(r, show),
-          `sync: brain ${remote.brainId} on ${remote.server}; ${
-            sync.lastSyncAt === null
-              ? 'never synced'
-              : `last synced ${formatLocalTime(sync.lastSyncAt)}`
-          }; to push: ${plural(sync.pending.notes, 'note')}, ${plural(sync.pending.names, 'name record')}, ${plural(sync.pending.events, 'event')}, ${plural(sync.pending.changes, 'change record')} (somememos sync)`,
-        ]);
+        const show = brain.displayPath;
+        const remote = readCloneRemote(brain.root);
+        if (remote) {
+          const sync = await brain.engine.syncStatus();
+          const full: StatusRecord & { sync: object } = {
+            ...record,
+            sync: { server: remote.server, brainId: remote.brainId, ...sync },
+          };
+          emit(ctx, globals.json, full, (r) => [
+            ...formatStatus(r, show),
+            `sync: brain ${remote.brainId} on ${remote.server}; ${
+              sync.lastSyncAt === null
+                ? 'never synced'
+                : `last synced ${formatLocalTime(sync.lastSyncAt)}`
+            }; to push: ${plural(sync.pending.notes, 'note')}, ${plural(sync.pending.names, 'name record')}, ${plural(sync.pending.events, 'event')}, ${plural(sync.pending.changes, 'change record')} (somememos sync)`,
+          ]);
+          return EXIT_OK;
+        }
+        emit(ctx, globals.json, record, (r) => formatStatus(r, show));
         return EXIT_OK;
-      }
-      emit(ctx, globals.json, record, (r) => formatStatus(r, show));
-      return EXIT_OK;
-    });
+      },
+    );
   },
 };
 

@@ -209,7 +209,7 @@ export async function importIntoBrain(
       moved.push({ ...m });
     }
   }
-  const stored = await appendImport(brain.stores.events, prepared, { now });
+  const stored = await appendImport(brain.stores.events, brain.stores.names, prepared, { now });
   const index = await brain.reindex();
   const links = await brain.syncLinkFiles();
   return {

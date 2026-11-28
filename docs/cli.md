@@ -5,7 +5,7 @@
 - **Local mode:** the brain is a folder on this machine. Everything runs offline.
 - **Remote mode:** the brain is on a somememos server. Each command is a request to the server, and a small working folder holds only the notes you have read.
 
-This guide covers installing, both modes, every command, and the ranking experiments. For the ideas behind the commands (roles, events, half-lives), see [concepts.md](concepts.md). For setting up an AI agent, see [agents.md](agents.md).
+Every note and every folder has a **permanent id** that never changes, whatever it is renamed to; its path is only its name. Renames and moves go through `somememos mv`, so a note keeps its history and scores, and links to it are respelled for you. This guide covers installing, both modes, every command, and the ranking experiments. For the ideas behind the commands (roles, events, half-lives), see [concepts.md](concepts.md). For setting up an AI agent, see [agents.md](agents.md).
 
 The examples below were run on an invented example brain. You can make the same one and follow along (see [An example brain](#an-example-brain)). Long absolute paths in the output are shortened to `~/garden`, and your scores and dates will differ a little, because the example ends on the day before you make it.
 
@@ -91,38 +91,42 @@ In a folder that already holds markdown, `init` creates no folders, declares no 
 
    The rest of the file (half-lives, burst window, weights, α, keyword settings, operation tags) holds the measured defaults; leave it alone unless you are running experiments.
 
-3. Take the first index. It records no events, because nothing is known to have changed yet:
-
-   ```
-   $ somememos index
-   baseline: indexed 35 notes; the first index of a brain logs no events (57 ms)
-   ```
-
-4. If the folder is a git repository, import its history once, so the brain starts with years of activity instead of none. Try it with `--dry-run` first:
+3. If the folder is a git repository, import its history now, before any other command, so the brain starts with years of activity instead of none, and with the whole history of its names. Try it with `--dry-run` first:
 
    ```
    $ somememos import-git --dry-run
    Dry run: would import 60 commits: 60 with notes, 0 ignored, 0 without notes.
    Events: 49 edit, 37 mention.
    Renames: 1 from git, 2 dangling links later created.
+   Name records: 58 (the whole history of names).
    Change records: 60.
-   History read up to the first index (2026-11-27T09:59:40Z).
-   Took 0.0 s.
+   History read up to now.
+   Took 0.1 s.
 
    $ somememos import-git
    Imported 60 commits: 60 with notes, 0 ignored, 0 without notes.
    Events: 49 edit, 37 mention.
    Renames: 1 from git, 2 dangling links later created.
+   Name records: 58 (the whole history of names).
    Change records: 60.
-   Stored 89 log entries and 60 change records; skipped 0 already stored.
-   Folded 86 events and 3 renames.
-   History read up to the first index (2026-11-27T09:59:40Z).
-   Took 0.0 s.
+   Stored 58 name records, 86 events and 60 change records; skipped 0 already stored.
+   Folded 86 events.
+   History read up to now.
+   Took 0.1 s.
    ```
 
-   Each commit that changed a memo becomes an `edit` event, each `[[link]]` it added a `mention`, each commit a change record with its message, all at the commit's author time. The import stops where live indexing began, so nothing is counted twice, and its ids come from the commits, so running it again adds nothing. Only the first-parent history is walked: work on a merged branch counts once, at the merge.
+   Every note gets its permanent id as its path first appears in the history, and git's renames become name records, so a note renamed years ago has one history and one score. Each commit that changed a memo becomes an `edit` event, each `[[link]]` it added a `mention`, each commit a change record with its message, all at the commit's author time. Its ids come from the commits, so running it again adds nothing. Only the first-parent history is walked: work on a merged branch counts once, at the merge. Symbolic links to notes become links (another name for the note; see [ln](#another-name-for-a-note-ln)). A file whose name somememos cannot keep as it is (two names that differ only in case, say) is moved, and the import says so.
+
+   On a brain that was already indexed, `import-git` still works: it stops where live indexing began, so nothing is counted twice, and each note that exists keeps the id it has and gets the history's events and change records. Only the names of notes that no longer exist are added then; the names of notes that exist start at the first index.
 
    If one commit rewrote every note mechanically (a folder rename that touched every link, say), skip it with `--ignore-commit <commit>`: its renames are still followed, but it adds no events or change record. The option can be repeated. `--until <date|commit>` stops the import earlier.
+
+4. Without a git history, take the first index instead. It records no events, because nothing is known to have changed yet:
+
+   ```
+   $ somememos index
+   baseline: indexed 35 notes; the first index of a brain logs no events (57 ms)
+   ```
 
 5. Look around:
 
@@ -130,8 +134,8 @@ In a folder that already holds markdown, `init` creates no folders, declares no 
    $ somememos status
    brain: ~/garden
    notes: 35 (memo 14, dated 17, source 4, blog 0); 102 sections; 3 dangling link targets
-   events: 49 edit, 37 mention, 0 read, 3 rename; 60 change records
-   folded: through 89 of 89
+   events: 49 edit, 37 mention, 0 read; 59 name records; 60 change records
+   folded: through 145 of 145
    uncommitted: none
    weights: read 1, edit 1, mention 1; alpha 0.5
    half-lives: day 1d, week 7d, month 30d, year 365d; burst window 1h
@@ -140,7 +144,7 @@ In a folder that already holds markdown, `init` creates no folders, declares no 
 
 ### The everyday flow: search, read, edit, commit
 
-Every command first runs a quick **index pass** that notices new, changed, moved and deleted files and logs their edits, so a forgotten commit is still recorded by the next command. `--no-index` skips it.
+Every command first runs a quick **index pass** that notices new and changed files and logs their edits, so a forgotten commit is still recorded by the next command. A new `.md` file becomes a new note by itself. `--no-index` skips the pass.
 
 ```
 $ somememos hot --limit 5
@@ -167,7 +171,7 @@ Pollen colony brood queen drone honey hive checked.
 
 (The example brain's text is generated filler, which is why it reads oddly.)
 
-`read` prints the note exactly as stored and records a read. Edit the file with any tool, then commit with a reason:
+`read` prints the note's file byte for byte and records a read. Edit the file with any tool, then commit with a reason:
 
 ```
 $ printf '\n## Winter check\n\nThe colony needs a [[candy-board]] before the cold.\n' >> memos/beekeeping/propolis-basics.md
@@ -188,6 +192,79 @@ Until you commit, every command reminds you on standard error:
 ```
 somememos: 1 changed note not committed; run somememos commit -m "<why>"
 ```
+
+### Renaming, moving and deleting: mv and rm
+
+A note is not its path. Rename or move it with `somememos mv`: it keeps its id, so its history, scores and change log stay with it, and no note gets a new version. Every `[[link]]` that names it is respelled in the files that link to it, so it still finds it, including files you have edited and not committed. That is not an edit, and logs nothing.
+
+```
+$ somememos mv memos/beekeeping/frame-log.md memos/beekeeping/frame-journal.md -m "update clearer name"
+moved memos/beekeeping/frame-log.md -> memos/beekeeping/frame-journal.md
+```
+
+A link is rewritten only when it would otherwise find another note, or none: `[[frame-log]]` becomes `[[frame-journal]]`, while `[[propolis-basics]]` stays as you typed it. A link to a name two notes share is written as the full path (`[[memos/sourdough/notes]]`).
+
+`mv` moves a whole folder too, on disk, with everything in it (pictures and other files as well), and rewrites the folder roles in `.somememos/config.json` that name it:
+
+```
+$ somememos mv memos/telescope memos/astronomy -m "update rename a folder"
+moved folder memos/telescope -> memos/astronomy
+  3 notes inside
+  respelled links in 5 files (not an edit)
+```
+
+Give an existing folder (or a path ending in `/`) as the destination to move a note into it under its own name: `somememos mv memos/tea.md archive/`.
+
+**Renames are never guessed.** If you rename or delete a file with another tool, somememos cannot tell a rename from a delete plus a new note, so it changes nothing and says what to run:
+
+```
+$ mv memos/cartography/legend-ideas.md memos/cartography/legends.md
+$ somememos status
+...
+memos/cartography/legend-ideas.md is missing and memos/cartography/legends.md is new; nothing changes until you say which it was:
+  renamed or moved it:  somememos mv memos/cartography/legend-ideas.md memos/cartography/legends.md
+  deleted it:           somememos rm memos/cartography/legend-ideas.md
+  memos/cartography/legends.md is a new note:  somememos commit memos/cartography/legends.md   (and somememos rm memos/cartography/legend-ideas.md if it is gone)
+...
+$ somememos mv memos/cartography/legend-ideas.md memos/cartography/legends.md
+moved memos/cartography/legend-ideas.md -> memos/cartography/legends.md
+  respelled links in 1 file (not an edit)
+```
+
+Every command prints the same lines on standard error until you settle it. A new file on its own (with no file missing) is simply a new note.
+
+`somememos rm <path> -m <why>` deletes a note's file and records a change. The note keeps its id: links to it now point at a note not written yet, and if you write a note of that name again, it takes the old id and its history.
+
+### Another name for a note: ln
+
+`somememos ln <note> <new name>` gives a note a second name, so that, for example, `AGENTS.md` and `CLAUDE.md` are one note and can never drift apart. Reading, editing and committing through either name acts on the one note, with one history and one score.
+
+```
+$ somememos ln memos/beekeeping/propolis-basics.md memos/propolis.md
+linked memos/propolis.md -> memos/beekeeping/propolis-basics.md
+$ ls -l memos/propolis.md
+memos/propolis.md -> beekeeping/propolis-basics.md
+```
+
+In the folder the link is a relative symbolic link, which somememos keeps correct when the note or the link moves. On a file system that cannot make symbolic links, it is a copy of the note's file that somememos keeps in step, and it says so: an edit to the note is copied to the link, and an edit made through the link is copied back to the note. A symbolic link to a note that you make yourself (`ln -s`) becomes a link the same way.
+
+`somememos rm <link>` removes the link and leaves the note. Deleting the note leaves a broken link, which `somememos status` lists until you point it elsewhere (`somememos ln --retarget <link> <note>`) or remove it.
+
+### Upgrading a brain from somememos 0.6 or earlier
+
+The first command you run with this version converts the brain in place. It says what it did, on standard error:
+
+```
+somememos: converted this brain to version 2 (every note and folder now has a permanent id): <n> notes (<n> with files), <n> folders, <n> renames replayed, <n> events, <n> change records
+somememos: moved memos/Notes.MD to memos/Notes.md: note files now end in a lower-case .md
+somememos: the version 1 event log is kept at ~/garden/.somememos/events.v1.sqlite; delete it once you are happy
+```
+
+(`<n>` stands for your brain's counts.)
+
+Every path in the old event log gets an id, following its rename records, so scores come out the same. Your files are not rewritten. A few file names version 2 cannot keep as they are (two notes whose names differ only in case, a note and a folder with the same file name, a name ending in `.MD`) are moved, and each is listed with why. The old event log is copied to `events.v1.sqlite` first; nothing else changes.
+
+An offline copy made with `somememos clone` is converted too, but it cannot sync again, because the server's brain gets ids of its own when it is converted. `somememos sync` says how to start a fresh copy (save any unsynced changes first). A version 1 export (`events.jsonl` from 0.6) can still be loaded with `import-log`.
 
 ### The change log
 
@@ -218,11 +295,12 @@ Run `somememos help <command>` (or `somememos <command> --help`) for the full he
 | `neglected` | Notes that were important over a year and have gone quiet. |
 | `read <path>` | Print a note exactly and record a read (`--no-record` to skip the read). |
 | `commit [-m msg] [paths…]` | Record the changes since the last commit, with your reason. |
-| `rm <path>` | Delete a note, recording a change. |
-| `mv <from> <to>` | Rename a note; its history and scores move with it. |
+| `rm <path>` | Delete a note, a link or an empty folder, recording a change. |
+| `mv <from> <to>` | Rename or move a note, a link or a whole folder; links to it are respelled. |
+| `ln <note> <new name>` | Give a note another name (a link); `--retarget` points a link elsewhere. |
 | `log [path]` | The change log, newest first. |
-| `history <path>` | A note's versions on the server (remote mode only). |
-| `restore <path> <commit>` | Make an earlier version current again (remote mode only). |
+| `history <path>` | A note's versions on the server (remote mode or a clone). |
+| `restore <path> <commit>` | Make an earlier version current again (remote mode or a clone). |
 | `diary` | Print the path of today's dated entry, creating it if needed. |
 | `status` | Counts, uncommitted changes and the config in effect. |
 | `init [dir]` | Make a folder a brain. |
@@ -257,22 +335,21 @@ $ somememos diary
 diary/2026/11/2026-11-27.md
 somememos: 1 changed note not committed; run somememos commit -m "<why>"
 
-$ somememos mv memos/beekeeping/frame-log.md memos/beekeeping/frame-journal.md -m "update clearer name"
-renamed memos/beekeeping/frame-log.md -> memos/beekeeping/frame-journal.md
-
 $ somememos rm memos/boatbuilding/tiller-ideas.md -m "lint remove an empty stub"
 deleted memos/boatbuilding/tiller-ideas.md
 
 $ somememos export --output ~/backup/garden-events.jsonl
-wrote 156 records (93 log entries, 63 change records) to ~/backup/garden-events.jsonl
+wrote 216 records (64 name records, 86 events, 65 change records) to ~/backup/garden-events.jsonl
 
 $ somememos import-log ~/backup/garden-events.jsonl      # in another, new brain
-imported 93 log entries and 63 change records; skipped 0 already present; folded 89 events, 4 renames
+imported 64 name records, 86 events and 65 change records; skipped 0 already present; folded 0 events
 $ somememos import-log ~/backup/garden-events.jsonl      # again: nothing new
-imported 0 log entries and 0 change records; skipped 156 already present; folded 0 events, 0 renames
+imported 0 name records, 0 events and 0 change records; skipped 215 already present; folded 0 events
 ```
 
-Search details: words match any of them (notes with more matches rank higher), `"quoted words"` match as a phrase, and `--since` / `--until YYYY-MM-DD` keep only notes dated by their path (dated entries and dated blog posts). `read` and `log` accept a path relative to the working directory or to the brain's root.
+An export (format 2) starts with a header line, then the name records (every create, rename, move and delete, in the order they apply), then events and change records in time order, which name notes by id. It holds no note text: copy the markdown files too, and the new brain finds them at the paths the name records give.
+
+Search details: words match any of them (notes with more matches rank higher), `"quoted words"` match as a phrase, and `--since` / `--until YYYY-MM-DD` keep only notes dated by their path (dated entries and dated blog posts). `read` and `log` accept a path relative to the working directory or to the brain's root. `log <path>` shows the note's whole history, including changes from before it was renamed.
 
 An export holds note paths and change messages, so it is private. `export` and `eval --detail` refuse to write inside a somememos source checkout, because that repository is public:
 
@@ -344,6 +421,8 @@ committed 1 note (ingest): ingest aeration
 
 Reading a note again fetches the server's newer version if you have not edited your copy; if you have, it prints your copy and warns when the server's version moved on. `somememos status` lists edited files, new files, files that changed on the server since you read them ("behind"), and files deleted locally.
 
+The working folder keeps, in `.somememos/`, a manifest of the notes you have read (by permanent id, with the version each had) and `names.json`, a copy of the brain's names. When a note is renamed on the server, the next command that hears of it moves your file and respells the links in your files, edited ones included, so nothing looks edited that you did not edit. A file whose name you changed with another tool is reported with the new file, as in local mode, and `commit` does not send the new file until `mv`, `rm` or `commit <file>` says which it was.
+
 ### Stale commits and `.server.md`
 
 If someone else changed a note after you read it, your commit is refused for that file only (other files still go through), the exit code is 1, and the server's version is saved beside yours:
@@ -357,18 +436,18 @@ Your file is never touched. Merge the server's text into your file, delete `comp
 
 ### Deleting and renaming
 
-Deleting or moving a file in the working folder changes nothing on the server. Use the commands:
+Deleting or moving a file in the working folder changes nothing on the server. Use the commands, which work on notes and whole folders as in local mode, and move your files with them (edited ones too):
 
 ```
 $ somememos mv memos/aeration.md memos/aeration-pump.md -m "update clearer name"
-renamed memos/aeration.md -> memos/aeration-pump.md
+moved memos/aeration.md -> memos/aeration-pump.md
 ```
 
-`somememos rm <path> -m <why>` is meant to delete a note on the server. **In 0.5.0 it fails against the real server** with "answered HTTP 403 without a somememos response"; see [Known limitations](#known-limitations).
+`somememos rm <path> -m <why>` deletes a note on the server; a copy with uncommitted edits is refused. Making links, and deleting links and folders, are not available in remote mode yet (the server has no route for them); use the web app.
 
 ### History and restore
 
-The server keeps every version of every note in git. `history` lists them, following renames, and `restore` makes an earlier one current again, as a new version (nothing is rewritten):
+The server keeps every version of every note in git. `history` lists them, including the versions from before a rename, and `restore` makes an earlier one current again, as a new version (nothing is rewritten):
 
 ```
 $ somememos history memos/compost-tea.md
@@ -392,7 +471,7 @@ cloned brain garden from https://brain.example.com into ~/garden-copy
 next: cd ~/garden-copy; work offline with the local commands; somememos sync to send and get changes
 ```
 
-Work as in local mode (edit, `commit`), then `sync` to push your edits, events and change records and pull what changed on the server:
+Work as in local mode (edit, `commit`, `mv`, `ln`, `rm`), then `sync` to push what you did and pull what changed on the server. Renames, moves and deletes travel as name records; a rename made elsewhere moves your file and respells the links in your files when it arrives:
 
 ```
 $ somememos status
@@ -400,10 +479,10 @@ $ somememos status
 sync: brain garden on https://brain.example.com; last synced 2026-11-27 11:42; to push: 1 note, 1 event, 1 change record (somememos sync)
 
 $ somememos sync
-synced with brain garden on https://brain.example.com: pushed 1 edit (1 applied), 1 event, 1 change record; received 0 notes, 0 events, 0 change records
+synced with brain garden on https://brain.example.com: pushed 1 change (1 applied), 1 event, 1 change record; received 0 name records, 0 notes, 0 events, 0 change records
 ```
 
-A note changed both here and on the server is a conflict: the server's version takes the path, and yours is kept beside it as `<name>.conflict-<client>-<date>.md`. Merge it by hand and delete the conflict file.
+A note changed both here and on the server is a conflict: the server's version stays, and yours is kept beside it as a new note, `<name>.conflict-<client>-<date>.md`. Merge it by hand and delete the conflict file. A rename to a name already taken on the server, or a folder moved inside itself, is refused: the server's name stays, and `sync` says which.
 
 A brain that began on this machine can be pushed to a server with `somememos sync --server <url> --brain-id <id>` once. The brain must already exist on the server and declare the same folder roles.
 
@@ -419,7 +498,7 @@ $ somememos hot --json --limit 1
   "at": 1795773595,
   "results": [
     {
-      "item": "memos/beekeeping/propolis-basics.md",
+      "item": "n_4k2m9c7dq0r3vx8p",
       "path": "memos/beekeeping/propolis-basics.md",
       "dangling": false,
       "title": "Propolis Basics",
@@ -430,7 +509,7 @@ $ somememos hot --json --limit 1
         ...
 ```
 
-(Shortened; the real record carries full-precision numbers.) The `now` block holds scores as of `at`; the `components` block holds the stored log scores the rank was computed from.
+(Shortened; the real record carries full-precision numbers.) `item` is the note's permanent id; `path` is its path now. The `now` block holds scores as of `at`; the `components` block holds the stored log scores the rank was computed from. Every `--json` record that names notes gives both: an `id` (or `notes`, a list of ids) and the path.
 
 Exit codes: **0** success (including "no results"), **1** an error (a missing note, a refused commit, an unreachable server), **2** bad usage (an unknown command or option). Errors are one line on standard error:
 
@@ -454,7 +533,9 @@ Set `SOMEMEMOS_DEBUG=1` for stack traces.
 
 - **Orientation cases** (always, unless `--no-orientation`): at `--samples` random past moments (default 100), only the events before that moment are folded into scores, and the right answers are the memos, blog posts and dangling links that had events in the following `--window` (default `7d`). This tests the activity lists on their own, the way an agent uses `somememos hot` at the start of a session. Moments with too little history before them are skipped.
 - **Search cases from git** (`--from-git`): for sampled commits, the query is the commit message and the right answers are the memos it changed. The keyword index is rebuilt in memory as of the commit's parent, so later text can't give the answer away. Commits that changed more than 20 notes are skipped.
-- **Hand-written search cases** (`--cases <file>`): a JSON lines file of `{"query": "...", "time": <unix seconds or ISO date>, "answers": ["memos/..."]}`, with `time` optional. Keep it inside the brain, for example in `.somememos/eval/`.
+- **Hand-written search cases** (`--cases <file>`): a JSON lines file of `{"query": "...", "time": <unix seconds or ISO date>, "answers": ["memos/..."]}`, with `time` optional and answers as the notes are named now. Keep it inside the brain, for example in `.somememos/eval/`.
+
+Cases name notes by path and ranking names them by id. A path from git history that no note has now (renamed or deleted since) is still found in that commit's index, but the events logged under the note's id do not reach it, which undercounts activation for notes renamed since.
 
 **The settings.** Named presets, which can be repeated:
 
@@ -520,12 +601,11 @@ Put it outside the checkout. Then follow [An existing folder of notes](#an-exist
 
 ## Known limitations
 
-- **`somememos rm` fails in remote mode against the real server** (0.5.0). The web server refuses a `DELETE` request without a content type as a cross-site form submission, before somememos sees it, and the CLI reports "the server at … answered HTTP 403 without a somememos response; check the server URL". The CLI's own tests pass because they run the API without the web server around it. Until it is fixed, delete a note by renaming it out of the way, or with the web app (which deletes through sync), or by calling the API with a JSON content type (see [server.md](server.md#notes)).
+- **Remote mode and `clone` need a server that speaks protocol 2**, the release this CLI belongs to. An older server is refused plainly, with a message to update.
+- **In remote mode, links and folder deletes are not available yet**: the server has no route for them. Use the web app.
+- **A move, or a link made to a note, records a change for the notes it touched**, and that change also covers an uncommitted edit of theirs, so the edit is recorded with the move's message instead of the one you give `commit` later.
 - **In environment-variable remote mode, `hot` and `search` print absolute paths** into `~/somememos/<brain id>/` instead of brain-relative paths. `read` accepts either form, so it works, but the output is long.
-- **In remote mode, one `commit` of several notes makes one change record per note**, each with the same message, so `somememos log` shows the commit once for every note. In local mode a commit is one change record.
-- **`somememos diary` creates the file, and the reminder then counts it as an uncommitted change** right away, before you have written anything.
 - **The default `eval` compares two settings that are identical on orientation cases** (see above), so its first table never shows a difference.
 - **`history` names clients by their random id**, which says little about who made a change.
-- After a rename on the server, `history` of the new path lists the rename's version twice, once without and once with "(renamed to …)".
 - **No release download** yet: install from a clone or build the bundle.
 - **Not tested on Windows or macOS** in this round; the CLI was run on Linux.

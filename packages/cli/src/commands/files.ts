@@ -192,7 +192,7 @@ export const rmCommand: Command = {
     }
     if (positionals.length !== 1) throw new UsageError('give exactly one path');
     const message = messageOf(values);
-    return withSession(ctx, brainOptions(globals), async (session) => {
+    return withSession(ctx, brainOptions(globals, { reportUnmatched: false }), async (session) => {
       const path = typedPath(session, positionals[0] as string);
       if (session.remote) {
         const record = await remoteRemove(session, session.remote, path, message);
@@ -312,7 +312,7 @@ export const mvCommand: Command = {
     }
     if (positionals.length !== 2) throw new UsageError('give the path to move and its new path');
     const message = messageOf(values);
-    return withSession(ctx, brainOptions(globals), async (session) => {
+    return withSession(ctx, brainOptions(globals, { reportUnmatched: false }), async (session) => {
       const from = typedPath(session, positionals[0] as string);
       const folders = () => folderPaths(session);
       const to = await destination(session, from, positionals[1] as string, folders);
