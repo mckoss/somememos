@@ -66,8 +66,8 @@
   </div>
   <p class="hint">
     {#if rows.length > 0}The other folder roles are the same on both.{/if}
-    {#if otherSettingsDiffer}Other second brain settings (half-lives, weights or search settings)
-      differ too.{/if}
+    {#if otherSettingsDiffer}Other settings of this second brain (half-lives, weights or search
+      settings) differ too.{/if}
   </p>
   <div class="actions">
     <button type="button" class="primary" disabled={busy} onclick={() => onchoose('mine')}>
