@@ -220,6 +220,25 @@ Decided 2026-11-28, replacing identity by path. Until it is built (IMPLEMENTATIO
 
 **Migration.** The log format goes from 1 to 2. A version 1 log is converted once: every path that ever appears gets an id, following its rename records in time order, and rename records become name records. `import-log` accepts both formats. Scores are rebuilt from the converted log. `import-git` assigns ids as paths appear and turns git's renames into name records.
 
+**Details settled after mapping the code (2026-11-28).** These refine the text above and win where they differ.
+
+- **Name records** have their own record id, like every log entry: `{ id, kind: "name", object, type: "note" | "folder" | "link", parent, name, linkTo?, mergedInto?, time, client }`, where `object` is the permanent id of the thing named. They are deduplicated by record id, travel in the sync response's `names` (never in `events`), and carry the server's mutation number once accepted.
+- **Ids** use the lower-case RFC 4648 alphabet: `^[nfl]_[a-z2-7]{16}$`, plus `f_root`.
+- **Note names include `.md`;** folder names may not end in `.md`. A note and a folder therefore never clash, and the old name-clash handling goes away.
+- **Replay order on a syncing client** is: accepted records by mutation number, then its own pending records by local sequence, skipping rejected ones. Because a sync can put another replica's rename ahead of a pending local one, each client keeps a local **names revision** that only ever grows, and every change to its effective table, including such a reorder, is a new revision. Working folders record that revision. The revision history is kept with the event log, not with the derived index, so rebuilding the index never strands a working folder.
+- **Merged ids are aliases.** When the server merges two folders, or two dangling targets created on different replicas for the same name, the later id stays valid as an alias of the first. Stored text is never rewritten for a merge.
+- **Dangling targets** have no folder and are matched by their normalized name. Reading text back reuses an existing one before making a new one. Creating a note whose name matches claims it, in any folder; if two replicas claim the same one, the later gets a fresh id and the ordinary same-name rule.
+- **Excluded notes and attachments keep their links as typed.** They are never turned into ids, so the names of excluded objects never reach another replica, and the server leaves excluded objects out of `names`.
+- **"Names change" includes creates and deletes,** because a note renders by bare name only while that name is unique. The index pass reindexes the notes that link to any id whose name collides with a created, renamed or deleted object.
+- **A new file in a plain folder is still picked up automatically** as a new note, as today. Only when a known file is missing at the same time, which may be a rename done with another tool, are both reported and left alone until `mv`, `rm` or `commit` says which it was.
+- **Respelling never looks like an edit.** After rewriting a working file, its new fingerprint is recorded with the unchanged stored hash in the same step. A journal written before the first file lets an interrupted respell finish on the next start.
+- **The remote CLI keeps a copy of the name table** in its working folder (`GET /api/brains/{brain}/names?since=`), since it must read files back to tell whether they changed.
+- **The server commits the name table** (`names.json`) to the brain's repository with every name change, so history, restore and the public blog can show the names as they were at any commit, and a rename is still one commit.
+- **Rejections** use one status, `rejected`, with a reason: `name-taken`, `cycle`, `claimed`, `source-immutable`, `excluded` or `depends-on-rejected`.
+- **A conflict copy records the id of its original** in its change record, in place of naming it in the message.
+- **A folder rename that rewrites a role pattern** sends the config with the name operations, applied in one transaction. Whether a note is excluded is judged by its path as of each operation.
+- **Upgrading.** A brain with no server converts in place. A server on protocol 2 refuses protocol 1 clients plainly. A synced copy with nothing waiting to send starts again from the server; one with unsent changes is told to export them first. No brain is on the production server yet, so nothing more elaborate is built.
+
 **Choices made while writing this, for Mike to confirm** (QUESTIONS.md): the `id:` link syntax and id format; working folders holding visible text with no stored copy beside them; notes stored by id in the server's repository; folders merging on a name clash; the stored form in an export being visible text (so an export stays a plain folder of notes, with the name records in `events.jsonl`).
 
 ### The event log
