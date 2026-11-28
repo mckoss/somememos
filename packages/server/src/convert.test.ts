@@ -178,9 +178,14 @@ describePg('converting a version 1 brain', () => {
       const { server, fixtures } = await v1Server(['harbor']);
       const { repo, g1, g2 } = fixtures.get('harbor')!;
       // A version 1 client is refused plainly, and nothing is touched.
-      const old = await server.request('POST', '/api/brains/harbor/sync', { since: 0 }, {
-        protocol: null,
-      });
+      const old = await server.request(
+        'POST',
+        '/api/brains/harbor/sync',
+        { since: 0 },
+        {
+          protocol: null,
+        },
+      );
       expect([old.status, old.body.error.code]).toEqual([426, 'protocol-mismatch']);
       expect(await logFormat(server.pool, 'harbor')).toBe(1);
       expect(await repo.head()).toBe(g2);
@@ -204,7 +209,9 @@ describePg('converting a version 1 brain', () => {
       );
       const stored = await runGit(repo.dir, ['show', `${head}:${harbor}.md`]);
       expect(stored).toMatch(
-        new RegExp(`^# Harbor\\n\\nSee \\[\\[id:${lantern}\\]\\] and \\[\\[id:n_[0-9a-z]{16}\\]\\]\\.\\n$`),
+        new RegExp(
+          `^# Harbor\\n\\nSee \\[\\[id:${lantern}\\]\\] and \\[\\[id:n_[0-9a-z]{16}\\]\\]\\.\\n$`,
+        ),
       );
       const read = await server.request('GET', `/api/brains/harbor/notes/${harbor}?record=false`);
       expect(read.body.text).toBe(HARBOR_2);
@@ -243,15 +250,14 @@ describePg('converting a version 1 brain', () => {
         ['g2', 'memos/lantern.md', 1],
         ['g1', 'memos/lamp.md', 1],
       ]);
-      const past = (await server.request('GET', `/api/brains/harbor/notes/${lantern}/versions/${g1}`))
-        .body;
+      const past = (
+        await server.request('GET', `/api/brains/harbor/notes/${lantern}/versions/${g1}`)
+      ).body;
       expect(past).toMatchObject({ format: 1, stored: null, text: LAMP, path: 'memos/lamp.md' });
       // Restoring a version 1 version reads it back at the current names.
-      const restored = await server.request(
-        'POST',
-        `/api/brains/harbor/notes/${lantern}/restore`,
-        { commit: g1 },
-      );
+      const restored = await server.request('POST', `/api/brains/harbor/notes/${lantern}/restore`, {
+        commit: g1,
+      });
       expect(restored.body.status).toBe('saved');
       const lamp = await server.request('GET', `/api/brains/harbor/notes/${lantern}?record=false`);
       expect(lamp.body.text).toBe(LAMP);
@@ -311,4 +317,3 @@ describePg('converting a version 1 brain', () => {
     },
   );
 });
-
