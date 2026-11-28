@@ -1146,6 +1146,111 @@ export function describeEngineConformance(
       },
     );
 
+    it(
+      'property: the index after any edits, creates, renames, moves, deletes and links is what a rebuild makes',
+      { timeout: timeout * 4 },
+      async () => {
+        const words = ['alpha', 'beta', 'Gamma', 'delta', 'later idea', 'deep/alpha'];
+        const op = fc.oneof(
+          fc.record({
+            kind: fc.constant('save' as const),
+            k: fc.nat(5),
+            links: fc.array(fc.nat(5), { maxLength: 3 }),
+          }),
+          fc.record({ kind: fc.constant('create' as const), name: fc.nat(5), folder: fc.nat(2) }),
+          fc.record({
+            kind: fc.constant('move' as const),
+            k: fc.nat(5),
+            name: fc.nat(5),
+            folder: fc.nat(2),
+          }),
+          fc.record({ kind: fc.constant('folder' as const), from: fc.nat(2), to: fc.nat(2) }),
+          fc.record({ kind: fc.constant('delete' as const), k: fc.nat(5) }),
+          fc.record({ kind: fc.constant('link' as const), k: fc.nat(5), name: fc.nat(5) }),
+        );
+        const folders = ['memos', 'memos/a', 'memos/a/b'];
+        const derived = async (b: Brain) => {
+          const notes = await b.stores.notes.listNotes();
+          const out: unknown[] = [];
+          for (const n of notes) {
+            out.push({
+              ...n,
+              links: await b.stores.notes.linksFrom(n.id),
+              backlinks: await b.stores.notes.backlinks(n.id),
+              sections: await b.stores.terms.sectionsOf(n.id),
+            });
+          }
+          return {
+            notes: out,
+            dangling: await b.stores.notes.danglingTargets(),
+            stats: await b.stores.terms.statistics(),
+          };
+        };
+        await fc.assert(
+          fc.asyncProperty(fc.array(op, { minLength: 1, maxLength: 10 }), async (ops) => {
+            const b = await brain();
+            await b.engine.index();
+            const ids: string[] = [];
+            for (const [i, w] of words.slice(0, 4).entries()) {
+              const saved = await b.engine.saveNote(
+                `${folders[i % 3]}/${w}.md`,
+                `# ${w}\n\n[[${words[(i + 1) % 4]}]] glaze ${i}\n`,
+              );
+              ids.push(saved.id as string);
+            }
+            for (const o of ops) {
+              b.tick(3_700);
+              try {
+                const id = ids[((o as { k?: number }).k ?? 0) % ids.length] as string;
+                if (o.kind === 'save') {
+                  const view = await b.engine.readNote(id, { record: false });
+                  const links = o.links.map((l) => `[[${words[l]}]]`).join(' ');
+                  await b.engine.saveNote(id, `${view.text}\nmore ${links}\n`, {
+                    asOf: view.namesRevision,
+                  });
+                } else if (o.kind === 'create') {
+                  const saved = await b.engine.saveNote(
+                    `${folders[o.folder]}/new ${words[o.name]?.replace('/', ' ')}.md`,
+                    `# New\n\n[[${words[o.name]}]] [[${words[(o.name + 2) % 6]}]]\n`,
+                  );
+                  if (saved.status === 'saved') ids.push(saved.id as string);
+                } else if (o.kind === 'move') {
+                  await b.engine.move(
+                    id,
+                    `${folders[o.folder]}/${['x', 'beta', 'Alpha', 'y', 'z', 'q'][o.name]}.md`,
+                  );
+                } else if (o.kind === 'folder') {
+                  const all = (await b.engine.folders())
+                    .map((f) => f.path)
+                    .filter((p) => p !== 'memos');
+                  const from = all[o.from % Math.max(1, all.length)];
+                  if (from !== undefined)
+                    await b.engine.move(from, ['memos/q', 'memos/r/s', 'memos/t'][o.to] as string);
+                } else if (o.kind === 'delete') {
+                  await b.engine.deleteNote(id);
+                } else {
+                  await b.engine.createLink(
+                    id,
+                    `memos/${['ln', 'alpha', 'other', 'beta', 'l2', 'l3'][o.name]}.md`,
+                  );
+                }
+              } catch (error) {
+                if (!(error instanceof EngineError)) throw error;
+              }
+            }
+            const before = await derived(b);
+            // A full pass finds nothing the engine's own passes left undone.
+            const again = await b.engine.index();
+            expect(again).toMatchObject({ indexed: 0, removed: 0, rerendered: 0 });
+            expect(await derived(b)).toEqual(before);
+            await b.engine.index({ rebuild: true });
+            expect(await derived(b)).toEqual(before);
+          }),
+          { numRuns: runs },
+        );
+      },
+    );
+
     describe('a working folder', () => {
       const wf = async () => {
         const b = await brain();

@@ -501,7 +501,7 @@ export function createSyncMethods(ctx: BrainContext) {
     const pushedChangeSeq = Math.max(state.pushedChangeSeq, prepared.cursor.changeSeq);
     const eventsCaughtUp = (await stores.events.lastSeq()) === pushedEventSeq;
     const changesCaughtUp = (await lastChangeSeq()) === pushedChangeSeq;
-    const before = (await ctx.names()).table;
+    const before = (await ctx.names()).table.snapshot();
 
     const bases: Record<NoteId, string> = { ...state.bases };
     const conflicts: SyncConflict[] = [];

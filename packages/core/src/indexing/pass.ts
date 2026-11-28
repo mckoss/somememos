@@ -57,6 +57,7 @@ import * as markdown from '../markdown/index.js';
 import { normalizeDanglingKey } from '../markdown/resolve.js';
 import type { NameView } from '../names/table.js';
 import { linkSpelling, linkedIds, render } from '../names/text.js';
+import { affectedNotes } from '../names/table.js';
 import { foldOptions, type BrainConfig } from '../storage/config.js';
 import {
   contentFingerprint,
@@ -118,6 +119,16 @@ export interface IndexPassOptions {
   readonly ids?: readonly NoteId[];
   /** Objects whose names the caller changed; with the names revision, every note that renders differently is found anyway. */
   readonly renamed?: readonly string[];
+  /**
+   * Look only at the notes in `ids` and `renamed`, the notes the names
+   * change since the last pass moved, and the notes that render differently
+   * because of it; never list the rest. For a caller that knows nothing else
+   * changed: the engine, after its own write to a text store. Ignored (a full
+   * pass runs) on a rebuild, a baseline, with writes from elsewhere pending,
+   * or when the earlier names are not an ancestor of `names`. Its summary's
+   * `scanned` counts only the notes it looked at.
+   */
+  readonly only?: boolean;
   /**
    * Log the events the changes imply, and mark changed notes as uncommitted.
    * Default true. False is for changes that arrived from elsewhere (sync,
@@ -241,6 +252,11 @@ async function renderedDifferently(
   after: NameView,
   backlinks: (id: NoteId) => Promise<readonly NoteId[]>,
 ): Promise<Set<NoteId>> {
+  const b = before.snapshot();
+  const a = after.snapshot();
+  // Two revisions of one history: only what the records between them named
+  // (and what lies inside a changed folder) can differ.
+  const sameHistory = b.lineage === a.lineage && b.revision <= a.revision;
   // Objects whose name, folder, target or path changed.
   const keys = new Set<string>();
   const candidates = new Set<NoteId>();
@@ -248,54 +264,86 @@ async function renderedDifferently(
   const consider = (id: string) => {
     if (seen.has(id)) return;
     seen.add(id);
-    const a = before.get(id);
-    const b = after.get(id);
+    const x = b.get(id);
+    const y = a.get(id);
     const same =
-      a !== undefined &&
-      b !== undefined &&
-      a.id === b.id &&
-      a.parent === b.parent &&
-      a.name === b.name &&
-      a.target === b.target &&
-      before.path(id) === after.path(id);
+      x !== undefined &&
+      y !== undefined &&
+      x.id === y.id &&
+      x.parent === y.parent &&
+      x.name === y.name &&
+      x.target === y.target &&
+      b.path(id) === a.path(id);
     if (same) return;
-    for (const e of [a, b]) {
+    for (const e of [x, y]) {
       if (!e) continue;
       const key = keyOf(e.name);
       if (key !== null) keys.add(key);
       if (e.object === 'note') candidates.add(e.id);
       if (e.object === 'link' && e.target !== undefined) candidates.add(e.target);
     }
+    // A link to a note that was placed or unplaced starts or stops counting
+    // as a name (a broken link is no name), so what shares its name may be
+    // spelled differently. (A link that changed itself is considered anyway.)
+    if (y?.object === 'note') {
+      for (const l of a.linksTo(y.id)) {
+        const key = keyOf(l.name);
+        if (key !== null) keys.add(key);
+      }
+    }
     candidates.add(id);
   };
-  for (const e of after.entries()) consider(e.id);
-  for (const e of before.entries()) consider(e.id);
-  for (const e of [...after.aliases(), ...before.aliases()]) consider(e.id);
+  if (sameHistory) {
+    const stack: string[] = [];
+    for (const id of a.changedSince(b.revision)) {
+      consider(id);
+      if (a.get(id)?.object === 'folder') stack.push(id);
+    }
+    // Everything inside a changed folder has a new path (or none).
+    while (stack.length > 0) {
+      for (const child of a.children(stack.pop() as string)) {
+        consider(child.id);
+        if (child.object === 'folder') stack.push(child.id);
+      }
+    }
+  } else {
+    for (const e of a.entries()) consider(e.id);
+    for (const e of b.entries()) consider(e.id);
+    for (const e of [...a.aliases(), ...b.aliases()]) consider(e.id);
+  }
   // Everything sharing a changed name may now be spelled differently.
   if (keys.size > 0) {
-    for (const view of [before, after]) {
-      for (const e of view.entries()) {
-        const key = keyOf(e.name);
-        if (key === null || !keys.has(key)) continue;
-        if (e.object === 'note') candidates.add(e.id);
-        else if (e.object === 'link' && e.target !== undefined) candidates.add(e.target);
+    const sharing = (key: string): string[] => {
+      if (!sameHistory) {
+        const out: string[] = [];
+        for (const view of [b, a]) {
+          for (const e of view.entries()) if (keyOf(e.name) === key) out.push(e.id);
+        }
+        return out;
+      }
+      // An object with the key before and not after changed, so it was considered.
+      return a.withNameKey(key);
+    };
+    for (const key of keys) {
+      for (const id of sharing(key)) {
+        for (const e of [b.get(id), a.get(id)]) {
+          if (!e || e.id !== id || keyOf(e.name) !== key) continue;
+          if (e.object === 'note') candidates.add(e.id);
+          else if (e.object === 'link' && e.target !== undefined) candidates.add(e.target);
+        }
       }
     }
   }
   const out = new Set<NoteId>();
   for (const id of candidates) {
-    if (
-      linkSpelling(before, id) === linkSpelling(after, id) &&
-      placed(before, id) === placed(after, id)
-    ) {
+    if (linkSpelling(b, id) === linkSpelling(a, id) && placed(b, id) === placed(a, id)) {
       continue;
     }
-    for (const b of await backlinks(id)) out.add(b);
+    for (const n of await backlinks(id)) out.add(n);
+    // A note that links to itself is no backlink of its own, but renders the link.
+    out.add(id);
     // A link to an alias is stored under the alias.
-    for (const alias of after.aliases()) {
-      if (after.resolveAlias(alias.id) === id)
-        for (const b of await backlinks(alias.id)) out.add(b);
-    }
+    for (const alias of a.aliasesOf(id)) for (const n of await backlinks(alias)) out.add(n);
   }
   return out;
 }
@@ -325,7 +373,13 @@ async function upToDate(
       }
       return false;
     }
-    if (prints[note.id] !== file.fingerprint) return false;
+    // A note rewritten by a scoped pass has an old fingerprint and its hash.
+    if (
+      prints[note.id] !== file.fingerprint &&
+      (file.hash === undefined || file.hash !== note.contentHash)
+    ) {
+      return false;
+    }
     if (file.path !== note.path || file.role !== note.role || file.date !== note.date) return false;
   }
   return notes.length - kept === listing.size;
@@ -364,35 +418,77 @@ async function indexChanges(
   const fromElsewhere = (id: NoteId, hash: string | null): boolean =>
     Object.hasOwn(pendingRemote, id) && pendingRemote[id] === hash;
 
-  // Re-list under the lock: another process may have changed things.
-  const files = await listNotes(text, names, classifier);
-
   // --- Prior state: what the last pass stored.
   const baseline = (await indexMeta.get(META_BASELINE)) === undefined;
-  const prior = new Map((await noteStore.listNotes()).map((n) => [n.id, n]));
   const priorLinks = new Map<NoteId, NoteLink[]>();
   const linksBefore = async (id: NoteId): Promise<NoteLink[]> => {
     let l = priorLinks.get(id);
     if (!l) priorLinks.set(id, (l = await noteStore.linksFrom(id)));
     return l;
   };
-  let prints: Record<NoteId, string> = await readFingerprints(indexMeta);
   const indexRevision = await readIndexNamesRevision(indexMeta);
 
   // Notes that render differently because names changed.
   let rerender = new Set<NoteId>();
   let renderAll = false;
+  let before: NameView | null = null;
   if (!rebuild && !baseline && indexRevision !== opts.namesRevision) {
     if (indexRevision === null || !opts.namesAt) {
       renderAll = true;
     } else {
-      const before: NameView | null = await opts.namesAt(indexRevision).catch(() => null);
+      before = await opts.namesAt(indexRevision).catch(() => null);
       if (before === null) renderAll = true;
       else
         rerender = await renderedDifferently(before, names, async (id) => noteStore.backlinks(id));
     }
   }
   for (const id of opts.renamed ?? []) forced.add(id);
+
+  // The notes to look at: with `only`, the given ones, the ones whose path
+  // the names change moved, and the ones that render differently; else all.
+  let scope: Set<NoteId> | null = null;
+  if (
+    opts.only === true &&
+    !rebuild &&
+    !baseline &&
+    !renderAll &&
+    indexRevision !== null &&
+    Object.keys(pendingRemote).length === 0
+  ) {
+    const b = before?.snapshot();
+    const a = names.snapshot();
+    if (b === undefined || (b.lineage === a.lineage && b.revision <= a.revision)) {
+      scope = new Set([...(opts.ids ?? []), ...rerender]);
+      const changed = [...(opts.renamed ?? []), ...(b ? a.changedSince(b.revision) : [])];
+      for (const id of changed) scope.add(id);
+      for (const id of affectedNotes(a, changed)) scope.add(id);
+    }
+  }
+
+  // A scoped pass neither needs the fingerprints (every note it looks at is
+  // re-read) nor updates them: a note it rewrote is told apart by its hash
+  // until the next full pass records its fingerprint (see `upToDate`).
+  let prints: Record<NoteId, string> = scope ? {} : await readFingerprints(indexMeta);
+
+  // Re-list under the lock: another process may have changed things.
+  let files: Map<NoteId, ListedNote>;
+  let prior: Map<NoteId, NoteRecord>;
+  if (scope) {
+    const found: ListedNote[] = [];
+    prior = new Map();
+    for (const id of scope) {
+      const entry = await text.stat(id);
+      const listed = entry ? classifyEntry(entry, names, classifier) : null;
+      if (listed) found.push(listed);
+      const was = await noteStore.getNote(id);
+      if (was) prior.set(id, was);
+    }
+    found.sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : x.id < y.id ? -1 : 1));
+    files = new Map(found.map((f) => [f.id, f]));
+  } else {
+    files = await listNotes(text, names, classifier);
+    prior = new Map((await noteStore.listNotes()).map((n) => [n.id, n]));
+  }
 
   if (rebuild) {
     // Snapshot what the rebuild needs from the old index, then delete it.
@@ -581,7 +677,7 @@ async function indexChanges(
 
   // Notes not re-read whose links' `dangling` flags may be stale (a target
   // placed or unplaced since): rewrite their links from the stored list.
-  if (!rebuild && (rerender.size > 0 || renderAll)) {
+  if (!rebuild && scope === null && (rerender.size > 0 || renderAll)) {
     for (const id of files.keys()) {
       if (changedText.has(id) || added.has(id) || sameText.has(id)) continue;
       const links = await noteStore.linksFrom(id);
@@ -593,10 +689,12 @@ async function indexChanges(
   }
 
   // --- Bookkeeping.
-  const nextPrints: Record<NoteId, string> = {};
-  for (const file of files.values()) nextPrints[file.id] = file.fingerprint;
-  for (const id of keep) if (prints[id] !== undefined) nextPrints[id] = prints[id] as string;
-  await writeFingerprints(indexMeta, nextPrints);
+  if (!scope) {
+    const nextPrints: Record<NoteId, string> = {};
+    for (const file of files.values()) nextPrints[file.id] = file.fingerprint;
+    for (const id of keep) if (prints[id] !== undefined) nextPrints[id] = prints[id] as string;
+    await writeFingerprints(indexMeta, nextPrints);
+  }
   await writeIndexNamesRevision(indexMeta, opts.namesRevision);
   // `resetIndex` deleted the marker on a rebuild; the rebuilt index has a baseline again.
   if (baseline || rebuild) await indexMeta.set(META_BASELINE, String(now));
@@ -619,6 +717,7 @@ async function indexChanges(
   }
 
   return {
+    // A scoped pass found only what it looked at.
     scanned: files.size,
     indexed,
     removed: gone.length,
@@ -657,10 +756,10 @@ export async function runIndexPass(opts: IndexPassOptions): Promise<IndexSummary
       indexChanges(opts, classifier, true, pendingRemote),
     );
   } else {
-    const listing = await listNotes(opts.text, opts.names, classifier);
     const forced = (opts.ids?.length ?? 0) > 0 || (opts.renamed?.length ?? 0) > 0 || hasPending;
+    const listing = forced ? null : await listNotes(opts.text, opts.names, classifier);
     if (
-      forced ||
+      listing === null ||
       !(await upToDate(stores, listing, opts.namesRevision, new Set(opts.keep ?? [])))
     ) {
       result = await stores.indexTransaction(() =>

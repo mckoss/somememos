@@ -19,6 +19,9 @@
     },
     "./testing/brain": {
       "source": "./src/testing/index.ts"
+    },
+    "./testing/bench": {
+      "source": "./src/engine/bench.testing.ts"
     }
   },
   "files": [

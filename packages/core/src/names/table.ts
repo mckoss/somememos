@@ -148,10 +148,18 @@ interface History {
   readonly objects: Map<string, { object: ObjectKind; versions: Version[] }>;
   /** Sequence numbers of applied records, ascending. */
   readonly seqs: number[];
+  /** The id each applied record named, parallel to `seqs`. */
+  readonly ids: string[];
 }
 
 /** The last element at or below `seq` in an ascending list, by binary search. */
 function lastAtOrBefore<T>(list: readonly T[], seq: number, key: (t: T) => number): T | undefined {
+  const i = countAtOrBefore(list, seq, key);
+  return i === 0 ? undefined : list[i - 1];
+}
+
+/** How many elements of an ascending list are at or below `seq`. */
+function countAtOrBefore<T>(list: readonly T[], seq: number, key: (t: T) => number): number {
   let lo = 0;
   let hi = list.length;
   while (lo < hi) {
@@ -159,8 +167,10 @@ function lastAtOrBefore<T>(list: readonly T[], seq: number, key: (t: T) => numbe
     if (key(list[mid] as T) <= seq) lo = mid + 1;
     else hi = mid;
   }
-  return lo === 0 ? undefined : list[lo - 1];
+  return lo;
 }
+
+const identity = (s: number): number => s;
 
 function toEntry(id: string, object: ObjectKind, v: Version): NameEntry {
   const entry: { -readonly [K in keyof NameEntry]: NameEntry[K] } = {
@@ -183,6 +193,9 @@ const ROOT_ENTRY: NameEntry = {
   seq: 0,
 };
 
+/** The objects (other than aliases) whose name has this key, as `normalizeDanglingKey`. */
+const nameKeyOf = (name: string): string => normalizeDanglingKey(name);
+
 interface Derived {
   entries: NameEntry[];
   aliases: NameEntry[];
@@ -191,20 +204,81 @@ interface Derived {
   children: Map<string, Map<string, NameEntry>>;
   dangling: Map<string, string[]>;
   linksByTarget: Map<string, NameEntry[]>;
+  /** Objects other than aliases, by `normalizeDanglingKey` of their name. */
+  nameKeys: Map<string, string[]>;
+  /** Aliases by the id they were merged into. */
+  mergedFrom: Map<string, string[]>;
 }
 
-/** A name table frozen at one revision. Its indexes are built on first use. */
+/**
+ * Where a snapshot that is its table's current one reads from: the table
+ * itself, whose head indexes are kept up to date record by record. A
+ * module-private key, so it is not part of either class's interface.
+ */
+const LIVE = Symbol('live');
+
+/**
+ * A name table frozen at one revision. While it is its table's current
+ * snapshot it reads the table's live indexes; once the table moves on, it
+ * builds its own on first use.
+ */
 export class NameSnapshot implements NameView {
   readonly revision: number;
   readonly #history: History;
   readonly #seq: number;
   #derived: Derived | null = null;
   readonly #paths = new Map<string, string | null>();
+  /** The table, while this is its current snapshot (set and cleared by the table). */
+  [LIVE]: NameTable | null = null;
 
   constructor(history: History, seq: number) {
     this.#history = history;
     this.#seq = seq;
-    this.revision = lastAtOrBefore(history.seqs, seq, (s) => s) ?? 0;
+    this.revision = lastAtOrBefore(history.seqs, seq, identity) ?? 0;
+  }
+
+  /**
+   * An opaque token shared by a table and every snapshot of it. Two views
+   * with the same lineage are revisions of one history, so the later one is
+   * the earlier one plus the records `changedSince` lists.
+   */
+  get lineage(): object {
+    return this.#history;
+  }
+
+  /**
+   * The ids named by the records applied after `revision`, up to this
+   * snapshot's revision, each once, in order. Empty when `revision` is this
+   * one or later.
+   */
+  changedSince(revision: number): string[] {
+    const seqs = this.#history.seqs;
+    const from = countAtOrBefore(seqs, revision, identity);
+    const to = countAtOrBefore(seqs, this.revision, identity);
+    return [...new Set(this.#history.ids.slice(from, to))];
+  }
+
+  /** The objects other than aliases whose name has this `normalizeDanglingKey`, in order of appearance. */
+  withNameKey(key: string): string[] {
+    const live = this[LIVE];
+    if (live) return live.withNameKey(key);
+    return [...(this.#index().nameKeys.get(key) ?? [])];
+  }
+
+  /** The aliases that resolve to `id` (merged into it, or into one of its aliases), in no set order. */
+  aliasesOf(id: string): string[] {
+    const live = this[LIVE];
+    if (live) return live.aliasesOf(id);
+    const { mergedFrom } = this.#index();
+    const out: string[] = [];
+    const stack = [id];
+    while (stack.length > 0) {
+      for (const a of mergedFrom.get(stack.pop() as string) ?? []) {
+        out.push(a);
+        stack.push(a);
+      }
+    }
+    return out;
   }
 
   snapshot(): NameSnapshot {
@@ -212,10 +286,14 @@ export class NameSnapshot implements NameView {
   }
 
   get(id: string): NameEntry | undefined {
+    const live = this[LIVE];
+    if (live) return live.get(id);
     return this.#raw(this.resolveAlias(id));
   }
 
   resolveAlias(id: string): string {
+    const live = this[LIVE];
+    if (live) return live.resolveAlias(id);
     let current = id;
     // Merging into an alias is refused, so chains never loop; the bound is a guard.
     for (let i = 0; i <= this.#history.objects.size; i++) {
@@ -227,10 +305,14 @@ export class NameSnapshot implements NameView {
   }
 
   isAlias(id: string): boolean {
+    const live = this[LIVE];
+    if (live) return live.isAlias(id);
     return this.#raw(id)?.into !== undefined;
   }
 
   aliases(): NameEntry[] {
+    const live = this[LIVE];
+    if (live) return live.aliases();
     return [...this.#index().aliases];
   }
 
@@ -245,6 +327,8 @@ export class NameSnapshot implements NameView {
   }
 
   path(id: string): string | null {
+    const live = this[LIVE];
+    if (live) return live.path(id);
     if (id === ROOT_FOLDER_ID) return '';
     const cached = this.#paths.get(id);
     if (cached !== undefined) return cached;
@@ -262,6 +346,8 @@ export class NameSnapshot implements NameView {
   }
 
   lookup(path: string): string | undefined {
+    const live = this[LIVE];
+    if (live) return live.lookup(path);
     if (path === '') return ROOT_FOLDER_ID;
     const { children } = this.#index();
     let folder = ROOT_FOLDER_ID;
@@ -283,28 +369,40 @@ export class NameSnapshot implements NameView {
   }
 
   children(folder: string): NameEntry[] {
+    const live = this[LIVE];
+    if (live) return live.children(folder);
     const map = this.#index().children.get(folder);
     if (!map) return [];
     return [...map.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([, e]) => e);
   }
 
   notes(): NameEntry[] {
+    const live = this[LIVE];
+    if (live) return live.notes();
     return this.#index().entries.filter((e) => e.object === 'note' && e.parent !== null);
   }
 
   unplacedNotes(): NameEntry[] {
+    const live = this[LIVE];
+    if (live) return live.unplacedNotes();
     return this.#index().entries.filter((e) => e.object === 'note' && e.parent === null);
   }
 
   folders(): NameEntry[] {
+    const live = this[LIVE];
+    if (live) return live.folders();
     return this.#index().entries.filter((e) => e.object === 'folder' && e.parent !== null);
   }
 
   links(): NameEntry[] {
+    const live = this[LIVE];
+    if (live) return live.links();
     return this.#index().entries.filter((e) => e.object === 'link' && e.parent !== null);
   }
 
   linksTo(note: string): NameEntry[] {
+    const live = this[LIVE];
+    if (live) return live.linksTo(note);
     return [...(this.#index().linksByTarget.get(note) ?? [])];
   }
 
@@ -318,10 +416,14 @@ export class NameSnapshot implements NameView {
   }
 
   danglingByKey(key: string): string[] {
+    const live = this[LIVE];
+    if (live) return live.danglingByKey(key);
     return [...(this.#index().dangling.get(key) ?? [])];
   }
 
   entries(): NameEntry[] {
+    const live = this[LIVE];
+    if (live) return live.entries();
     return [...this.#index().entries];
   }
 
@@ -333,7 +435,14 @@ export class NameSnapshot implements NameView {
     const children = new Map<string, Map<string, NameEntry>>();
     const dangling = new Map<string, NameEntry[]>();
     const linksByTarget = new Map<string, NameEntry[]>();
+    const nameKeys = new Map<string, string[]>();
+    const mergedFrom = new Map<string, string[]>();
     const links: NameEntry[] = [];
+    const push = <K, V>(map: Map<K, V[]>, key: K, value: V) => {
+      const list = map.get(key);
+      if (list) list.push(value);
+      else map.set(key, [value]);
+    };
     for (const [id, h] of this.#history.objects) {
       const v = lastAtOrBefore(h.versions, this.#seq, (x) => x.seq);
       if (!v) continue;
@@ -341,19 +450,18 @@ export class NameSnapshot implements NameView {
       byId.set(id, entry);
       if (entry.into !== undefined) {
         aliases.push(entry);
+        push(mergedFrom, entry.into, id);
         continue;
       }
       entries.push(entry);
+      if (entry.name !== null) push(nameKeys, nameKeyOf(entry.name), id);
       if (entry.parent !== null && entry.name !== null) {
         let map = children.get(entry.parent);
         if (!map) children.set(entry.parent, (map = new Map()));
         map.set(entryKey(entry.object, entry.name), entry);
         if (entry.object === 'link' && entry.target !== undefined) links.push(entry);
       } else if (entry.object === 'note' && entry.name !== null) {
-        const key = normalizeDanglingKey(entry.name);
-        const list = dangling.get(key);
-        if (list) list.push(entry);
-        else dangling.set(key, [entry]);
+        push(dangling, normalizeDanglingKey(entry.name), entry);
       }
     }
     const danglingIds = new Map<string, string[]>();
@@ -363,39 +471,81 @@ export class NameSnapshot implements NameView {
         list.sort((a, b) => a.seq - b.seq).map((e) => e.id),
       );
     }
-    this.#derived = { entries, aliases, byId, children, dangling: danglingIds, linksByTarget };
+    this.#derived = {
+      entries,
+      aliases,
+      byId,
+      children,
+      dangling: danglingIds,
+      linksByTarget,
+      nameKeys,
+      mergedFrom,
+    };
     // A link to an alias is a link to its survivor.
     for (const link of links) {
-      const target = this.resolveAlias(link.target as string);
-      const list = linksByTarget.get(target);
-      if (list) list.push(link);
-      else linksByTarget.set(target, [link]);
+      push(linksByTarget, this.resolveAlias(link.target as string), link);
     }
     return this.#derived;
   }
 }
 
 interface HeadState {
-  object: ObjectKind;
-  parent: string | null;
-  name: string | null;
-  target?: string;
-  into?: string;
+  readonly object: ObjectKind;
+  readonly parent: string | null;
+  readonly name: string | null;
+  readonly target?: string;
+  readonly into?: string;
+  /** The record that last changed it. */
+  readonly seq: number;
 }
 
+const addTo = <K, V>(map: Map<K, Set<V>>, key: K, value: V): void => {
+  const set = map.get(key);
+  if (set) set.add(value);
+  else map.set(key, new Set([value]));
+};
+
+const removeFrom = <K, V>(map: Map<K, Set<V>>, key: K, value: V): void => {
+  const set = map.get(key);
+  if (!set) return;
+  set.delete(value);
+  if (set.size === 0) map.delete(key);
+};
+
+const copySets = <K, V>(map: Map<K, Set<V>>): Map<K, Set<V>> =>
+  new Map([...map].map(([k, v]) => [k, new Set(v)]));
+
 /**
- * A name table you apply records to. Reads go to the current revision;
- * `snapshot()` and `asOf(seq)` give views that later records do not change.
- * Each record comes with a sequence number from the caller (the server's
- * mutation counter, or a client's local sequence), strictly increasing.
+ * A name table you apply records to. Reads go to the current revision and
+ * cost the same whatever the size of the table: its head indexes are kept up
+ * to date as each record is applied. `snapshot()` and `asOf(seq)` give views
+ * that later records do not change. Each record comes with a sequence number
+ * from the caller (the server's mutation counter, or a client's local
+ * sequence), strictly increasing.
  */
 export class NameTable implements NameView {
-  readonly #history: History = { objects: new Map(), seqs: [] };
-  readonly #head = new Map<string, HeadState>();
+  #history: History = { objects: new Map(), seqs: [], ids: [] };
+  #head = new Map<string, HeadState>();
   /** Placed objects by folder and entry key, at the head. */
-  readonly #entries = new Map<string, Map<string, string>>();
+  #entries = new Map<string, Map<string, string>>();
+  /** Unplaced notes by dangling key, at the head. */
+  #dangling = new Map<string, Set<string>>();
+  /** Placed links by their target as recorded, at the head. */
+  #linksByTarget = new Map<string, Set<string>>();
+  /** Aliases by the id they were merged into. */
+  #mergedFrom = new Map<string, Set<string>>();
+  /** Objects other than aliases by `normalizeDanglingKey` of their name. */
+  #nameKeys = new Map<string, Set<string>>();
+  /** Each object's place in order of first appearance. */
+  #order = new Map<string, number>();
+  #nextOrder = 0;
+  #paths = new Map<string, string | null>();
   #revision = 0;
   #current: NameSnapshot | null = null;
+  /** Recent `asOf` snapshots and former current ones, by revision. */
+  #past = new Map<number, NameSnapshot>();
+  /** While `tryApply` runs: what to undo, newest last. */
+  #journal: { id: string; previous: HeadState | undefined }[] | null = null;
 
   /** Replays `records`, numbered 1, 2, 3, ... unless they carry their own `seq`. Throws on a rejection. */
   static fromRecords(records: Iterable<NameRecord & { seq?: number }>): NameTable {
@@ -415,10 +565,95 @@ export class NameTable implements NameView {
     return this.#revision;
   }
 
+  /** As `NameSnapshot.lineage`: shared by this table and all its snapshots, never by a copy. */
+  get lineage(): object {
+    return this.#history;
+  }
+
+  /** True when a record was applied with exactly this seq (0, the empty table, always is). */
+  hasRevision(seq: number): boolean {
+    if (seq === 0) return true;
+    const seqs = this.#history.seqs;
+    const i = countAtOrBefore(seqs, seq, identity);
+    return i > 0 && seqs[i - 1] === seq;
+  }
+
+  /** An independent table with the same records and revision (applying to one never changes the other). */
+  clone(): NameTable {
+    const t = new NameTable();
+    const objects = new Map<string, { object: ObjectKind; versions: Version[] }>();
+    for (const [id, h] of this.#history.objects) {
+      objects.set(id, { object: h.object, versions: [...h.versions] });
+    }
+    t.#history = { objects, seqs: [...this.#history.seqs], ids: [...this.#history.ids] };
+    t.#head = new Map(this.#head);
+    t.#entries = new Map([...this.#entries].map(([k, v]) => [k, new Map(v)]));
+    t.#dangling = copySets(this.#dangling);
+    t.#linksByTarget = copySets(this.#linksByTarget);
+    t.#mergedFrom = copySets(this.#mergedFrom);
+    t.#nameKeys = copySets(this.#nameKeys);
+    t.#order = new Map(this.#order);
+    t.#nextOrder = this.#nextOrder;
+    t.#revision = this.#revision;
+    return t;
+  }
+
   /** Checks a record without applying it. */
   check(record: NameRecord, seq: number): ApplyResult {
     const rejection = this.#check(record, seq);
     return rejection ? { ok: false, ...rejection } : { ok: true, revision: seq };
+  }
+
+  /**
+   * Checks that `records` apply in order, numbered from `firstSeq`, without
+   * changing the table: they are applied and then undone. Returns the first
+   * refusal with its index, or ok.
+   */
+  tryApply(
+    records: readonly NameRecord[],
+    firstSeq: number,
+  ): { ok: true } | { ok: false; index: number; rejection: NameRejection } {
+    if (this.#journal) throw new Error('tryApply does not nest');
+    const revision = this.#revision;
+    const current = this.#current;
+    const journal: { id: string; previous: HeadState | undefined }[] = [];
+    this.#journal = journal;
+    try {
+      for (let i = 0; i < records.length; i++) {
+        const result = this.apply(records[i] as NameRecord, firstSeq + i);
+        if (!result.ok) {
+          const rejection = { ...result } as Partial<typeof result>;
+          delete rejection.ok;
+          return { ok: false, index: i, rejection: rejection as NameRejection };
+        }
+      }
+      return { ok: true };
+    } finally {
+      this.#journal = null;
+      for (let i = journal.length - 1; i >= 0; i--) {
+        const { id, previous } = journal[i] as (typeof journal)[number];
+        this.#unindex(id, this.#head.get(id) as HeadState);
+        if (previous) {
+          this.#head.set(id, previous);
+          this.#indexState(id, previous);
+        } else {
+          this.#head.delete(id);
+          this.#order.delete(id);
+        }
+        const h = this.#history.objects.get(id);
+        h?.versions.pop();
+        if (h && h.versions.length === 0) this.#history.objects.delete(id);
+        this.#history.seqs.pop();
+        this.#history.ids.pop();
+      }
+      this.#revision = revision;
+      this.#paths.clear();
+      if (journal.length > 0) {
+        if (this.#current) this.#current[LIVE] = null;
+        this.#current = current;
+        if (current) current[LIVE] = this;
+      }
+    }
   }
 
   /**
@@ -434,10 +669,9 @@ export class NameTable implements NameView {
     const { id, object, name } = record;
     const parent = record.parent === null ? null : this.#resolveHead(record.parent);
     const old = this.#head.get(id);
-    if (old && old.parent !== null && old.name !== null) {
-      this.#entries.get(old.parent)?.delete(entryKey(old.object, old.name));
-    }
-    const state: HeadState = { object, parent, name };
+    this.#journal?.push({ id, previous: old });
+    if (old) this.#unindex(id, old);
+    const state: { -readonly [K in keyof HeadState]: HeadState[K] } = { object, parent, name, seq };
     const version: { -readonly [K in keyof Version]: Version[K] } = { seq, parent, name };
     if (object === 'link') {
       state.target = record.target as string;
@@ -448,78 +682,235 @@ export class NameTable implements NameView {
       version.into = record.into as string;
     }
     this.#head.set(id, state);
-    if (parent !== null && name !== null) {
-      let map = this.#entries.get(parent);
-      if (!map) this.#entries.set(parent, (map = new Map()));
-      map.set(entryKey(object, name), id);
-    }
+    if (!this.#order.has(id)) this.#order.set(id, this.#nextOrder++);
+    this.#indexState(id, state);
     const h = this.#history.objects.get(id);
     if (h) h.versions.push(version);
     else this.#history.objects.set(id, { object, versions: [version] });
     this.#history.seqs.push(seq);
+    this.#history.ids.push(id);
     this.#revision = seq;
-    this.#current = null;
+    this.#paths.clear();
+    if (this.#current) {
+      const former = this.#current;
+      former[LIVE] = null;
+      this.#current = null;
+      // `asOf` that revision gives the same view, with whatever was cached on it.
+      if (!this.#journal) this.#remember(former);
+    }
     return { ok: true, revision: seq };
+  }
+
+  #remember(s: NameSnapshot): void {
+    this.#past.delete(s.revision);
+    if (this.#past.size >= 4) this.#past.delete(this.#past.keys().next().value as number);
+    this.#past.set(s.revision, s);
+  }
+
+  #indexState(id: string, s: HeadState): void {
+    if (s.into !== undefined) {
+      addTo(this.#mergedFrom, s.into, id);
+      return;
+    }
+    if (s.name !== null) addTo(this.#nameKeys, nameKeyOf(s.name), id);
+    if (s.parent !== null && s.name !== null) {
+      let map = this.#entries.get(s.parent);
+      if (!map) this.#entries.set(s.parent, (map = new Map()));
+      map.set(entryKey(s.object, s.name), id);
+      if (s.object === 'link' && s.target !== undefined) addTo(this.#linksByTarget, s.target, id);
+    } else if (s.object === 'note' && s.name !== null) {
+      addTo(this.#dangling, normalizeDanglingKey(s.name), id);
+    }
+  }
+
+  #unindex(id: string, s: HeadState): void {
+    if (s.into !== undefined) {
+      removeFrom(this.#mergedFrom, s.into, id);
+      return;
+    }
+    if (s.name !== null) removeFrom(this.#nameKeys, nameKeyOf(s.name), id);
+    if (s.parent !== null && s.name !== null) {
+      const map = this.#entries.get(s.parent);
+      const key = entryKey(s.object, s.name);
+      if (map?.get(key) === id) {
+        map.delete(key);
+        if (map.size === 0) this.#entries.delete(s.parent);
+      }
+      if (s.object === 'link' && s.target !== undefined) {
+        removeFrom(this.#linksByTarget, s.target, id);
+      }
+    } else if (s.object === 'note' && s.name !== null) {
+      removeFrom(this.#dangling, normalizeDanglingKey(s.name), id);
+    }
   }
 
   /** The table as of `seq`: every applied record numbered at or below it. */
   asOf(seq: number): NameSnapshot {
     if (seq >= this.#revision) return this.snapshot();
-    return new NameSnapshot(this.#history, seq);
+    const revision = lastAtOrBefore(this.#history.seqs, seq, identity) ?? 0;
+    if (revision === this.#revision) return this.snapshot();
+    let s = this.#past.get(revision);
+    if (!s) {
+      s = new NameSnapshot(this.#history, revision);
+      this.#remember(s);
+    }
+    return s;
   }
 
   snapshot(): NameSnapshot {
-    this.#current ??= new NameSnapshot(this.#history, this.#revision);
+    if (!this.#current) {
+      const s = new NameSnapshot(this.#history, this.#revision);
+      if (!this.#journal) s[LIVE] = this;
+      this.#current = s;
+    }
     return this.#current;
   }
 
+  // --- Reads at the head, from the live indexes.
+
+  #entry(id: string): NameEntry | undefined {
+    if (id === ROOT_FOLDER_ID) return ROOT_ENTRY;
+    const s = this.#head.get(id);
+    return s ? toEntry(id, s.object, s) : undefined;
+  }
+
   get(id: string): NameEntry | undefined {
-    return this.snapshot().get(id);
+    return this.#entry(this.resolveAlias(id));
   }
+
   resolveAlias(id: string): string {
-    return this.snapshot().resolveAlias(id);
+    return this.#resolveHead(id);
   }
+
   isAlias(id: string): boolean {
-    return this.snapshot().isAlias(id);
+    return this.#head.get(id)?.into !== undefined;
   }
+
   aliases(): NameEntry[] {
-    return this.snapshot().aliases();
+    const out: NameEntry[] = [];
+    for (const [id, s] of this.#head) if (s.into !== undefined) out.push(toEntry(id, s.object, s));
+    return out;
   }
+
   path(id: string): string | null {
-    return this.snapshot().path(id);
+    if (id === ROOT_FOLDER_ID) return '';
+    const cached = this.#paths.get(id);
+    if (cached !== undefined) return cached;
+    const entry = this.get(id);
+    let path: string | null = null;
+    if (entry && entry.parent !== null && entry.name !== null) {
+      const folder = this.path(entry.parent);
+      if (folder !== null) {
+        const file = entry.object === 'folder' ? entry.name : `${entry.name}.md`;
+        path = folder === '' ? file : `${folder}/${file}`;
+      }
+    }
+    this.#paths.set(id, path);
+    return path;
   }
+
   lookup(path: string): string | undefined {
-    return this.snapshot().lookup(path);
+    if (path === '') return ROOT_FOLDER_ID;
+    let folder = ROOT_FOLDER_ID;
+    const segments = path.split('/');
+    for (let i = 0; i < segments.length; i++) {
+      const id = this.#entries.get(folder)?.get(foldName(segments[i] as string));
+      if (id === undefined) return undefined;
+      if (i === segments.length - 1) return id;
+      if (this.#head.get(id)?.object !== 'folder') return undefined;
+      folder = id;
+    }
+    return undefined;
   }
+
   lookupNote(path: string): string | undefined {
-    return this.snapshot().lookupNote(path);
+    const id = this.lookup(path);
+    return id === undefined ? undefined : this.noteFor(id);
   }
+
   children(folder: string): NameEntry[] {
-    return this.snapshot().children(folder);
+    const map = this.#entries.get(folder);
+    if (!map) return [];
+    return [...map.entries()]
+      .sort((a, b) => (a[0] < b[0] ? -1 : 1))
+      .map(([, id]) => this.#entry(id) as NameEntry);
   }
+
+  #filtered(keep: (s: HeadState) => boolean): NameEntry[] {
+    const out: NameEntry[] = [];
+    for (const [id, s] of this.#head) {
+      if (s.into === undefined && keep(s)) out.push(toEntry(id, s.object, s));
+    }
+    return out;
+  }
+
   notes(): NameEntry[] {
-    return this.snapshot().notes();
+    return this.#filtered((s) => s.object === 'note' && s.parent !== null);
   }
   unplacedNotes(): NameEntry[] {
-    return this.snapshot().unplacedNotes();
+    return this.#filtered((s) => s.object === 'note' && s.parent === null);
   }
   folders(): NameEntry[] {
-    return this.snapshot().folders();
+    return this.#filtered((s) => s.object === 'folder' && s.parent !== null);
   }
   links(): NameEntry[] {
-    return this.snapshot().links();
-  }
-  linksTo(note: string): NameEntry[] {
-    return this.snapshot().linksTo(note);
-  }
-  noteFor(id: string): string | undefined {
-    return this.snapshot().noteFor(id);
-  }
-  danglingByKey(key: string): string[] {
-    return this.snapshot().danglingByKey(key);
+    return this.#filtered((s) => s.object === 'link' && s.parent !== null);
   }
   entries(): NameEntry[] {
-    return this.snapshot().entries();
+    return this.#filtered(() => true);
+  }
+
+  /** As `NameSnapshot.aliasesOf`, at the head. */
+  aliasesOf(id: string): string[] {
+    const out: string[] = [];
+    const stack = [id];
+    while (stack.length > 0) {
+      for (const a of this.#mergedFrom.get(stack.pop() as string) ?? []) {
+        out.push(a);
+        stack.push(a);
+      }
+    }
+    return out;
+  }
+
+  /** As `NameSnapshot.withNameKey`, at the head. */
+  withNameKey(key: string): string[] {
+    const set = this.#nameKeys.get(key);
+    if (!set) return [];
+    return [...set].sort((a, b) => (this.#order.get(a) as number) - (this.#order.get(b) as number));
+  }
+
+  /** As `NameSnapshot.changedSince`, at the head. */
+  changedSince(revision: number): string[] {
+    return this.snapshot().changedSince(revision);
+  }
+
+  linksTo(note: string): NameEntry[] {
+    if (this.#head.get(note)?.into !== undefined) return [];
+    const ids = new Set(this.#linksByTarget.get(note) ?? []);
+    for (const alias of this.aliasesOf(note)) {
+      for (const l of this.#linksByTarget.get(alias) ?? []) ids.add(l);
+    }
+    return [...ids]
+      .sort((a, b) => (this.#order.get(a) as number) - (this.#order.get(b) as number))
+      .map((id) => this.#entry(id) as NameEntry);
+  }
+
+  noteFor(id: string): string | undefined {
+    const entry = this.get(id);
+    if (!entry || entry.parent === null) return undefined;
+    if (entry.object === 'note') return entry.id;
+    if (entry.object !== 'link' || entry.target === undefined) return undefined;
+    const target = this.get(entry.target);
+    return target && target.object === 'note' && target.parent !== null ? target.id : undefined;
+  }
+
+  danglingByKey(key: string): string[] {
+    const set = this.#dangling.get(key);
+    if (!set) return [];
+    return [...set].sort(
+      (a, b) => (this.#head.get(a) as HeadState).seq - (this.#head.get(b) as HeadState).seq,
+    );
   }
 
   /** The id an alias resolves to at the head. */
@@ -756,4 +1147,26 @@ export function ensureFolders(
     folder = id;
   }
   return { ok: true, folder, records };
+}
+
+/**
+ * The notes whose path may differ because the objects `changed` did: those
+ * of them that are notes, and every note inside a changed folder (at `view`).
+ */
+export function affectedNotes(view: NameView, changed: readonly string[]): Set<string> {
+  const out = new Set<string>();
+  const stack: string[] = [];
+  for (const id of changed) {
+    const e = view.get(id);
+    if (!e) continue;
+    if (e.object === 'note') out.add(id);
+    else if (e.object === 'folder' && e.id === id) stack.push(id);
+  }
+  while (stack.length > 0) {
+    for (const child of view.children(stack.pop() as string)) {
+      if (child.object === 'note') out.add(child.id);
+      else if (child.object === 'folder') stack.push(child.id);
+    }
+  }
+  return out;
 }

@@ -10,7 +10,13 @@ import * as markdown from '../markdown/index.js';
 import { normalizeDanglingKey } from '../markdown/resolve.js';
 import { idGenerator, type IdGenerator } from '../names/ids.js';
 import { createNoteRecord, type NameRecord } from '../names/records.js';
-import { NameTable, ensureFolders, type NameRejection, type NameView } from '../names/table.js';
+import {
+  NameTable,
+  affectedNotes,
+  ensureFolders,
+  type NameRejection,
+  type NameView,
+} from '../names/table.js';
 import { readBack, resolveTarget, type ReadBackOptions } from '../names/text.js';
 import { parseBrainConfig, serializeBrainConfig, type BrainConfig } from '../storage/config.js';
 import {
@@ -21,7 +27,7 @@ import {
   type TextEntry,
   type WorkingFolder,
 } from '../storage/content.js';
-import { namesAt, refreshNames } from '../storage/names.js';
+import { NamesReplay, namesAt } from '../storage/names.js';
 import type {
   Awaitable,
   ChangeInput,
@@ -116,10 +122,21 @@ export class BrainContext {
   /** The working folder's last respell (`syncWorking`), for results that report it. */
   lastRespell: RespellReport | null = null;
 
-  #names: (Names & { readonly lastSeq: number; readonly chain: ReadonlySet<number> }) | null = null;
+  /** The effective names, kept in step with the log by applying only what is new. */
+  readonly #replay = new NamesReplay();
+  #names: Names | null = null;
   /** Excluded paths a working folder holds (no ids): links to them are kept as typed. */
   #excludedFiles: string[] = [];
-  readonly #excludedLinks = new WeakMap<NameView, ExcludedLinks>();
+  #excludedLinks = new WeakMap<NameView, ExcludedLinks>();
+  /** The excluded links of the newest view asked for, updated record by record as the names move on. */
+  #excludedHead: {
+    lineage: object;
+    revision: number;
+    files: readonly string[];
+    /** Excluded placed notes, by id, at their path. */
+    paths: Map<NoteId, string>;
+    links: ExcludedLinks;
+  } | null = null;
 
   constructor(options: EngineOptions) {
     this.stores = options.stores;
@@ -138,6 +155,9 @@ export class BrainContext {
   async setConfig(config: BrainConfig): Promise<void> {
     this.config = parseBrainConfig(JSON.parse(serializeBrainConfig(config)) as object);
     this.classifier = markdown.createRoleClassifier(this.config.roles);
+    // Which notes are excluded follows the roles.
+    this.#excludedLinks = new WeakMap();
+    this.#excludedHead = null;
     await this.stores.meta.set(META_APPLIED_CONFIG, serializeBrainConfig(this.config));
     await this.onConfigChange?.(this.config);
   }
@@ -176,33 +196,39 @@ export class BrainContext {
 
   // --- Names
 
-  /** The effective names, refreshed when the log or the history moved since last read. */
+  /**
+   * The effective names. Cheap when nothing changed, and when only local
+   * pending entries were appended (`NamesReplay`): the table is then updated
+   * in place, so a caller that must keep the names as they were takes
+   * `table.snapshot()`.
+   */
   async names(): Promise<Names> {
-    const cached = this.#names;
-    if (cached) {
-      const [head, lastSeq] = await Promise.all([
-        this.stores.names.head(),
-        this.stores.events.lastSeq(),
-      ]);
-      if (head === cached.head && lastSeq === cached.lastSeq) return cached;
-    }
-    return this.refreshNames();
+    return this.#refresh(false);
   }
 
   /**
-   * Rebuilds the effective names from the log (after appending or settling
-   * name entries). `forked` is true when the new head does not descend from
-   * the old one (a sync reordered pending records).
+   * Rebuilds the effective names from the whole log (after settling name
+   * entries, which can reorder them). `forked` is true when the new head does
+   * not descend from the old one (a sync reordered pending records).
    */
   async refreshNames(): Promise<Names & { readonly forked: boolean }> {
-    const lastSeq = await this.stores.events.lastSeq();
-    const r = await refreshNames(this.stores.events, this.stores.names);
-    const chain = new Set((await this.stores.names.chain(r.head)).map((c) => c.revision));
-    this.#names = { table: r.table, head: r.head, lastSeq, chain };
-    return { ...this.#names, forked: r.forked };
+    const n = await this.#refresh(true);
+    return { ...n, forked: this.#lastForked };
+  }
+
+  #lastForked = false;
+
+  async #refresh(full: boolean): Promise<Names> {
+    const r = await this.#replay.refresh(this.stores.events, this.stores.names, { full });
+    this.#lastForked = r.forked;
+    const cached = this.#names;
+    if (cached && cached.table === r.table && cached.head === r.head) return cached;
+    this.#names = { table: r.table, head: r.head };
+    return this.#names;
   }
 
   invalidateNames(): void {
+    this.#replay.invalidate();
     this.#names = null;
   }
 
@@ -214,8 +240,7 @@ export class BrainContext {
       throw new EngineError('invalid-argument', `not a names revision: ${String(revision)}`);
     }
     if (revision === 0) return new NameTable();
-    const cached = this.#names;
-    if (cached?.chain.has(revision)) return n.table.asOf(revision);
+    if (n.table.hasRevision(revision)) return n.table.asOf(revision);
     try {
       return await namesAt(this.stores.names, revision);
     } catch {
@@ -231,17 +256,9 @@ export class BrainContext {
   async appendNames(records: readonly NameRecord[], path: string | null = null): Promise<Names> {
     if (records.length === 0) return this.names();
     const { table } = await this.names();
-    // Check against the head, in order. The cached table is replaced by the refresh below.
-    let seq = table.revision;
-    try {
-      for (const record of records) {
-        const result = table.apply(record, ++seq);
-        if (!result.ok) throw nameError(result, path);
-      }
-    } catch (error) {
-      this.invalidateNames();
-      throw error;
-    }
+    // Check against the head, in order, leaving the table as it is.
+    const trial = table.tryApply(records, table.revision + 1);
+    if (!trial.ok) throw nameError(trial.rejection, path);
     const time = this.now();
     const entries: NameInput[] = records.map((record) => ({
       id: newId(),
@@ -251,7 +268,7 @@ export class BrainContext {
       client: this.config.clientId,
     }));
     await this.stores.events.append(entries, { now: time });
-    const names = await this.refreshNames();
+    const names = await this.names();
     await this.syncWorking();
     return names;
   }
@@ -276,15 +293,52 @@ export class BrainContext {
 
   /** Links into excluded territory are kept as typed (PLAN.md section 4). */
   #excluded(view: NameView): ExcludedLinks {
-    let e = this.#excludedLinks.get(view);
-    if (!e) {
-      const paths: string[] = [...this.#excludedFiles];
-      for (const n of view.notes()) {
-        const p = view.path(n.id);
-        if (p !== null && this.roleAt(p) === 'excluded') paths.push(p);
+    const snap = view.snapshot();
+    const head = this.#excludedHead;
+    if (head && head.lineage === snap.lineage && head.files === this.#excludedFiles) {
+      if (head.revision === snap.revision) return head.links;
+      if (head.revision < snap.revision) {
+        // The same names, moved on: look again only at what changed.
+        for (const id of affectedNotes(snap, snap.changedSince(head.revision))) {
+          const was = head.paths.get(id);
+          const p = snap.get(id)?.id === id ? snap.path(id) : null;
+          const now = p !== null && this.roleAt(p) === 'excluded' ? p : undefined;
+          if (was === now) continue;
+          if (was !== undefined) {
+            head.links.delete(was);
+            head.paths.delete(id);
+          }
+          if (now !== undefined) {
+            head.links.add(now);
+            head.paths.set(id, now);
+          }
+        }
+        head.revision = snap.revision;
+        return head.links;
       }
-      e = new ExcludedLinks((p) => this.roleAt(p), paths);
-      this.#excludedLinks.set(view, e);
+    }
+    let e = this.#excludedLinks.get(snap);
+    if (!e) {
+      const paths = new Map<NoteId, string>();
+      for (const n of snap.notes()) {
+        const p = snap.path(n.id);
+        if (p !== null && this.roleAt(p) === 'excluded') paths.set(n.id, p);
+      }
+      e = new ExcludedLinks((p) => this.roleAt(p), [...this.#excludedFiles, ...paths.values()]);
+      this.#excludedLinks.set(snap, e);
+      if (!head || head.lineage !== snap.lineage || head.revision < snap.revision) {
+        // Kept for the next revisions; its own copy, since it changes in place.
+        this.#excludedHead = {
+          lineage: snap.lineage,
+          revision: snap.revision,
+          files: this.#excludedFiles,
+          paths,
+          links: new ExcludedLinks(
+            (p) => this.roleAt(p),
+            [...this.#excludedFiles, ...paths.values()],
+          ),
+        };
+      }
     }
     return e;
   }
@@ -386,7 +440,7 @@ export class BrainContext {
     }
     if (excluded.join('\0') !== this.#excludedFiles.join('\0')) {
       this.#excludedFiles = excluded;
-      this.invalidateNames(); // the excluded-link cache hangs off the table
+      this.#excludedHead = null;
     }
     const missing = scan.missing.filter((m) => this.roleAt(m.path) !== 'excluded');
     const forced = (p: string) => force.some((f) => pathCovers(f, p));
@@ -425,7 +479,17 @@ export class BrainContext {
 
   /** Runs the working-folder step and an index pass at the current names. */
   async pass(
-    opts: IndexOptions & { readonly record?: boolean; readonly force?: readonly string[] } = {},
+    opts: IndexOptions & {
+      readonly record?: boolean;
+      readonly force?: readonly string[];
+      /**
+       * The engine's own write: only the notes it touched (and those the
+       * names change reaches) need indexing (`IndexPassOptions.only`). A
+       * working folder always gets a full pass, since its files change
+       * outside somememos.
+       */
+      readonly only?: boolean;
+    } = {},
   ): Promise<IndexSummary> {
     const step = await this.prepareWorking(opts.force ?? [], opts.ids ?? []);
     const { table, head } = await this.names();
@@ -444,6 +508,7 @@ export class BrainContext {
       ...(opts.ids && opts.ids.length > 0 ? { ids: opts.ids } : {}),
       ...(opts.renamed && opts.renamed.length > 0 ? { renamed: opts.renamed } : {}),
       ...(opts.record === false ? { record: false } : {}),
+      ...(opts.only && !this.working ? { only: true } : {}),
     });
     return { ...summary, unknown: step.unknown, missing: step.missing, adopted: step.adopted };
   }

@@ -133,12 +133,11 @@ function plan(
 }
 
 /**
- * Brings the stored names-revision history in step with the log's name
- * entries and returns the effective table. Safe to run from several
- * processes at once: an update computed from a head that another process has
- * since moved is recomputed (`NamesConflictError`).
+ * The reference refresh: replays every name entry, then rebuilds the table
+ * from the stored chain. `NamesReplay` must always agree with it (a property
+ * test); nothing else uses it.
  */
-export async function refreshNames(
+export async function refreshNamesByFullReplay(
   log: EventLog,
   store: NameStore,
   options: { readonly maxConflictRetries?: number } = {},
@@ -176,4 +175,257 @@ export async function refreshNames(
       refused: p.refused,
     };
   }
+}
+
+/** The chain ending at `head`, from every stored revision (one read in place of one per revision). */
+async function chainOf(
+  store: NameStore,
+  head: number,
+): Promise<{
+  chain: NameRevision[];
+  highest: number;
+}> {
+  if (head === 0) {
+    const all = await store.revisionsAfter(0);
+    return { chain: [], highest: all.at(-1)?.revision ?? 0 };
+  }
+  const all = await store.revisionsAfter(0);
+  const byRevision = new Map(all.map((r) => [r.revision, r]));
+  const chain: NameRevision[] = [];
+  for (let at = head; at !== 0;) {
+    const r = byRevision.get(at);
+    if (!r) return { chain: await store.chain(head), highest: all.at(-1)?.revision ?? head };
+    chain.push(r);
+    at = r.parent;
+  }
+  chain.reverse();
+  return { chain, highest: all.at(-1)?.revision ?? head };
+}
+
+interface ReplayState {
+  readonly log: EventLog;
+  readonly store: NameStore;
+  /** The stored head, and the revision of `table`. */
+  head: number;
+  /** The highest revision stored (above `head` after a fork). */
+  highest: number;
+  /** The log's last seq that has been looked at. */
+  lastSeq: number;
+  /** The effective table at `head`; seq = revision. */
+  readonly table: NameTable;
+  refused: { entry: string; rejection: NameRejection }[];
+}
+
+/**
+ * Keeps the effective names in step with the log and the stored history,
+ * doing only the work new entries need (PLAN.md section 4).
+ *
+ * The replay order is accepted entries by mutation, then pending ones by
+ * seq. A pending entry appended since the last refresh therefore comes after
+ * every entry already replayed, so it is applied on top of the table and
+ * stored as one revision on top of the head, exactly as a full replay would
+ * place it. Anything else (an accepted entry arriving, a settlement, another
+ * process moving the head, a table changed by its holder) replays everything
+ * from the log, in one pass, against the stored chain.
+ *
+ * The table it returns is its own and is updated in place by later
+ * refreshes; take `table.snapshot()` to keep a view of one revision. Records
+ * applied to it by anyone else are noticed (its revision moves) and the next
+ * refresh replays in full.
+ */
+export class NamesReplay {
+  #state: ReplayState | null = null;
+
+  /** Forgets the cached table: the next refresh replays in full. */
+  invalidate(): void {
+    this.#state = null;
+  }
+
+  /**
+   * Brings the stored history in step with the log and returns the effective
+   * table (see `refreshNames`). `full` replays everything: after settling
+   * entries, which can reorder the replay without appending to the log.
+   */
+  async refresh(
+    log: EventLog,
+    store: NameStore,
+    options: { readonly full?: boolean; readonly maxConflictRetries?: number } = {},
+  ): Promise<NamesRefresh> {
+    const maxRetries = options.maxConflictRetries ?? 100;
+    for (let conflicts = 0; ; conflicts++) {
+      try {
+        if (!options.full) {
+          const quick = await this.#incremental(log, store);
+          if (quick) return quick;
+        }
+        return await this.#full(log, store);
+      } catch (error) {
+        this.#state = null;
+        if (error instanceof NamesConflictError && conflicts < maxRetries) continue;
+        throw error;
+      }
+    }
+  }
+
+  async #incremental(log: EventLog, store: NameStore): Promise<NamesRefresh | null> {
+    const s = this.#state;
+    if (!s || s.log !== log || s.store !== store || s.table.revision !== s.head) return null;
+    const head = await store.head();
+    if (head !== s.head) return null;
+    const lastSeq = await log.lastSeq();
+    const previous = s.head;
+    if (lastSeq === s.lastSeq) {
+      return { previous, head, table: s.table, changed: false, forked: false, refused: s.refused };
+    }
+    if (lastSeq < s.lastSeq) return null;
+    const later = await log.readAfter(s.lastSeq);
+    const names: StoredName[] = [];
+    for (const e of later) {
+      if (e.kind !== 'name') continue;
+      if (e.state !== 'pending') return null;
+      names.push(e);
+    }
+    const seenTo = later.at(-1)?.seq ?? s.lastSeq;
+    if (names.length === 0) {
+      s.lastSeq = seenTo;
+      return { previous, head, table: s.table, changed: false, forked: false, refused: s.refused };
+    }
+    const revisions: NameRevision[] = [];
+    const refused: ReplayState['refused'] = [];
+    let parent = s.head;
+    let next = s.highest;
+    for (const e of names) {
+      const result = s.table.apply(e.record, next + 1);
+      if (!result.ok) {
+        refused.push({ entry: e.id, rejection: result });
+        continue;
+      }
+      next++;
+      revisions.push({ revision: next, parent, entry: e.id, record: e.record });
+      parent = next;
+    }
+    if (revisions.length > 0) {
+      // The table already holds them; if the store refuses, nothing is kept.
+      try {
+        await store.advance({ fromHead: s.head, revisions, head: parent });
+      } catch (error) {
+        this.#state = null;
+        throw error;
+      }
+    }
+    s.head = parent;
+    s.highest = next;
+    s.lastSeq = seenTo;
+    if (refused.length > 0) s.refused = [...s.refused, ...refused];
+    return {
+      previous,
+      head: parent,
+      table: s.table,
+      changed: revisions.length > 0,
+      forked: false,
+      refused: s.refused,
+    };
+  }
+
+  /** Replays every entry once against the stored chain. */
+  async #full(log: EventLog, store: NameStore): Promise<NamesRefresh> {
+    this.#state = null;
+    const before = await log.lastSeq();
+    const previous = await store.head();
+    const { chain, highest } = await chainOf(store, previous);
+    const entries = await log.names();
+    // Where the next incremental refresh starts reading: nothing appended
+    // after the names were read may be taken as replayed already.
+    const lastSeq =
+      (await log.lastSeq()) === before ? before : entries.reduce((m, e) => Math.max(m, e.seq), 0);
+    let table = new NameTable();
+    const refused: ReplayState['refused'] = [];
+    const revisions: NameRevision[] = [];
+    let shared = 0;
+    let diverged = false;
+    let parent = 0;
+    let next = highest;
+    let lastShared: { entry: string; record: NameRecord } | null = null;
+    for (const e of entries) {
+      const stored = chain[shared];
+      if (
+        !diverged &&
+        stored !== undefined &&
+        stored.entry === e.id &&
+        sameRecord(stored.record, e.record)
+      ) {
+        const result = table.apply(e.record, stored.revision);
+        if (result.ok) {
+          shared++;
+          parent = stored.revision;
+          lastShared = { entry: e.id, record: e.record };
+          continue;
+        }
+        refused.push({ entry: e.id, rejection: result });
+        continue;
+      }
+      const result = table.apply(e.record, next + 1);
+      if (!result.ok) {
+        refused.push({ entry: e.id, rejection: result });
+        continue;
+      }
+      diverged = true;
+      next++;
+      revisions.push({ revision: next, parent, entry: e.id, record: e.record });
+      parent = next;
+    }
+    const forked = shared < chain.length;
+    if (forked && revisions.length === 0 && lastShared !== null) {
+      // The replay is a strict prefix of the chain: an older revision's table,
+      // but the head must still move to a new revision, so the last shared
+      // record is applied again, as a new revision on its parent.
+      const keep = chain.slice(0, shared - 1);
+      table = tableFromChain(keep);
+      const base = keep.at(-1)?.revision ?? 0;
+      next++;
+      const again: NameRevision = {
+        revision: next,
+        parent: base,
+        entry: lastShared.entry,
+        record: lastShared.record,
+      };
+      const result = table.apply(again.record, again.revision);
+      if (!result.ok) throw new RangeError(`names revision ${next} does not apply`);
+      revisions.push(again);
+      parent = next;
+    }
+    const head = revisions.length > 0 ? parent : forked ? 0 : previous;
+    const changed = head !== previous || revisions.length > 0;
+    if (changed) {
+      await store.advance({ fromHead: previous, revisions, head });
+    }
+    this.#state = {
+      log,
+      store,
+      head,
+      highest: next,
+      lastSeq,
+      table,
+      refused,
+    };
+    return { previous, head, table, changed, forked: changed && forked, refused };
+  }
+}
+
+/**
+ * Brings the stored names-revision history in step with the log's name
+ * entries and returns the effective table, a new one of the caller's own.
+ * Safe to run from several processes at once: an update computed from a head
+ * that another process has since moved is recomputed (`NamesConflictError`).
+ *
+ * Replays every name entry once (it cannot know what settled since it last
+ * ran). The engine keeps a `NamesReplay` and does only the work new entries
+ * need.
+ */
+export async function refreshNames(
+  log: EventLog,
+  store: NameStore,
+  options: { readonly maxConflictRetries?: number } = {},
+): Promise<NamesRefresh> {
+  return new NamesReplay().refresh(log, store, { ...options, full: true });
 }

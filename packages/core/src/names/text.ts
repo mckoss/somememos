@@ -4,7 +4,7 @@
 
 import { wikiLinkSpans } from '../markdown/links.js';
 import { hasNonMarkdownExtension } from '../markdown/paths.js';
-import { createLinkResolver, danglingDisplay, type LinkResolver } from '../markdown/resolve.js';
+import { PathResolver, danglingDisplay, normalizeDanglingKey } from '../markdown/resolve.js';
 import { idGenerator, isNoteId, type IdGenerator } from './ids.js';
 import { createNoteRecord, validateDanglingName, type NameRecord } from './records.js';
 import type { NameSnapshot, NameView } from './table.js';
@@ -44,31 +44,153 @@ export type TargetResolution =
   | { kind: 'keep' };
 
 interface Cache {
-  resolver: LinkResolver;
+  resolver: PathResolver;
   /** Resolver path -> note id (a link's path maps to its target). */
   noteAt: Map<string, string>;
+  /** Note or link id -> the resolver path it put in `noteAt`. */
+  pathOf: Map<string, string>;
+  /** Dangling key -> the first unplaced note with it (`danglingByKey(key)[0]`). */
+  firstDangling: Map<string, string>;
+  /** Unplaced note id -> its dangling key. */
+  danglingKeyOf: Map<string, string>;
   spellings: Map<string, string>;
 }
 
 const caches = new WeakMap<NameSnapshot, Cache>();
+/** The newest snapshot of each lineage that has a cache, to derive the next one from. */
+const newest = new WeakMap<object, { revision: number; snapshot: NameSnapshot }>();
+
+/** The resolver path a note or link contributes, or null. */
+function resolverEntry(snapshot: NameSnapshot, id: string): { path: string; note: string } | null {
+  const e = snapshot.get(id);
+  if (!e || e.id !== id || e.parent === null) return null;
+  if (e.object !== 'note' && e.object !== 'link') return null;
+  // A link is another file name for its note. A broken link is left out, so
+  // its name resolves as though it were not there.
+  const note = e.object === 'note' ? id : snapshot.noteFor(id);
+  const path = snapshot.path(id);
+  return note === undefined || path === null ? null : { path, note };
+}
+
+function buildCache(snapshot: NameSnapshot): Cache {
+  const noteAt = new Map<string, string>();
+  const pathOf = new Map<string, string>();
+  for (const e of [...snapshot.notes(), ...snapshot.links()]) {
+    const r = resolverEntry(snapshot, e.id);
+    if (r) {
+      noteAt.set(r.path, r.note);
+      pathOf.set(e.id, r.path);
+    }
+  }
+  const firstDangling = new Map<string, string>();
+  const danglingKeyOf = new Map<string, string>();
+  for (const e of snapshot.unplacedNotes()) {
+    if (e.name === null) continue;
+    const key = normalizeDanglingKey(e.name);
+    danglingKeyOf.set(e.id, key);
+    if (!firstDangling.has(key)) {
+      const first = snapshot.danglingByKey(key)[0];
+      if (first !== undefined) firstDangling.set(key, first);
+    }
+  }
+  return {
+    resolver: new PathResolver(noteAt.keys()),
+    noteAt,
+    pathOf,
+    firstDangling,
+    danglingKeyOf,
+    spellings: new Map(),
+  };
+}
+
+/**
+ * The cache of `snapshot`, made from the cache of an earlier revision of the
+ * same names by redoing only the objects whose resolver path, link target or
+ * dangling key may have changed. Null when a build is as cheap.
+ */
+function deriveCache(snapshot: NameSnapshot, from: Cache, fromRevision: number): Cache | null {
+  const changed = snapshot.changedSince(fromRevision);
+  if (changed.length > 512) return null;
+  const affected = new Set<string>();
+  const keys = new Set<string>();
+  const stack: string[] = [];
+  const touch = (e: { id: string; object: string }) => {
+    affected.add(e.id);
+    // Links to a note lead somewhere else, or nowhere, when it moves.
+    if (e.object === 'note') for (const l of snapshot.linksTo(e.id)) affected.add(l.id);
+  };
+  for (const id of changed) {
+    affected.add(id);
+    const key = from.danglingKeyOf.get(id);
+    if (key !== undefined) keys.add(key);
+    const e = snapshot.get(id);
+    if (!e) continue;
+    touch(e);
+    if (e.object === 'folder' && e.id === id) stack.push(id);
+    if (e.object === 'note' && e.parent === null && e.name !== null) {
+      keys.add(normalizeDanglingKey(e.name));
+    }
+  }
+  while (stack.length > 0) {
+    for (const child of snapshot.children(stack.pop() as string)) {
+      touch(child);
+      if (child.object === 'folder') stack.push(child.id);
+    }
+  }
+  const cache: Cache = {
+    resolver: from.resolver.copy(),
+    noteAt: new Map(from.noteAt),
+    pathOf: new Map(from.pathOf),
+    firstDangling: new Map(from.firstDangling),
+    danglingKeyOf: new Map(from.danglingKeyOf),
+    spellings: new Map(),
+  };
+  // Every removal first: a path one object leaves may be the path another takes.
+  for (const id of affected) {
+    const old = cache.pathOf.get(id);
+    if (old === undefined) continue;
+    cache.pathOf.delete(id);
+    if (cache.noteAt.has(old)) {
+      cache.noteAt.delete(old);
+      cache.resolver.remove(old);
+    }
+  }
+  for (const id of affected) {
+    const r = resolverEntry(snapshot, id);
+    if (!r) continue;
+    cache.noteAt.set(r.path, r.note);
+    cache.pathOf.set(id, r.path);
+    cache.resolver.add(r.path);
+  }
+  for (const id of changed) {
+    cache.danglingKeyOf.delete(id);
+    const e = snapshot.get(id);
+    if (e && e.id === id && e.object === 'note' && e.parent === null && e.name !== null) {
+      cache.danglingKeyOf.set(id, normalizeDanglingKey(e.name));
+    }
+  }
+  for (const key of keys) {
+    const first = snapshot.danglingByKey(key)[0];
+    if (first === undefined) cache.firstDangling.delete(key);
+    else cache.firstDangling.set(key, first);
+  }
+  return cache;
+}
 
 function cacheFor(snapshot: NameSnapshot): Cache {
   let cache = caches.get(snapshot);
   if (cache) return cache;
-  const noteAt = new Map<string, string>();
-  for (const note of snapshot.notes()) {
-    const path = snapshot.path(note.id);
-    if (path !== null) noteAt.set(path, note.id);
+  const lineage = snapshot.lineage;
+  const latest = newest.get(lineage);
+  if (latest && latest.revision < snapshot.revision) {
+    const from = caches.get(latest.snapshot);
+    if (from) cache = deriveCache(snapshot, from, latest.revision) ?? undefined;
   }
-  // A link is another file name for its note. A broken link is left out, so
-  // its name resolves as though it were not there.
-  for (const link of snapshot.links()) {
-    const note = snapshot.noteFor(link.id);
-    const path = snapshot.path(link.id);
-    if (note !== undefined && path !== null) noteAt.set(path, note);
-  }
-  cache = { resolver: createLinkResolver(noteAt.keys()), noteAt, spellings: new Map() };
+  cache ??= buildCache(snapshot);
   caches.set(snapshot, cache);
+  if (!latest || latest.revision <= snapshot.revision) {
+    newest.set(lineage, { revision: snapshot.revision, snapshot });
+  }
   return cache;
 }
 
@@ -104,7 +226,7 @@ export function resolveTarget(view: NameView, target: string, source: string): T
     };
   }
   if (hasNonMarkdownExtension(target)) return { kind: 'keep' };
-  const bound = snapshot.danglingByKey(r.key)[0];
+  const bound = cache.firstDangling.get(r.key);
   if (bound !== undefined) return { kind: 'id', id: bound, how: 'dangling', ambiguous: false };
   const name = danglingDisplay(target);
   if (validateDanglingName(name) !== null) return { kind: 'keep' };

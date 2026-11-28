@@ -389,7 +389,7 @@ export function createEngine(options: EngineOptions): Engine {
     if (w.quiet) await addPendingRemote(stores.meta, { [w.id]: hash });
     const written = await ctx.writeStored(w.id, w.stored, now());
     return stores.indexTransaction(async () => {
-      const index = await ctx.pass({ ids: [w.id] });
+      const index = await ctx.pass({ ids: [w.id], only: true });
       const change = w.noChange ? null : await ctx.recordChange([w.id], w.message);
       const { head, table } = await ctx.names();
       return {
@@ -544,7 +544,7 @@ export function createEngine(options: EngineOptions): Engine {
     const before = (await ctx.names()).table;
     const shown = status === 'unlinked' ? linkView(before, linkId) : null;
     const names = await ctx.appendNames(records, path);
-    await ctx.pass({ renamed: [linkId] });
+    await ctx.pass({ renamed: [linkId], only: true });
     const change = await ctx.recordChange([target], message);
     return {
       status,
@@ -635,7 +635,7 @@ export function createEngine(options: EngineOptions): Engine {
           note.role !== role ||
           note.path !== found.notePath
         ) {
-          await ctx.pass({ ids: [found.id] });
+          await ctx.pass({ ids: [found.id], only: true });
           note = await stores.notes.getNote(found.id);
         }
         if (!note) throw new EngineError('not-found', `no note at ${found.path}`, found.path);
@@ -777,7 +777,7 @@ export function createEngine(options: EngineOptions): Engine {
           }
         }
         return stores.indexTransaction(async () => {
-          const index = await ctx.pass({ renamed: [id] });
+          const index = await ctx.pass({ renamed: [id], only: true });
           const change = await ctx.recordChange(moved, opts.message);
           return {
             status: 'moved' as const,
@@ -823,7 +823,7 @@ export function createEngine(options: EngineOptions): Engine {
           found.notePath,
         );
         return stores.indexTransaction(async () => {
-          const index = await ctx.pass({ ids: [found.id] });
+          const index = await ctx.pass({ ids: [found.id], only: true });
           const change = await ctx.recordChange([found.id], opts.message);
           return {
             status: 'deleted' as const,
