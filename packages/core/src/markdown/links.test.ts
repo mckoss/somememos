@@ -1,5 +1,6 @@
+import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
-import { parseLinks, parseNote } from './index.js';
+import { parseLinks, parseNote, wikiLinkSpans } from './index.js';
 
 const doc = (...lines: string[]) => lines.join('\n');
 
@@ -86,5 +87,41 @@ describe('parseLinks', () => {
       'A',
       'B',
     ]);
+  });
+});
+
+describe('wikiLinkSpans', () => {
+  it('finds the links parseLinks finds, with the offsets of their targets', () => {
+    fc.assert(
+      fc.property(
+        fc.array(
+          fc.constantFrom(
+            '[[A]]',
+            '![[ b c #h|x]]',
+            '[[d\\|t]]',
+            '`[[code]]`',
+            '\\[[esc]]',
+            '[[#only]]',
+            '\n```\n[[f]]\n```\n',
+            '\r\n',
+            '\r',
+            '\n',
+            ' text ',
+            '## H [[g]]\n',
+          ),
+          { maxLength: 20 },
+        ),
+        fc.boolean(),
+        (parts, bom) => {
+          const text = (bom ? '\uFEFF' : '') + parts.join('');
+          const spans = wikiLinkSpans(text);
+          const links = parseLinks(text);
+          expect(spans.map((s) => [s.target, s.heading, s.alias, s.embed, s.line])).toEqual(
+            links.map((l) => [l.target, l.heading, l.alias, l.embed, l.line]),
+          );
+          for (const s of spans) expect(text.slice(s.targetStart, s.targetEnd)).toBe(s.target);
+        },
+      ),
+    );
   });
 });
