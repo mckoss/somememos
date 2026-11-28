@@ -121,6 +121,20 @@ Done when Mike can import his vault into the app and use it offline for reading,
 - [x] **3.6 Version history.** List a note's versions and restore one, as a new commit.
 - [x] **3.7 Deploy.** Railway with `adapter-node`, managed Postgres, a volume for the git repositories with its own backup, and a health endpoint that reports the version.
 
+## Milestone I — Identity: permanent ids and names
+
+Goal: PLAN.md section 4, "Identity". Notes and folders keep a permanent id; names live in a name table built from name records; stored text links by id and every consumer sees current names. Decided 2026-11-28, ahead of the rest of M4, because no real brain is on the server yet and the change gets more expensive with every one that is.
+
+- [ ] **I.1 Names in core.** A new `packages/core/src/names` module, added without changing anything that exists: ids; name records; the name table (replay, read as of an earlier revision, the uniqueness and no-cycle rules, path to id and id to path); rendering stored text, reading visible text back, and rewriting a working file from one names revision to another. *Done when* property tests show: render then read back returns the same stored text; rewriting never changes what a link points to; replaying the same records in the same order always gives the same table.
+- [ ] **I.2 Core keyed by id.** The event log takes name records in place of rename records; items, notes, links, sections and scores are keyed by id; folding has no rename handling; the engine reads and writes visible text and stores the stored form; resolution happens at save. The one-time conversion of a version 1 log. Memory stores and both conformance suites updated.
+- [ ] **I.3 Stores.** `sqlite-store` and `pg-store` (migration 6) on the new interfaces, passing the conformance suites, each converting existing version 1 data in place.
+- [ ] **I.4 Server.** Notes stored by id in each brain's repository; sync protocol version 2 with the op queue and the conflict table; the engine routes taking and returning visible text with `asOf`; history, restore and the public blog on ids.
+- [ ] **I.5 CLI.** Plain folders as working copies of visible text at one names revision; `mv` for notes and folders, rewriting links in working files; missing and unknown files reported, never guessed; remote working folders, `clone` and `sync` on protocol 2; `import-git` and `import-log` producing name records; `eval` on ids.
+- [ ] **I.6 Web app.** The worker engine on ids; the editor and note view on visible text; rename and move for notes and folders; folder import, zip export and import; sync on protocol 2.
+- [ ] **I.7 Replica property tests and docs.** Any interleaving of renames, moves, creates and edits across replicas ends with the same name table, text and scores everywhere, with every rejected operation reported. Guides and the ground rules updated.
+
+I.2 to I.6 land as one release (0.7.0): the stored format changes, so no half of it can ship alone.
+
 ## M4 — Agents everywhere (outline)
 
 - [x] **4.1 One-file CLI build** and a one-line install.

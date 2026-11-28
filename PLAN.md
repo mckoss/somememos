@@ -39,7 +39,7 @@ Embeddings may be added later as one more ranking signal (section 12), never as 
 
 ## 2. Principles
 
-1. **Plain markdown is the content.** Notes are ordinary `.md` files with `[[wiki-links]]`, readable and editable with any tool.
+1. **Plain markdown is the content.** Notes are ordinary `.md` files with `[[wiki-links]]`, readable and editable with any tool. What is stored refers to link targets by permanent id and what anyone sees uses current names (section 4, Identity); the two differ only in how a link's target is spelled.
 2. **The sidecar has two kinds of data, treated differently:**
    - The **event log** is original information: one record per interaction with a note (which note, what kind, when). The most useful signals, such as what was read, never appear in the files. The log cannot be rebuilt from the markdown, so it is backed up, synced and exported.
    - Everything else is **derived**. The keyword index is built from the markdown, and the TimeScore scores are built from the event log. Both can be deleted and rebuilt at any time.
@@ -153,12 +153,71 @@ Each item keeps one log score per half-life:
 - **Weights and every other ranking parameter are set by experiment, not by intuition** (section 5, Evaluation). Until an experiment has measured them, every weight is 1. That is a placeholder, not a choice.
 - **Link spreading is not stored.** If activation should spread across links, it is computed at query time from neighbors' scores, so its strength, direction and depth can be tuned by experiment. It starts switched off.
 
+### Identity: permanent ids and names
+
+Decided 2026-11-28, replacing identity by path. Until it is built (IMPLEMENTATION.md, milestone I), the code still keys notes by path with rename records; wherever this section and older text in this plan disagree, this section is the design.
+
+**Why.** With identity by path, renaming a folder is one rename per note. A replica that was offline at the time can then create a note in the old folder, edit a note at its old path, or log reads against it, and each of those has to be guessed at. Git has the same problem and answers it with heuristics. somememos records the rename instead, and makes names a property of an object that never changes identity.
+
+**Objects.** Every note and every folder is an object with a permanent id, made by the client that creates it (`n_` or `f_` plus 16 random base-32 characters; the root folder is `f_root`). An id is never changed and never reused.
+
+- A **dangling link target** is a note object with no text and no folder. When a note of that name is created, it takes that id, so nothing that links to it changes.
+- A **deleted** note keeps its id. If anything still links to it, it is a dangling target again.
+- Events, scores, change records, the keyword index, backlinks, version history and sync all refer to ids. Rename records disappear from scoring: a rename never moves a score, because the score was never attached to a name.
+
+**The name table.** Each object has one current `(parent folder, name)`. Every change to that pair (create, rename, move, delete) is a **name record** in the event log: `{ id, object, parent, name, time, client }`. The name table is derived by replaying name records in order, so it can always be rebuilt, and it can be read as of any earlier point.
+
+- Within one folder, names are unique, compared case-insensitively and Unicode-normalized.
+- A folder can never be moved inside itself.
+- Empty folders are kept but not shown.
+- Folder roles are still path patterns in the config. Renaming or moving a folder that a role pattern names rewrites the pattern in the same change.
+
+**Stored text and visible text.** The stored form of a note is its markdown with every `[[wiki-link]]` and `![[embed]]` target replaced by the target's id: `[[id:n_4k2m…#Heading|label]]`. Heading anchors, labels, and everything inside code are kept exactly as typed. (`:` cannot appear in a file name, so the stored form cannot collide with a typed name. Markdown links `[text](path)` are not wiki-links and are left alone.)
+
+- **Rendering** turns the stored form into what every consumer sees: the web app's editor and note view, `somememos read`, working folders, exports, the public blog. An id renders as the note's bare name when no other note shares it, and as its full path from the root otherwise.
+- **Reading back** turns visible text into the stored form, resolving each link by the rules under "Link resolution" against the name table *as of the version the text was rendered at*. A link that matches nothing creates a dangling object.
+- The round trip is exact except for the spelling of a link target: `[[topic]]` and `[[wiki/Topic]]` both come back as the current name. Rendering then reading back, under one name table, always returns the same stored text (a property test).
+- **A resolved link stays resolved.** Resolution happens once, when the text is saved. Creating another note of the same name later never re-points an existing link.
+- Content hashes are taken over the stored form, so a rename does not make any linking note look changed.
+- The keyword index is built from visible text. A note that links to a renamed object is reindexed; backlinks say which.
+
+**Renames and moves go through somememos only** (`somememos mv`, or Rename in the web app). A rename or move writes name records and nothing else: no note gets a new version. No client ever infers a rename. In a folder of plain files, a file renamed or deleted with another tool is reported (a missing file and an unknown file) and changes nothing until the person uses `mv`, `rm`, or commits the unknown file as a new note.
+
+**Working copies hold visible text.** A plain folder (the CLI's local mode, a remote working folder, a clone) holds rendered files, all rendered at one names revision, which the sidecar records.
+
+- When names change, locally or through sync, somememos rewrites link targets in those files, including files with uncommitted edits: read back with the old names, written with the new. It changes only links that would otherwise point somewhere else or nowhere. This is the one case where somememos edits a file on its own, and it is not an edit event: the stored form does not change.
+- A file is "modified" when its stored form differs from the recorded hash, so respelling a link is not a change.
+- The server's git repository and the web app's local database hold the stored form, one file per note id. A raw copy of the repository is therefore not a readable set of notes; an export is.
+
+**Sequencing.** Order comes from counters, never from clocks.
+
+- The server stamps every accepted change, name records included, with the mutation counter.
+- A client keeps two counters: the server's value at its last sync (its **base**), and a **local sequence** for what it has done since. Every local operation is queued with both.
+- On sync the server takes the queue in local order, on top of the names as of the base, so a queued rename changes how the next queued operation's names are read. Each accepted operation gets a mutation number.
+- A brain with no server uses its local sequence alone.
+
+**When two replicas disagree,** the server decides by order of arrival, and nothing is lost:
+
+| Case | Outcome |
+|---|---|
+| The same object renamed or moved by both | The later arrival wins; both are in the history. |
+| A rename or move to a name already taken in that folder | Rejected. The client is told and takes the server's name. |
+| A move that would put a folder inside itself | Rejected, the same way. |
+| Two new notes with the same name in one folder | The later one is accepted as `name.conflict-<client>-<date>`. |
+| Two new folders with the same name in one folder | Merged: the later id becomes an alias of the first, and its children move across. |
+| An edit whose base hash is stale | A conflict copy, as before, now a new note beside the current one. |
+| An operation that depends on a rejected one | Rejected with it, and reported together. |
+
+**Migration.** The log format goes from 1 to 2. A version 1 log is converted once: every path that ever appears gets an id, following its rename records in time order, and rename records become name records. `import-log` accepts both formats. Scores are rebuilt from the converted log. `import-git` assigns ids as paths appear and turns git's renames into name records.
+
+**Choices made while writing this, for Mike to confirm** (QUESTIONS.md): the `id:` link syntax and id format; working folders holding visible text with no stored copy beside them; notes stored by id in the server's repository; folders merging on a name clash; the stored form in an export being visible text (so an export stays a plain folder of notes, with the name records in `events.jsonl`).
+
 ### The event log
 
 The event log is the source of truth for all scores.
 
 - It is **append-only**. Each record has a unique id, the item, the kind, the time, and the client that recorded it.
-- A note that is renamed gets a **rename record** (old path, new path), so its history follows it. The index pass detects a rename when a path disappears and a new path appears with the same content.
+- A note that is renamed gets a **rename record** (old path, new path), so its history follows it. The index pass detects a rename when a path disappears and a new path appears with the same content. *(Superseded by Identity above: name records replace rename records, and renames are never detected, only recorded.)*
 - Every event is logged as it happened. Rules that treat events differently, such as counting a burst of saves to one note as a single edit, are applied when the log is folded into scores. That keeps them tunable by experiment.
 - **Scores are folded from the log, per kind and unweighted.** Each event adds value 1 to the log score for its `(item, kind, half-life)`. Weights are applied when scores are read:
 
@@ -403,6 +462,8 @@ Implemented in `packages/core/src/keyword`. Title weight and body `b` below were
 
 ### Link resolution
 
+Under the identity design these rules run once, when text is saved, to turn a typed target into an id; they no longer run at index time.
+
 Implemented in `packages/core/src/markdown`. A `[[target]]` resolves, in order, to: an exact path (with or without `.md`); a path relative to the linking note's folder; then a unique file name anywhere in the brain, case-insensitively. When several notes share the name, the one in the linking note's folder wins, then the shortest path. Anything else is a dangling link, keyed by the target trimmed, lower-cased and without `.md`. A link to a heading in the same note (`[[#heading]]`) is not a link. Only `##` headings written with hashes start a section.
 
 ## 6. Interfaces
@@ -540,6 +601,31 @@ response: { mutation,                    // the server's counter after this requ
 
 **Access.** Every request carries a bearer token. The first version is a single-user server with one token set in its environment; real sign-in replaces how a token is obtained, not the protocol.
 
+### Sync protocol, version 2 (ids and names)
+
+Designed 2026-11-28 with the identity design (section 4); it replaces the shapes above when milestone I lands. What stays: one request per sync, paging, ids for deduplication, base hashes, and events never being scores.
+
+```
+request:  { since,                       // the client's base: last mutation number applied
+            ops: [                       // the local queue, in local sequence order
+              { seq, op: "name",   id, object: "note" | "folder", parent, name }   // create, rename, move
+              { seq, op: "write",  id, baseHash, text }                            // stored form
+              { seq, op: "delete", id, baseHash } ],
+            events: [...], changes: [...], config? }
+
+response: { mutation,
+            results: [ { seq, status: "applied" | "duplicate" | "conflict" | "rejected",
+                         reason?, name?, mergedInto?, hash?, currentHash?, currentText? } ],
+            names:   [ { mutation, id, object, parent, name } ],     // every name record after `since`
+            notes:   [ { id, hash, text } | { id, deleted: true } ], // stored form
+            events:  [...], changes: [...] }
+```
+
+- Offline copies send and receive the **stored form**; they hold the name table, so they render and read back locally.
+- The engine-over-HTTP routes used by the remote CLI send and receive **visible text**, with the mutation number the text was rendered at (`asOf`), and the server reads it back against the names as of that number.
+- Ops are applied in `seq` order inside one transaction per brain. The conflict table in section 4 says what each clash returns.
+- A config change that a folder rename caused (a rewritten role pattern) travels in the same request and is applied in the same transaction.
+
 ### The server as built
 
 Implemented on 2026-11-27 in `packages/server`, mounted by the web app under `/api`. See `docs/deploy.md` for running it.
@@ -593,7 +679,7 @@ An independent review of the server found 11 issues; the write-up is `docs/secur
 - Every file version is identified by its content hash. An edit arrives with the **base hash** it was made against.
 - If the server's current hash equals the base, the edit applies.
 - Otherwise it's a conflict, and nothing is overwritten silently. A remote client gets the commit refused, with the current version to merge against. For an offline copy, the first version keeps both, saving the incoming edit as `name.conflict-<client>-<date>.md` and surfacing it to the user. Later: a three-way merge (diff3) for non-overlapping changes, using the base version from the version history. Whether to eventually use a CRDT is an open question.
-- Deletes and renames are explicit operations, so a rename doesn't look like a delete plus a new note.
+- Deletes and renames are explicit operations, so a rename doesn't look like a delete plus a new note. Under the identity design a rename is a name record and touches no note text; see the conflict table in section 4.
 
 ### Version history: a git repository per brain
 

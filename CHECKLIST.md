@@ -57,5 +57,18 @@ Status key: `[x]` merged to `main` with CI green, `[~]` in progress, `[ ]` not s
 ## After Mike returned (27 November, daytime)
 
 - [x] Move to Node 26 LTS for development, CI and the server, with the CLI still supported on Node 22.13 or later (v0.6.1)
-- [~] Replace three bespoke pieces with packages: `valibot` for request validation, `fflate` for zip, Vitest browser mode for the in-browser conformance suites (v0.6.2 PR)
+- [x] Replace three bespoke pieces with packages: `valibot` for request validation, `fflate` for zip, Vitest browser mode for the in-browser conformance suites (v0.6.2)
 
+
+## Identity by permanent id (from 28 November)
+
+Decided with Mike on 28 November: PLAN.md section 4, "Identity"; tasks in IMPLEMENTATION.md milestone I.
+
+- [x] Design written into PLAN.md, IMPLEMENTATION.md and the ground rules (v0.6.4)
+- [ ] I.1 Names module in core
+- [ ] I.2 Core keyed by id, with the version 1 log conversion
+- [ ] I.3 SQLite and Postgres stores
+- [ ] I.4 Server and sync protocol version 2
+- [ ] I.5 CLI
+- [ ] I.6 Web app
+- [ ] I.7 Replica property tests and docs
