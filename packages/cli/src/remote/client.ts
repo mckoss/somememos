@@ -7,7 +7,7 @@
 // The token is only ever placed in the Authorization header. No message this
 // module builds contains it, and none echoes a request body (note text).
 
-import { engine } from '@somememos/core';
+import { engine, sync } from '@somememos/core';
 import { CommandError } from '../brain/output.js';
 import { checkServerTransport } from './config.js';
 
@@ -20,6 +20,9 @@ const ENGINE_CODES: ReadonlySet<string> = new Set<engine.EngineErrorCode>([
   'exists',
   'source-immutable',
   'no-dated-pattern',
+  'cycle',
+  'not-empty',
+  'unknown-file',
 ]);
 
 /** A failure talking to the server: unreachable, refused, or an error it answered with. */
@@ -108,12 +111,22 @@ function causeCode(error: unknown): string {
   return message || 'network error';
 }
 
+let fetchOverride: typeof fetch | null = null;
+
+/**
+ * Test-only: the `fetch` every client made afterwards uses when it is given
+ * none (an in-process fake server). Pass null to go back to the global one.
+ */
+export function setFetchForTests(f: typeof fetch | null): void {
+  fetchOverride = f;
+}
+
 /** Creates a client. Requests are independent; nothing is cached. */
 export function createRemoteClient(options: RemoteClientOptions): RemoteClient {
   const { server, brainId, clientId } = options;
   checkServerTransport(server, options.allowInsecure ?? false);
   const token = options.token;
-  const doFetch = options.fetch ?? fetch;
+  const doFetch = options.fetch ?? fetchOverride ?? fetch;
   const defaultTimeout = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const origin = new URL(server).host;
 
@@ -165,6 +178,7 @@ export function createRemoteClient(options: RemoteClientOptions): RemoteClient {
       accept: 'application/json',
       'content-type': 'application/json',
       'x-somememos-client': clientId,
+      [sync.PROTOCOL_HEADER.toLowerCase()]: String(sync.SYNC_PROTOCOL_VERSION),
     };
     if (!opts.anonymous) headers.authorization = `Bearer ${token}`;
     let body: string | undefined;
@@ -239,6 +253,13 @@ function toError(
       code as engine.EngineErrorCode,
       message || code,
       typeof body?.path === 'string' ? body.path : null,
+    );
+  }
+  if (status === 426 || code === sync.PROTOCOL_MISMATCH) {
+    return new RemoteError(
+      `the server at ${origin} speaks another protocol than this somememos ${message ? `(${message})` : ''}: update somememos (or the server) to the same release`,
+      status,
+      sync.PROTOCOL_MISMATCH,
     );
   }
   if (status === 503) {

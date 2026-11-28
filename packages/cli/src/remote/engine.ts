@@ -1,9 +1,33 @@
 // Core's `Engine` over the server's HTTP routes (PLAN.md section 7, "Remote
 // clients use the engine over HTTP"): every call is one request, and the
-// server's engine logs the read, edit and mention events. Methods the server
-// does not offer (an index pass, the local-mode commit, export and import,
-// and an offline copy's sync side) throw a `CommandError` saying they are
-// not available in remote mode.
+// server's engine logs the read, edit and mention events. The engine routes
+// send and receive visible text with the names revision it was rendered at
+// (`NoteView.namesRevision`, `asOf`; "Sync protocol, version 2").
+//
+// Renames, moves and deletes go through the change-set route
+// (`POST …/changes`, `sync.BatchRequest`), whose shape core freezes; the
+// working folder's ops (./ops.ts) build them, because they need the folder's
+// copy of the name table to name objects by id. Methods the server does not
+// offer (an index pass, the local-mode commit, export and import, and an
+// offline copy's side of sync) throw a `CommandError` saying they are not
+// available in remote mode.
+//
+// TODO(server routes): the server is being rewritten for protocol 2 and its
+// routes will be documented in docs/server.md. These are the shapes this
+// client assumes; each `TODO(route)` below marks one to confirm:
+//   GET    …/notes/{ref}                NoteView (ref: a note id, or a path)
+//   PUT    …/notes/{ref}                {text, baseHash?, message?, asOf?} -> SaveResult
+//   GET    …/notes/{id}/history         RemoteNoteHistory
+//   POST   …/notes/{id}/restore         {commit, message?, baseHash?} -> SaveResult
+//   GET    …/log?note=&op=&q=&since=&until=&limit=&all=   {changes: ChangeView[]}
+//   GET    …/status                     EngineStatus
+//   GET    …/titles                     {notes: NoteTitle[]}
+//   GET    …/dangling                   {dangling: DanglingView[]}
+//   GET    …/links                      {links: LinkObjectView[]}
+//   GET    …/diary?date=, POST …/diary  DiaryPath, DiaryEntry
+//   GET    …/names?since=               sync.NamesResponse (PLAN.md section 4)
+//   POST   …/changes                    sync.BatchRequest -> sync.BatchResult
+// Links (create, retarget, delete) and folder deletes have no route yet.
 
 import { type engine, storage, sync as coreSync, type sync } from '@somememos/core';
 import { CommandError } from '../brain/output.js';
@@ -20,22 +44,23 @@ export interface RemoteBrainInfo {
   readonly config: Omit<storage.BrainConfig, 'clientId'>;
 }
 
-/** A note version: `GET …/notes/{path}/history`. */
+/** A note version: `GET …/notes/{id}/history` (TODO(route): shape to confirm with docs/server.md). */
 export interface RemoteNoteVersion {
-  readonly path: string;
+  /** The note's path as of this version; null when the version deleted it. */
+  readonly path: string | null;
   readonly mutation: number;
   readonly commit: string;
+  /** The stored form's hash; null for a delete. */
   readonly hash: string | null;
-  readonly renamedTo: string | null;
-  /** The older path, on the version that renamed the note to this one (listed once). */
-  readonly renamedFrom?: string | null;
   readonly time: number;
   readonly client: string;
   readonly message: string;
 }
 
 export interface RemoteNoteHistory {
-  readonly path: string;
+  readonly id: storage.NoteId;
+  /** The note's current path; null when it is not placed. */
+  readonly path: string | null;
   readonly versions: RemoteNoteVersion[];
 }
 
@@ -46,9 +71,13 @@ export interface RemoteEngine extends Engine {
   brainInfo(): Promise<RemoteBrainInfo>;
   /** The brain's config with this client's id, as core parses it. */
   brainConfig(): Promise<storage.BrainConfig>;
-  history(path: string, limit?: number): Promise<RemoteNoteHistory>;
+  /** Forgets the cached brain record (a folder move may have rewritten role patterns). */
+  forgetBrainInfo(): void;
+  /** `GET …/names?since=`: the name entries the server accepted after `since`. */
+  namesSince(since: number): Promise<sync.NamesResponse>;
+  history(id: string, limit?: number): Promise<RemoteNoteHistory>;
   restore(
-    path: string,
+    id: string,
     commit: string,
     options?: { readonly message?: string | null; readonly baseHash?: string | null },
   ): Promise<engine.SaveResult>;
@@ -59,7 +88,7 @@ export interface RemoteEngine extends Engine {
   sync(request: sync.SyncRequest): Promise<sync.SyncResponse>;
   /**
    * One change set (`POST …/changes`): every op applied, as one change
-   * record and one commit, or none (status `conflict`, with each stale file).
+   * record and one commit, or none (status `conflict`, with each failed op).
    */
   changes(request: sync.BatchRequest): Promise<sync.BatchResult>;
   /** The brain's shared config and its revision (`GET …/config`). */
@@ -85,6 +114,10 @@ function unavailable(what: string, hint: string): never {
   throw new NotInRemoteModeError(`${what} is not available in remote mode: ${hint}`);
 }
 
+/** A note ref in a URL: an id as it is, a path with each segment encoded. */
+const noteRef = (ref: string) =>
+  ref.endsWith('.md') ? encodeNotePath(ref) : encodeURIComponent(ref);
+
 export function createRemoteEngine(client: RemoteClient): RemoteEngine {
   let info: Promise<RemoteBrainInfo> | null = null;
   let parsedConfig: storage.BrainConfig | null = null;
@@ -105,7 +138,9 @@ export function createRemoteEngine(client: RemoteClient): RemoteEngine {
     );
     return parsedConfig;
   };
-  const note = (path: string, suffix = '') => `notes/${encodeNotePath(path)}${suffix}`;
+  const note = (ref: string, suffix = '') => `notes/${noteRef(ref)}${suffix}`;
+  const viaFolder = (what: string) =>
+    unavailable(what, 'the working folder does it (somememos mv, rm, commit)');
 
   const remote: RemoteEngine = {
     client,
@@ -115,6 +150,10 @@ export function createRemoteEngine(client: RemoteClient): RemoteEngine {
     },
     brainInfo,
     brainConfig,
+    forgetBrainInfo() {
+      info = null;
+      parsedConfig = null;
+    },
 
     index: async () => unavailable('somememos index', 'the server indexes its brain itself'),
     search: (query, options = {}) =>
@@ -129,15 +168,18 @@ export function createRemoteEngine(client: RemoteClient): RemoteEngine {
       }),
     list: (mode = 'hot', options = {}) =>
       client.brain('GET', 'list', { query: { mode, limit: options.limit } }),
-    readNote: (path, options = {}) =>
-      client.brain('GET', note(path), {
+    // TODO(route): GET …/notes/{ref}, a NoteView of visible text with namesRevision.
+    readNote: (ref, options = {}) =>
+      client.brain('GET', note(ref), {
         query: options.record === false ? { record: false } : {},
       }),
-    saveNote: (path, text, options = {}) =>
-      client.brain('PUT', note(path), {
+    // TODO(route): PUT …/notes/{ref} with asOf.
+    saveNote: (ref, text, options = {}) =>
+      client.brain('PUT', note(ref), {
         body: {
           text,
           ...(options.baseHash !== undefined ? { baseHash: options.baseHash } : {}),
+          ...(options.asOf !== undefined ? { asOf: options.asOf } : {}),
           ...(options.message !== undefined && options.message !== null
             ? { message: options.message }
             : {}),
@@ -147,28 +189,44 @@ export function createRemoteEngine(client: RemoteClient): RemoteEngine {
         idempotent: options.baseHash !== undefined,
         resultStatuses: [409],
       }),
-    renameNote: (from, to, options = {}) =>
-      client.brain('POST', 'rename', {
-        body: {
-          from,
-          to,
-          ...(options.message ? { message: options.message } : {}),
-        },
-      }),
-    deleteNote: (path, options = {}) =>
-      client.brain('DELETE', note(path), {
-        query: options.message ? { message: options.message } : {},
-      }),
+    saveStored: async () => unavailable('saving stored text', 'it is for offline copies'),
+    move: async () => viaFolder('engine.move'),
+    deleteNote: async () => viaFolder('engine.deleteNote'),
+    deleteFolder: async () =>
+      unavailable(
+        'deleting a folder',
+        'the server has no route for it yet; delete it in the web app',
+      ),
+    folders: async () => viaFolder('engine.folders'),
+    createLink: async () =>
+      unavailable(
+        'making a link',
+        'the server has no route for it yet; use the web app ("Add another name")',
+      ),
+    retargetLink: async () =>
+      unavailable('retargeting a link', 'the server has no route for it yet; use the web app'),
+    deleteLink: async () =>
+      unavailable('deleting a link', 'the server has no route for it yet; use the web app'),
+    // TODO(route): GET …/links.
+    links: async () =>
+      (await client.brain<{ links: engine.LinkObjectView[] }>('GET', 'links')).links,
+    brokenLinks: async () =>
+      (await client.brain<{ links: engine.LinkObjectView[] }>('GET', 'links')).links.filter(
+        (l) => l.broken,
+      ),
+    names: async () => unavailable('engine.names', 'the working folder keeps names.json'),
+    render: async () => unavailable('rendering stored text', 'the server renders what it sends'),
     commit: async () =>
       unavailable(
         'the local-mode commit',
         'somememos commit sends the working folder’s edited files instead',
       ),
+    // TODO(route): GET …/log with `note` (an id or a path).
     log: async (options = {}) =>
       (
-        await client.brain<{ changes: engine.ChangeRecord[] }>('GET', 'log', {
+        await client.brain<{ changes: engine.ChangeView[] }>('GET', 'log', {
           query: {
-            path: options.path,
+            note: options.note,
             op: options.op,
             q: options.query,
             since: options.since,
@@ -182,7 +240,7 @@ export function createRemoteEngine(client: RemoteClient): RemoteEngine {
     noteTitles: async () =>
       (await client.brain<{ notes: engine.NoteTitle[] }>('GET', 'titles')).notes,
     danglingLinks: async () =>
-      (await client.brain<{ dangling: engine.DanglingCount[] }>('GET', 'dangling')).dangling,
+      (await client.brain<{ dangling: engine.DanglingView[] }>('GET', 'dangling')).dangling,
     diaryPath: (date) => client.brain('GET', 'diary', { query: { date } }),
     ensureDiary: (date) =>
       client.brain('POST', 'diary', { body: date === undefined ? {} : { date }, idempotent: true }),
@@ -197,9 +255,23 @@ export function createRemoteEngine(client: RemoteClient): RemoteEngine {
     resetSync: async () => unavailable('sync', 'a working folder holds no copy to sync'),
     conflictOriginals: async () => ({}),
 
-    history: (path, limit) => client.brain('GET', note(path, '/history'), { query: { limit } }),
-    restore: (path, commit, options = {}) =>
-      client.brain('POST', note(path, '/restore'), {
+    async namesSince(since) {
+      const raw = await client.brain<unknown>('GET', 'names', { query: { since } });
+      const parsed = coreSync.parseWith(coreSync.NamesResponseSchema, raw);
+      if (!parsed.ok) {
+        throw new RemoteError(
+          `the server's name table is not in the expected shape (${coreSync.issueMessage(parsed.issue, 'the response')}); update somememos`,
+          200,
+          'bad-response',
+        );
+      }
+      return parsed.value;
+    },
+    // TODO(route): GET …/notes/{id}/history.
+    history: (id, limit) => client.brain('GET', note(id, '/history'), { query: { limit } }),
+    // TODO(route): POST …/notes/{id}/restore.
+    restore: (id, commit, options = {}) =>
+      client.brain('POST', note(id, '/restore'), {
         body: {
           commit,
           ...(options.message ? { message: options.message } : {}),

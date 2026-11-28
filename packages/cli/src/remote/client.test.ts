@@ -147,7 +147,7 @@ describe('the remote client', () => {
     expect(twice.calls).toHaveLength(2);
 
     const post = client([networkError('ECONNRESET'), jsonResponse(200, {})]);
-    await expect(createRemoteEngine(post.c).renameNote('memos/a.md', 'memos/b.md')).rejects.toThrow(
+    await expect(post.c.brain('POST', 'notes/memos%2Fa.md/restore', { body: {} })).rejects.toThrow(
       RemoteError,
     );
     expect(post.calls).toHaveLength(1);
