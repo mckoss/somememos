@@ -1416,8 +1416,9 @@ describePg('the HTTP API', () => {
       text: '# Kiln\n\nCone 10 [[glaze]] [[shelf]].\n',
     });
     expect(note.body.namesRevision).toBe(mutationOf(note));
+    // Dangling targets have no path, so they are in id order (random ids): sort by name.
     expect(
-      note.body.links.map((l: { name: string; dangling: boolean }) => [l.name, l.dangling]),
+      note.body.links.map((l: { name: string; dangling: boolean }) => [l.name, l.dangling]).sort(),
     ).toEqual([
       ['glaze', true],
       ['shelf', true],
