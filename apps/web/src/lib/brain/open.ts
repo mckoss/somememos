@@ -110,7 +110,12 @@ function changeOperation(target: Target, method: string): string | null {
   if (method === 'importEnd') return 'importFiles';
   if (method === 'updateConfig' || method === 'reset') return method;
   // Sync's own status changes arrive as worker events; these change notes.
-  if (method === 'syncResolve' || method === 'syncStartOver' || method === 'syncResolveConfig')
+  if (
+    method === 'syncResolve' ||
+    method === 'syncStartOver' ||
+    method === 'syncResolveConfig' ||
+    method === 'syncRestart'
+  )
     return 'sync';
   return null;
 }
@@ -338,6 +343,14 @@ class BrainConnection {
     const operation = changeOperation(target, method);
     if (operation) {
       if (method === 'updateConfig' || method === 'reset') this.config = value as BrainConfig;
+      // A folder move that rewrote role patterns, or starting again from the
+      // server, changed the config in the worker.
+      const rewrote =
+        method === 'move' &&
+        ((value as { rolePatterns?: readonly unknown[] } | null)?.rolePatterns?.length ?? 0) > 0;
+      if (rewrote || method === 'syncRestart') {
+        this.config = (await (this.local as Transport).call('host', 'config', [])) as BrainConfig;
+      }
       this.post({ type: 'changed', origin, operation, config: this.config });
       this.emit({ source: origin === this.tabId ? 'this-tab' : 'other-tab', operation });
     }
@@ -487,6 +500,14 @@ function createHost(conn: BrainConnection): BrainHost {
       }
     },
 
+    formerPath: (path) => conn.call('host', 'formerPath', [path]) as Promise<string | null>,
+    upgradeNotice: () =>
+      conn.call('host', 'upgradeNotice', []) as ReturnType<BrainHost['upgradeNotice']>,
+    dismissUpgradeNotice: () =>
+      conn.call('host', 'dismissUpgradeNotice', []) as ReturnType<
+        BrainHost['dismissUpgradeNotice']
+      >,
+
     async reset() {
       await conn.call('host', 'reset', []);
       // Unsaved editor drafts hold note text, in this origin's localStorage
@@ -519,8 +540,11 @@ function createHost(conn: BrainConnection): BrainHost {
       },
       conflicts: () =>
         conn.call('host', 'syncConflicts', []) as ReturnType<BrainHost['sync']['conflicts']>,
-      resolveConflict: (path, choice) =>
-        conn.call('host', 'syncResolve', [path, choice]) as Promise<{ kept: string | null }>,
+      resolveConflict: (id, choice) =>
+        conn.call('host', 'syncResolve', [id, choice]) as Promise<{ kept: string | null }>,
+      restart: (discard = false) =>
+        conn.call('host', 'syncRestart', [discard]) as Promise<SyncView>,
+      dismissNotices: () => conn.call('host', 'syncDismissNotices', []) as Promise<SyncView>,
       blogSettings: () => conn.call('host', 'syncBlogSettings', []) as Promise<BlogSettingsView>,
       saveBlogSettings: (settings) =>
         conn.call('host', 'syncSaveBlogSettings', [settings]) as Promise<BlogSettingsView>,
@@ -533,8 +557,8 @@ function createHost(conn: BrainConnection): BrainHost {
         >,
       resolveConfigConflict: (choice) =>
         conn.call('host', 'syncResolveConfig', [choice]) as Promise<SyncView>,
-      noteState: (path, hash) =>
-        conn.call('host', 'syncNoteState', [path, hash]) as ReturnType<
+      noteState: (id, hash) =>
+        conn.call('host', 'syncNoteState', [id, hash]) as ReturnType<
           BrainHost['sync']['noteState']
         >,
     },

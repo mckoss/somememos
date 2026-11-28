@@ -18,8 +18,12 @@ import type {
   SyncConflictView,
   SyncView,
 } from '../sync/types.ts';
+import type { ImportRename } from './import-notes.ts';
+import type { UpgradeNotice } from './upgrade.ts';
 
 export type * from '../sync/types.ts';
+export type { ImportRename } from './import-notes.ts';
+export type { UpgradeNotice } from './upgrade.ts';
 
 /** One file to bring into the brain, with a brain-relative path. */
 export interface ImportFile {
@@ -49,8 +53,15 @@ export interface ImportOptions {
 export interface ImportResult {
   /** Markdown files written to the brain. */
   readonly imported: number;
-  /** Files left out: not markdown, in an excluded folder, or unreadable. */
+  /** Files left out: not markdown, in an excluded folder, unreadable, or with a name a note can't have. */
   readonly skipped: number;
+  /**
+   * Files imported at another path than they had: two names in one folder
+   * that differ only in case (`Idea.md` and `idea.md`) can't both be kept, so
+   * the second gets ` (2)`; a folder spelled like an existing one in another
+   * case is that folder.
+   */
+  readonly renamed: readonly ImportRename[];
   readonly index: indexing.IndexSummary;
 }
 
@@ -119,10 +130,18 @@ export interface SyncHost {
   hint(kind: 'online' | 'visible'): Promise<void>;
   /** Conflict copies, each with the server's version beside it. */
   conflicts(): Promise<SyncConflictView[]>;
-  /** Keeps this device's text, the server's, or both; removes the conflict copy. */
-  resolveConflict(path: string, choice: ConflictChoice): Promise<{ kept: string | null }>;
-  /** Whether the server has this version (`hash`) of the note at `path`. */
-  noteState(path: string, hash: string): Promise<NoteSyncState>;
+  /** Keeps this device's text, the server's, or both (the conflict copy, by its note id). */
+  resolveConflict(id: string, choice: ConflictChoice): Promise<{ kept: string | null }>;
+  /** Whether the server has this version (`hash`) of the note `id`. */
+  noteState(id: string, hash: string): Promise<NoteSyncState>;
+  /**
+   * Wipes this device's copy (the connection and settings stay) and downloads
+   * it again from the server. Refused while something here has not reached
+   * the server, unless `discard` is true.
+   */
+  restart(discard?: boolean): Promise<SyncView>;
+  /** Forgets the sync notices (`SyncView.notices`). */
+  dismissNotices(): Promise<SyncView>;
   /**
    * The shared config (folder roles and the other brain settings) changed
    * here and on another device: both sides, or null when there is no such
@@ -165,6 +184,21 @@ export interface BrainHost {
   requestPersistence(): Promise<boolean>;
   /** Delete all local data for this brain. */
   reset(): Promise<void>;
+  /**
+   * What the upgrade from the version that kept notes by path did on this
+   * device (what was converted and renamed), and what sync still has to do;
+   * null when there was no such upgrade, or its notice was dismissed and sync
+   * has nothing left to do.
+   */
+  upgradeNotice(): Promise<UpgradeNotice | null>;
+  /** The person has read the upgrade notice. */
+  dismissUpgradeNotice(): Promise<UpgradeNotice | null>;
+  /**
+   * For a path that names nothing now: the current path of the note it once
+   * named, when the name history makes that unambiguous (it was renamed or
+   * moved); null otherwise.
+   */
+  formerPath(path: string): Promise<string | null>;
   /**
    * Calls `listener` after each operation that may have changed the brain,
    * in this tab or another. Returns a function that stops the calls.
