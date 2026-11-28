@@ -113,6 +113,24 @@ export function splitWikiLink(inner: string): WikiLinkParts {
 }
 
 /**
+ * Where, in the inside of `[[...]]` exactly as written, the trimmed target
+ * that `splitWikiLink` returns lies: `[start, end)`, with
+ * `inner.slice(start, end) === splitWikiLink(inner).target`.
+ */
+export function wikiLinkTargetRange(inner: string): [number, number] {
+  // `\|` counts as `|`, so the left part ends before its backslash. No `|`
+  // comes before the first one, so the left part needs no other unescaping.
+  const bar = inner.indexOf('|');
+  let leftEnd = bar < 0 ? inner.length : bar;
+  if (bar > 0 && inner[bar - 1] === '\\') leftEnd = bar - 1;
+  const left = inner.slice(0, leftEnd);
+  const hash = left.indexOf('#');
+  const raw = hash < 0 ? left : left.slice(0, hash);
+  const start = raw.length - raw.trimStart().length;
+  return [start, start + raw.trim().length];
+}
+
+/**
  * Reduces inline markdown to its plain text, for headings and titles: code
  * spans, emphasis, strikethrough, highlights, links, images, wiki-links,
  * autolinks, HTML tags and backslash escapes. Whitespace is collapsed.

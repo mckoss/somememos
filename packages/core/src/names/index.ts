@@ -1,0 +1,64 @@
+// Identity by permanent id (PLAN.md section 4, "Identity"): object ids, name
+// records, the name table, and the stored and visible forms of note text.
+// Isomorphic: no Node built-ins.
+
+export {
+  ID_ALPHABET,
+  ID_LENGTH,
+  ROOT_FOLDER_ID,
+  cryptoRandom,
+  generateId,
+  idGenerator,
+  idKind,
+  isFolderId,
+  isLinkId,
+  isNoteId,
+  isObjectId,
+  seededRandom,
+  type IdGenerator,
+  type ObjectKind,
+  type RandomSource,
+} from './ids.js';
+export {
+  createFolderRecord,
+  createLinkRecord,
+  createNoteRecord,
+  deleteRecord,
+  isLinkTarget,
+  isValidName,
+  moveRecord,
+  renameRecord,
+  retargetRecord,
+  validateDanglingName,
+  validateName,
+  type CurrentName,
+  type NameOp,
+  type NameProblem,
+  type NameRecord,
+} from './records.js';
+export {
+  NameSnapshot,
+  NameTable,
+  ensureFolders,
+  entryKey,
+  type ApplyResult,
+  type EnsureFoldersResult,
+  type NameEntry,
+  type NameRejection,
+  type NameView,
+} from './table.js';
+export {
+  ID_TARGET_PREFIX,
+  idFromTarget,
+  linkSpelling,
+  linkedIds,
+  readBack,
+  render,
+  resolveTarget,
+  respell,
+  type ReadBackOptions,
+  type ReadBackResult,
+  type RespellResult,
+  type TargetResolution,
+} from './text.js';
+export { normalizeDanglingKey } from '../markdown/resolve.js';

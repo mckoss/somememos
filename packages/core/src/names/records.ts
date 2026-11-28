@@ -1,0 +1,165 @@
+// Name records: every change to an object's (parent folder, name) pair, and
+// to a link's target. The name table is derived by replaying them in order.
+
+import { isNoteId, type ObjectKind } from './ids.js';
+
+/**
+ * What a record does. The record always carries the whole new state, so `op`
+ * states intent and lets the table reject a record that no longer fits (a
+ * rename of an object that was never created, say).
+ *
+ * - `create`: a new object. A note may also be created with no folder, as a
+ *   dangling link target, and an existing note with no folder (a dangling
+ *   target or a deleted note) may be created again in a folder: it keeps its id.
+ * - `rename`: a placed object takes a new name in the same folder.
+ * - `move`: a placed object goes to another folder, and may take a new name.
+ * - `retarget`: a link points at another note, keeping its folder and name.
+ * - `delete`: a placed object leaves its folder (see `NameRecord`).
+ */
+export type NameOp = 'create' | 'rename' | 'move' | 'retarget' | 'delete';
+
+/**
+ * One name record. The event log adds its own fields (time, client, event id);
+ * the table reads only these.
+ *
+ * States, by object kind:
+ *
+ * - **note**, placed: `parent` is a folder id and `name` its name without
+ *   `.md` (the file is `name.md`).
+ * - **note**, unplaced: `parent` is null and `name` is still a string. This
+ *   is both a dangling link target and a deleted note: a deleted note keeps
+ *   its id and its last name, and links to it render as that name. A note is
+ *   never without a name.
+ * - **folder** or **link**, placed: `parent` and `name` as for a note (a link
+ *   is a second file name for a note, so it too is `name.md`).
+ * - **folder** or **link**, deleted: `parent` and `name` are both null. A
+ *   deleted folder or link is never placed again; its id is not reused.
+ *
+ * A link record always carries `target`, a note id. No other record has one.
+ */
+export interface NameRecord {
+  op: NameOp;
+  id: string;
+  object: ObjectKind;
+  parent: string | null;
+  name: string | null;
+  target?: string;
+}
+
+/** Why a name is not allowed. */
+export type NameProblem =
+  'empty' | 'slash' | 'colon' | 'dot' | 'not-nfc' | 'control' | 'whitespace';
+
+// C0 controls and DEL. Newlines in particular would break links and lines.
+// eslint-disable-next-line no-control-regex
+const CONTROL = /[\u0000-\u001f\u007f]/;
+
+/**
+ * Checks the name of a placed note, folder or link: not empty, no `/` or `:`,
+ * not `.` or `..`, already in Unicode NFC, no control characters, and no
+ * leading or trailing whitespace (a link target is trimmed, so such a name
+ * could never be typed as one). Returns null when the name is fine.
+ *
+ * Characters special to wiki-links (`[`, `]`, `|`, `#`, backtick) are allowed
+ * in a name; a note so named renders as `id:...` in links (see `linkSpelling`).
+ */
+export function validateName(name: string): NameProblem | null {
+  if (typeof name !== 'string' || name === '') return 'empty';
+  if (name.includes('/')) return 'slash';
+  if (name.includes(':')) return 'colon';
+  if (name === '.' || name === '..') return 'dot';
+  return commonProblem(name);
+}
+
+/**
+ * Checks the name of an unplaced note (a dangling target or a deleted note).
+ * It is shown wherever a link to it renders, and may be a folder-qualified
+ * target as typed (`projects/Idea`), so `/` and `:` are allowed. Otherwise as
+ * `validateName`.
+ */
+export function validateDanglingName(name: string): NameProblem | null {
+  if (typeof name !== 'string' || name === '') return 'empty';
+  return commonProblem(name);
+}
+
+function commonProblem(name: string): NameProblem | null {
+  if (name.normalize('NFC') !== name) return 'not-nfc';
+  if (CONTROL.test(name)) return 'control';
+  if (name.trim() !== name) return 'whitespace';
+  return null;
+}
+
+/** True when `name` may name a placed object. */
+export function isValidName(name: string): boolean {
+  return validateName(name) === null;
+}
+
+// Record constructors. They make well-formed records; the table still decides
+// whether each one is allowed.
+
+/** Creates a note in `parent`, or with no folder (a dangling target) when `parent` is null. */
+export function createNoteRecord(id: string, parent: string | null, name: string): NameRecord {
+  return { op: 'create', id, object: 'note', parent, name };
+}
+
+/** Creates a folder. */
+export function createFolderRecord(id: string, parent: string, name: string): NameRecord {
+  return { op: 'create', id, object: 'folder', parent, name };
+}
+
+/** Creates a link named `name` in `parent` to the note `target`. */
+export function createLinkRecord(
+  id: string,
+  parent: string,
+  name: string,
+  target: string,
+): NameRecord {
+  return { op: 'create', id, object: 'link', parent, name, target };
+}
+
+/** What a record constructor needs to know about an existing object. */
+export interface CurrentName {
+  id: string;
+  object: ObjectKind;
+  parent: string | null;
+  name: string | null;
+  target?: string;
+}
+
+function withTarget(current: CurrentName, record: NameRecord): NameRecord {
+  if (current.object === 'link' && current.target !== undefined) record.target = current.target;
+  return record;
+}
+
+/** Renames `current` in its folder. */
+export function renameRecord(current: CurrentName, name: string): NameRecord {
+  const { id, object, parent } = current;
+  return withTarget(current, { op: 'rename', id, object, parent, name });
+}
+
+/** Moves `current` to `parent`, keeping its name unless `name` is given. */
+export function moveRecord(current: CurrentName, parent: string, name?: string): NameRecord {
+  const { id, object } = current;
+  return withTarget(current, { op: 'move', id, object, parent, name: name ?? current.name });
+}
+
+/** Points the link `current` at the note `target`. */
+export function retargetRecord(current: CurrentName, target: string): NameRecord {
+  const { id, object, parent, name } = current;
+  return { op: 'retarget', id, object, parent, name, target };
+}
+
+/**
+ * Deletes `current`. A note keeps its name (it becomes unplaced, so links to
+ * it still render); a folder or link loses it.
+ */
+export function deleteRecord(current: CurrentName): NameRecord {
+  const { id, object } = current;
+  const name = object === 'note' ? current.name : null;
+  return withTarget(current, { op: 'delete', id, object, parent: null, name });
+}
+
+/** True when `target` may be a link's target: a note id (not a folder, not another link). */
+export function isLinkTarget(target: unknown): boolean {
+  return typeof target === 'string' && isNoteId(target);
+}

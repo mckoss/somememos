@@ -134,11 +134,11 @@ export async function connectViaUi(
   await section.getByTestId('sync-token').fill(options.token ?? TEST_TOKEN);
   await options.before?.('token');
   await section.getByRole('button', { name: 'Continue' }).click();
-  await expect(section.getByText('Which brain should this device sync with?')).toBeVisible();
+  await expect(section.getByText('Which second brain should this device sync with?')).toBeVisible();
   if ('existing' in options.brain) {
     await section.getByRole('radio', { name: new RegExp(`^${options.brain.existing}\\b`) }).check();
   } else {
-    await section.getByRole('radio', { name: 'A new brain on the server' }).check();
+    await section.getByRole('radio', { name: 'A new second brain on the server' }).check();
     await section.getByTestId('sync-new-name').fill(options.brain.create);
   }
   await options.before?.('choose');

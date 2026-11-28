@@ -181,6 +181,16 @@ Decided 2026-11-28, replacing identity by path. Until it is built (IMPLEMENTATIO
 - Content hashes are taken over the stored form, so a rename does not make any linking note look changed.
 - The keyword index is built from visible text. A note that links to a renamed object is reindexed; backlinks say which.
 
+**Links: a second name for a note.** Decided 2026-11-28. A note can be reached by more than one name, so that `AGENTS.md` and `CLAUDE.md` are one note and can never drift apart.
+
+- A link is a third kind of object in the name table, with its own id (`l_…`), its own folder and name, and a target note id. It has no text of its own.
+- Reading, editing, history and events through a link's name all act on the target note. There is one text, one history and one score.
+- A `[[link]]` typed with a link's name is stored as the target note's id, and renders as the note's own name.
+- Renaming or moving a link, or the note, never breaks the other: the link points at an id.
+- Deleting a link leaves the note. Deleting the note leaves a broken link, which is listed and resolves to nothing until it is deleted or retargeted. A link cannot point at a folder or at another link.
+- In a plain folder a link is a relative symbolic link (a copy kept in step where the filesystem has none). `import-git` and folder import turn a symbolic link to a note into a link.
+- Made with `somememos ln <note> <new name>` or "Add another name" in the web app.
+
 **Renames and moves go through somememos only** (`somememos mv`, or Rename in the web app). A rename or move writes name records and nothing else: no note gets a new version. No client ever infers a rename. In a folder of plain files, a file renamed or deleted with another tool is reported (a missing file and an unknown file) and changes nothing until the person uses `mv`, `rm`, or commits the unknown file as a new note.
 
 **Working copies hold visible text.** A plain folder (the CLI's local mode, a remote working folder, a clone) holds rendered files, all rendered at one names revision, which the sidecar records.
@@ -209,6 +219,25 @@ Decided 2026-11-28, replacing identity by path. Until it is built (IMPLEMENTATIO
 | An operation that depends on a rejected one | Rejected with it, and reported together. |
 
 **Migration.** The log format goes from 1 to 2. A version 1 log is converted once: every path that ever appears gets an id, following its rename records in time order, and rename records become name records. `import-log` accepts both formats. Scores are rebuilt from the converted log. `import-git` assigns ids as paths appear and turns git's renames into name records.
+
+**Details settled after mapping the code (2026-11-28).** These refine the text above and win where they differ.
+
+- **Name records** say what happened and the whole new state: `{ op: "create" | "rename" | "move" | "retarget" | "delete" | "merge", id, object: "note" | "folder" | "link", parent, name, target?, into? }`, where `id` is the permanent id of the thing named. In the log each is wrapped with its own record id, time and client, like every log entry. A deleted note keeps its last name with no folder, which is the same state as a dangling target. They are deduplicated by record id, travel in the sync response's `names` (never in `events`), and carry the server's mutation number once accepted.
+- **Ids** use Crockford's base-32 alphabet in lower case (no `i`, `l`, `o` or `u`): `n_`, `f_` or `l_` and 16 characters, plus `f_root`.
+- **Note and link names are stored without `.md`.** Uniqueness within a folder compares file names, so a note `x` (the file `x.md`) and a folder `x` can sit side by side, while a folder `x.md` clashes with the note. The old name-clash handling goes away.
+- **Replay order on a syncing client** is: accepted records by mutation number, then its own pending records by local sequence, skipping rejected ones. Because a sync can put another replica's rename ahead of a pending local one, each client keeps a local **names revision** that only ever grows, and every change to its effective table, including such a reorder, is a new revision. Working folders record that revision. The revision history is kept with the event log, not with the derived index, so rebuilding the index never strands a working folder.
+- **Merged ids are aliases.** When the server merges two folders, or two dangling targets created on different replicas for the same name, the later id stays valid as an alias of the first. Stored text is never rewritten for a merge.
+- **Dangling targets** have no folder and are matched by their normalized name. Reading text back reuses an existing one before making a new one. Creating a note whose name matches claims it, in any folder; if two replicas claim the same one, the later gets a fresh id and the ordinary same-name rule.
+- **Excluded notes and attachments keep their links as typed.** They are never turned into ids, so the names of excluded objects never reach another replica, and the server leaves excluded objects out of `names`.
+- **"Names change" includes creates and deletes,** because a note renders by bare name only while that name is unique. The index pass reindexes the notes that link to any id whose name collides with a created, renamed or deleted object.
+- **A new file in a plain folder is still picked up automatically** as a new note, as today. Only when a known file is missing at the same time, which may be a rename done with another tool, are both reported and left alone until `mv`, `rm` or `commit` says which it was.
+- **Respelling never looks like an edit.** After rewriting a working file, its new fingerprint is recorded with the unchanged stored hash in the same step. A journal written before the first file lets an interrupted respell finish on the next start.
+- **The remote CLI keeps a copy of the name table** in its working folder (`GET /api/brains/{brain}/names?since=`), since it must read files back to tell whether they changed.
+- **The server commits the name table** (`names.json`) to the brain's repository with every name change, so history, restore and the public blog can show the names as they were at any commit, and a rename is still one commit.
+- **Rejections** use one status, `rejected`, with a reason: `name-taken`, `cycle`, `claimed`, `source-immutable`, `excluded` or `depends-on-rejected`.
+- **A conflict copy records the id of its original** in its change record, in place of naming it in the message.
+- **A folder rename that rewrites a role pattern** sends the config with the name operations, applied in one transaction. Whether a note is excluded is judged by its path as of each operation.
+- **Upgrading.** A brain with no server converts in place. A server on protocol 2 refuses protocol 1 clients plainly. A synced copy with nothing waiting to send starts again from the server; one with unsent changes is told to export them first. No brain is on the production server yet, so nothing more elaborate is built.
 
 **Choices made while writing this, for Mike to confirm** (QUESTIONS.md): the `id:` link syntax and id format; working folders holding visible text with no stored copy beside them; notes stored by id in the server's repository; folders merging on a name clash; the stored form in an export being visible text (so an export stays a plain folder of notes, with the name records in `events.jsonl`).
 
@@ -279,12 +308,26 @@ A brain's config maps **roles** to path patterns. somememos works with whatever 
 | `dated`    | `diary/`       | An entry for one day, with the date known from the path. Searchable and a source of mentions. Whether dated entries are scored is an experiment |
 | `source`   | `sources/`     | Immutable source material. Searchable; a commit that changes one is refused        |
 | `blog`     | `blog/`        | A dated post the owner can publish on the somememos website (section 8). Scored and searchable like a memo, with its date known from the path |
+| `guide`    | `AGENTS.md`, `preferences/`, `skills/` | Guidance for agents (below). Searchable, kept out of the activation lists. Planned, not built |
 | `excluded` | (none)         | Never indexed, logged or shown                                                     |
 
+- **The product calls the whole thing a "second brain"** in everything a person reads (decided 2026-11-28); "brain" remains the short name in code, the API and this plan.
 - **A lasting note is called a memo**, in keeping with the name somememos. (Elsewhere in this plan, "note" means any markdown file in a brain.)
 - **New brains start with `memos/`, `diary/`, `blog/` and `sources/`.** The layout is a default, not a requirement: any brain can map the roles to its own folders.
 - **A dated entry's date is content, not an event time.** It is used to filter and display (for example, "what did I write last week"). The TimeScore event is still dated when the entry was actually written.
 - `somememos diary` prints the path of today's dated entry, creating it if needed, so agents always write to the right place.
+
+### Guidance for agents: instructions, preferences and skills
+
+Decided 2026-11-28; in the backlog as milestone G (IMPLEMENTATION.md), after sign-in. A second brain also holds what its owner wants every agent to know, so that it is written once and reaches every machine an agent runs on.
+
+- **A new role, `guide`,** for notes that tell agents how to work rather than recording what the owner knows. By default it covers:
+  - `AGENTS.md` at the root (with `CLAUDE.md` and the like as links to it; see Identity, Links): the owner's standing instructions;
+  - `preferences/`: one note per application, tool or topic (for example how the owner likes commit messages written, or which calendar to use);
+  - `skills/`: one folder per skill, each with a `SKILL.md`, shared by every agent connected to the second brain.
+- **Guide notes are searchable and have history like any note, but stay out of `hot`, `trending` and `neglected`.** Agents read their instructions at the start of every session; counted as activity, that would fill the hot list with them. Their reads are still logged, so an experiment can revisit this.
+- **Agents get them through the CLI:** `somememos guide` prints the instructions and lists preferences and skills; `somememos read` fetches one. A later command installs the `skills/` folder into the place an agent looks for skills on that machine, and keeps it in step.
+- **Open:** a skill is often more than markdown (scripts, templates). somememos stores only markdown today, so files of other kinds in `skills/` wait on the attachments question (section 12, item 0). Until then a skill is its `SKILL.md` and any other markdown beside it.
 
 ### What does *not* count
 
@@ -702,6 +745,29 @@ Git is an internal detail of the server. Clients send and receive whole notes wi
 - **Export:** the user's markdown plus the event log (`events.jsonl`).
 - **Event log retention.** A person's reading history is sensitive. Decide at milestone 5 how long the hosted service keeps it and what control the user gets.
 
+### Sign-in and client tokens
+
+Decided 2026-11-28; milestone S in IMPLEMENTATION.md, built straight after the identity work. It replaces the single access token in the server's environment and brings forward the accounts part of M5.
+
+**People sign in with Google.** "Sign in with Google" is the default and, at first, the only way in.
+
+- OpenID Connect, authorization-code flow with PKCE, handled on the server. The server keeps the Google subject id, email address and display name, and nothing else from Google. No Google token is stored after sign-in.
+- A signed-in browser holds a session cookie (`HttpOnly`, `Secure`, `SameSite=Lax`), with the session stored hashed in Postgres. Sessions end after 30 days without use, and on sign-out.
+- **Anyone with a Google account can sign in**, and gets their own second brain on first sign-in. A person can only ever reach second brains they own. An optional list of allowed addresses in the server's environment restricts sign-up for a private server.
+- The server needs a Google OAuth client (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`) with the site's callback address registered. Without them it runs in single-user mode with the environment token, as today, so a self-hosted server needs no Google project.
+- The offline app keeps working signed out; sign-in is needed only to sync.
+
+**Agents and other clients use tokens that the owner hands out.** A token belongs to exactly one named client.
+
+- **Getting one.** On the agent's machine, `somememos login` shows a short code and an address. The owner opens it while signed in, sees which machine is asking, names the client (for example "Hermes on the Mac mini"), and approves; the CLI then receives its token. Nothing is pasted. For machines with no way to wait, Settings can also create a token to copy, shown once.
+- **Every token expires** (90 days by default; the owner picks 30, 90 or 365). The CLI warns in its last 14 days.
+- **Renewing takes the owner.** The Clients page lists every client with its name, when it was approved, when and from where it was last used, when it expires, and what it last changed. The owner renews a client there with one action, or revokes it. An expired client runs `somememos login` again and is approved again. No client can extend itself, so a forgotten client stops working and the list stays reviewed.
+- **Tokens are stored hashed**, are shown once, and are sent only as a bearer header over HTTPS.
+- **Every browser that signs in is a client too,** named from its device and browser, so the same list covers phones and laptops.
+- **Every change says which client made it.** Events and change records already carry a client; that becomes the client's id from this list. The change log and a note's history show the client by name, and can be filtered by it.
+
+**What this changes elsewhere:** every row is already keyed by brain; brains gain an owner account. The public blog address uses the owner's chosen name, as now. Holding other people's notes makes the privacy items of section 8 (data policy, export, account deletion, how long the event log is kept) due before the service is announced, not after.
+
 ### Publishing a blog
 
 Decided 2026-11-27: a brain has a `blog/` folder of dated posts that its owner can publish directly on the somememos website.
@@ -768,6 +834,9 @@ Each milestone should leave something usable. [IMPLEMENTATION.md](IMPLEMENTATION
 - **M2 — Web app, local first.** The installable PWA of section 6, working entirely on data in the browser: editor with live preview, search with score breakdowns, activation views, backlinks and folder import, on phone and desktop. Done when Mike can import his vault into the app and use it offline in place of Obsidian for reading, searching and editing.
 - **M3 — Server and sync.** A SvelteKit server on Railway with Postgres and one git repository per brain; the app and an optional `somememos clone` sync with it by mutation counter; single-user sign-in. Done when the same brain stays in step across a phone and a desktop.
 - **M4 — Agents everywhere.** A one-file CLI build with remote mode (`search`, `read` and `commit` as requests to the server, with a working folder), the `AGENTS.md` snippet and skill, and the vault's instructions amended. Done when Mike's agents on any machine, including disposable cloud sessions, use the brain with only the CLI and a credential, and record their reasons with `somememos commit -m`.
+- **I — Identity** (section 4): permanent ids, the name table, links. In progress from 2026-11-28.
+- **S — Sign-in and client tokens** (section 8): Google sign-in, per-client tokens that expire. Next after I.
+- **G — Guidance for agents** (section 4): the `guide` role, `preferences/` and `skills/`. Backlog, after S.
 - **M5 — Hosted multi-user and MCP.** Accounts, per-user storage, published blogs (section 8), remote MCP with authentication plus local stdio MCP, privacy policy, event log retention, and export. Launch at the somememos domain.
 
 ## 11. Dogfooding on Mike's vault

@@ -12,7 +12,7 @@ const MESSAGES: Record<engine.EngineErrorCode, string> = {
   'source-immutable':
     'This note is a source. Sources can’t be changed once they exist; make a memo that quotes it instead.',
   'no-dated-pattern':
-    'This brain has no diary folder. Add a “dated” folder in More → Folder roles to use the diary.',
+    'This second brain has no diary folder. Add a “dated” folder in More → Folder roles to use the diary.',
   'invalid-argument': 'Something in that request wasn’t valid.',
 };
 

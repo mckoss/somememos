@@ -145,7 +145,7 @@ function checkToken(token: unknown): string {
 function checkBrainId(id: unknown): string {
   if (typeof id !== 'string' || !BRAIN_ID.test(id)) {
     throw new ConnectPlanError(
-      'A brain name is 1 to 63 lower-case letters, digits and dashes, starting with a letter or digit.',
+      'A second brain’s name is 1 to 63 lower-case letters, digits and dashes, starting with a letter or digit.',
     );
   }
   return id;
@@ -395,7 +395,7 @@ export class SyncController {
         return new ConnectPlanError('This server doesn’t offer sync right now.');
       }
       if (error.code === 'brain-exists') {
-        return new ConnectPlanError('The server already has a brain with that name.');
+        return new ConnectPlanError('The server already has a second brain with that name.');
       }
       return new ConnectPlanError(`The server refused: ${error.message}`);
     }
@@ -602,7 +602,7 @@ export class SyncController {
     } catch (error) {
       if (error instanceof SyncHttpError && error.code === 'brain-not-found') {
         throw new ConnectPlanError(
-          `The server has no brain called “${conn.brainId}” for this token.`,
+          `The server has no second brain called “${conn.brainId}” for this token.`,
         );
       }
       throw this.connectError(error);
@@ -889,7 +889,7 @@ export class SyncController {
         return {
           problem: problem(
             'gone',
-            `The brain “${conn.brainId}” is no longer on the server. Automatic sync is stopped. Disconnect, then connect to a brain that exists.`,
+            `The second brain “${conn.brainId}” is no longer on the server. Automatic sync is stopped. Disconnect, then connect to one that exists.`,
           ),
           result: { ok: false, kind: 'fatal' },
         };
@@ -924,7 +924,7 @@ export class SyncController {
       return {
         problem: problem(
           'config-conflict',
-          'The folder roles or other brain settings were changed both here and on another device. Sync is stopped until you choose which to keep (in More, under Folder roles).',
+          'The folder roles or other settings of this second brain were changed both here and on another device. Sync is stopped until you choose which to keep (in More, under Folder roles).',
         ),
         result: { ok: false, kind: 'fatal' },
       };
