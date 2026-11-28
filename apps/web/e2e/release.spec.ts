@@ -277,7 +277,7 @@ test('a brain held by another window says so, and Try again opens it', async ({ 
   await expect(alert).toContainText('Your notes are open in another window', { timeout: 30_000 });
   await a.close();
   await alert.getByRole('button', { name: 'Try again' }).click();
-  await expect(b.getByText('Your brain is empty')).toBeVisible({ timeout: 30_000 });
+  await expect(b.getByText('Your second brain is empty')).toBeVisible({ timeout: 30_000 });
   await expect(b.getByRole('alert')).toHaveCount(0);
 });
 
@@ -294,7 +294,7 @@ test('without device storage, a plain warning says why', async ({ page }) => {
   await expect(warning).toContainText('private browsing');
   await expect(warning).toContainText('SecurityError');
   // Still usable for this tab.
-  await expect(page.getByText('Your brain is empty')).toBeVisible();
+  await expect(page.getByText('Your second brain is empty')).toBeVisible();
 });
 
 test('a folder wrapped in another folder still matches its roles', async ({ page }) => {

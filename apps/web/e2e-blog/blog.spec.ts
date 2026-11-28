@@ -158,7 +158,7 @@ test.describe('with the service worker installed', () => {
         await new Promise((r) => navigator.serviceWorker.addEventListener('controllerchange', r));
       }
     });
-    await expect(page.getByText('Your brain is empty')).toBeVisible();
+    await expect(page.getByText('Your second brain is empty')).toBeVisible();
 
     // Online: the server's page, with nothing of the app in it.
     await page.goto(POST);
@@ -197,6 +197,6 @@ test.describe('with the service worker installed', () => {
     }
     await page.goto('/');
     await page.waitForFunction(() => 'somememos' in globalThis);
-    await expect(page.getByText('Your brain is empty')).toBeVisible();
+    await expect(page.getByText('Your second brain is empty')).toBeVisible();
   });
 });

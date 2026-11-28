@@ -49,11 +49,13 @@ export function workerTransport(
   worker.addEventListener('error', (event: ErrorEvent) => {
     // The worker script failed to load, or threw outside any request.
     event.preventDefault();
-    closed = new Error(`the brain worker failed: ${event.message || 'it could not start'}`);
+    closed = new Error(
+      `the second brain’s worker failed: ${event.message || 'it could not start'}`,
+    );
     failAll(closed);
   });
   worker.addEventListener('messageerror', () => {
-    failAll(new Error('a message from the brain worker could not be read'));
+    failAll(new Error('a message from the second brain’s worker could not be read'));
   });
 
   return {
@@ -73,7 +75,7 @@ export function workerTransport(
       });
     },
     close() {
-      closed = new Error('the brain was closed');
+      closed = new Error('the second brain was closed');
       failAll(closed);
       worker.terminate();
     },

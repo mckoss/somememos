@@ -108,7 +108,7 @@ export async function openBrainService(
       config = storage.defaultBrainConfig(storage.newId());
       await stores.meta.set(META_CONFIG, storage.serializeBrainConfig(config));
     } else {
-      config = storage.parseBrainConfig(JSON.parse(saved), 'the saved brain config');
+      config = storage.parseBrainConfig(JSON.parse(saved), 'the saved second brain config');
     }
     // A config change interrupted before its re-index finished is finished now.
     await engine.reconcileConfig({ stores, content, config });

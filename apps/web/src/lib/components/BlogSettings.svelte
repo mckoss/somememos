@@ -136,9 +136,9 @@
 
 <div class="blog" data-testid="blog-settings">
   <p>
-    Your blog is the one public part of this brain. Only posts in the blog folder whose front matter
-    says <code>published: true</code> are shown; everything else stays private. Turning the blog off takes
-    every page down at once.
+    Your blog is the one public part of this second brain. Only posts in the blog folder whose front
+    matter says <code>published: true</code> are shown; everything else stays private. Turning the blog
+    off takes every page down at once.
   </p>
 
   {#if loadError}
@@ -223,7 +223,7 @@
 <Dialog bind:open={confirmOpen} title="Turn your blog on?">
   <p>
     Anyone will be able to read the posts in your blog folder that say <code>published: true</code>,
-    at <strong>/blog/{slug.trim()}/</strong>. Nothing else in your brain becomes public.
+    at <strong>/blog/{slug.trim()}/</strong>. Nothing else in your second brain becomes public.
   </p>
   {#snippet actions(close)}
     <button type="button" onclick={close}>Cancel</button>
@@ -242,8 +242,8 @@
 
 <Dialog bind:open={offOpen} title="Turn your blog off?">
   <p>
-    Every public page of your blog goes away at once. Your posts stay in your brain, and you can
-    turn the blog on again later.
+    Every public page of your blog goes away at once. Your posts stay in your second brain, and you
+    can turn the blog on again later.
   </p>
   {#snippet actions(close)}
     <button type="button" onclick={close}>Cancel</button>

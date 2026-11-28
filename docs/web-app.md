@@ -98,7 +98,7 @@ Sync keeps devices in step through a server you run: your notes, and the activit
 In **More → Sync**:
 
 1. Enter the **access token** (from whoever runs the server; see [deploy.md](deploy.md#variables)) and choose Continue. The token stays on this device, in the app's own storage, and is shown masked afterwards.
-2. Choose **which brain** to sync with: one of the brains on the server, or **A new brain on the server** with a name.
+2. Choose **which second brain** to sync with: one of the brains on the server, or **A new second brain on the server** with a name.
 3. The app says exactly what will happen, and nothing changes until you confirm:
    - an empty device with an existing brain **downloads** it and takes its folder roles;
    - a device with notes and a new brain **creates** the brain with this device's roles and **uploads** the notes;

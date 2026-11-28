@@ -157,7 +157,7 @@ describe('planConnect', () => {
   it('refuses to create a brain that exists, or to join one that does not', () => {
     expect(() => planConnect(facts({ create: true }))).toThrow(ConnectPlanError);
     expect(() => planConnect(facts({ exists: false, serverConfig: null }))).toThrow(
-      /no brain called “main”/,
+      /no second brain called “main”/,
     );
   });
 });

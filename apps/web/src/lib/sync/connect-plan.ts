@@ -42,11 +42,11 @@ export class ConnectPlanError extends Error {
 export function planConnect(facts: ConnectFacts): ConnectPlan {
   if (facts.create && facts.exists) {
     throw new ConnectPlanError(
-      `The server already has a brain called “${facts.brainId}”. Pick it from the list instead.`,
+      `The server already has a second brain called “${facts.brainId}”. Pick it from the list instead.`,
     );
   }
   if (!facts.create && !facts.exists) {
-    throw new ConnectPlanError(`The server has no brain called “${facts.brainId}”.`);
+    throw new ConnectPlanError(`The server has no second brain called “${facts.brainId}”.`);
   }
   const samePlace =
     facts.previous !== null &&
@@ -173,10 +173,10 @@ export function describePlan(plan: ConnectPlan): { title: string; details: strin
   switch (plan.kind) {
     case 'create-upload':
       title = `Create “${plan.brainId}” on the server and upload this device’s ${notes}.`;
-      details.push('The new brain uses this device’s folder roles.');
+      details.push('The new second brain uses this device’s folder roles.');
       break;
     case 'create-empty':
-      title = `Create an empty brain “${plan.brainId}” on the server.`;
+      title = `Create an empty second brain “${plan.brainId}” on the server.`;
       details.push('Notes you write here will sync to it.');
       break;
     case 'upload':
@@ -184,7 +184,7 @@ export function describePlan(plan: ConnectPlan): { title: string; details: strin
       break;
     case 'download':
       title = `Download “${plan.brainId}” from the server to this device.`;
-      details.push('This device takes the brain’s folder roles from the server.');
+      details.push('This device takes the second brain’s folder roles from the server.');
       break;
     case 'merge':
       title = `Combine this device’s ${notes} with the notes in “${plan.brainId}”.`;
@@ -208,14 +208,14 @@ export function describePlan(plan: ConnectPlan): { title: string; details: strin
     );
   } else if (plan.settingsDiffer && !plan.create) {
     details.push(
-      'This device takes the brain’s other settings (half-lives, weights) from the server.',
+      'This device takes the second brain’s other settings (half-lives, weights) from the server.',
     );
   }
   if (plan.differentBrain) {
     details.push(
       plan.previousBrainId && plan.previousBrainId !== plan.brainId
-        ? `This device last synced with “${plan.previousBrainId}”, a different brain. Its notes will be added to “${plan.brainId}”. To keep the two apart, delete everything on this device first (More → Start over), then connect.`
-        : 'This device has synced with a server before. That record is cleared, and its notes are compared with this brain afresh.',
+        ? `This device last synced with “${plan.previousBrainId}”, a different second brain. Its notes will be added to “${plan.brainId}”. To keep the two apart, delete everything on this device first (More → Start over), then connect.`
+        : 'This device has synced with a server before. That record is cleared, and its notes are compared with this second brain afresh.',
     );
   }
   return { title, details };
