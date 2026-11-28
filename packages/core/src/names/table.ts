@@ -605,7 +605,8 @@ export class NameTable implements NameView {
     const { id, object } = record;
     const into = record.into as string;
     if (!old) return { reason: 'unknown-id' };
-    if (into === id) return { reason: 'invalid-merge', detail: 'an object cannot merge into itself' };
+    if (into === id)
+      return { reason: 'invalid-merge', detail: 'an object cannot merge into itself' };
     if (object === 'folder') {
       if (old.parent === null) return { reason: 'unknown-id' };
       if ((this.#entries.get(id)?.size ?? 0) > 0) return { reason: 'folder-not-empty' };

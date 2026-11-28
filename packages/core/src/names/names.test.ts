@@ -649,11 +649,7 @@ describe('merged ids (aliases)', () => {
 
   describe('refusals, each leaving the table unchanged', () => {
     const cases: [string, (t: NameTable) => NameRecord, object][] = [
-      [
-        'a placed note',
-        (t) => mergeRecord(t.get(n('a1'))!, n('s1')),
-        { reason: 'invalid-merge' },
-      ],
+      ['a placed note', (t) => mergeRecord(t.get(n('a1'))!, n('s1')), { reason: 'invalid-merge' }],
       [
         'a link',
         () => ({
