@@ -130,10 +130,15 @@ export async function runGit(
   return (await runGitRaw(cwd, args, options)).stdout.toString('utf8');
 }
 
-/** One path a staged change set touches (`git diff --cached --name-status`, exact renames). */
-export type StagedChange =
-  | { readonly status: 'added' | 'modified' | 'deleted'; readonly path: string }
-  | { readonly status: 'renamed'; readonly from: string; readonly to: string };
+/**
+ * One path a staged change set touches (`git diff --cached --name-status`).
+ * Git's rename detection is off: notes are stored by id, so a file never
+ * moves, and a rename is a change to `names.json`.
+ */
+export interface StagedChange {
+  readonly status: 'added' | 'modified' | 'deleted';
+  readonly path: string;
+}
 
 export interface CommitInput {
   /** The client the change came from: the commit's author. */
@@ -262,7 +267,7 @@ export class BrainRepo {
     return { recovered: true, unrecorded };
   }
 
-  /** Stages every change in the working tree and lists them (renames detected only for identical content). */
+  /** Stages every change in the working tree and lists them (no rename detection). */
   async stageAll(): Promise<StagedChange[]> {
     await this.git(['add', '-A', '--force', '--', '.']);
     const out = await this.git([
@@ -270,7 +275,7 @@ export class BrainRepo {
       '--cached',
       '--name-status',
       '-z',
-      '--find-renames=100%',
+      '--no-renames',
       '--no-ext-diff',
       '--no-color',
     ]);
@@ -278,15 +283,30 @@ export class BrainRepo {
     const changes: StagedChange[] = [];
     for (let i = 0; i < tokens.length - 1;) {
       const status = tokens[i++] as string;
-      if (status.startsWith('R')) {
-        changes.push({ status: 'renamed', from: tokens[i++] as string, to: tokens[i++] as string });
-      } else {
-        const path = tokens[i++] as string;
-        const kind = status[0] === 'A' ? 'added' : status[0] === 'D' ? 'deleted' : 'modified';
-        changes.push({ status: kind, path });
-      }
+      const path = tokens[i++] as string;
+      const kind = status[0] === 'A' ? 'added' : status[0] === 'D' ? 'deleted' : 'modified';
+      changes.push({ status: kind, path });
     }
     return changes;
+  }
+
+  /** Every file of `commit` with its blob size, by path. */
+  async listTree(commit: string): Promise<Map<string, number>> {
+    if (!isCommitId(commit)) throw new GitError('bad commit id');
+    const { stdout } = await runGitRaw(this.dir, [
+      'ls-tree',
+      '-r',
+      '-z',
+      '-l',
+      '--full-tree',
+      commit,
+    ]);
+    const files = new Map<string, number>();
+    for (const record of stdout.toString('utf8').split('\0')) {
+      const m = /^\d+ blob [0-9a-f]+ +(\d+)\t(.+)$/s.exec(record);
+      if (m) files.set(m[2] as string, Number(m[1]));
+    }
+    return files;
   }
 
   /**

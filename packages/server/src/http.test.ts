@@ -30,9 +30,11 @@ async function call(
   path: string,
   init: RequestInit = {},
 ) {
-  const r = await app.handle(new Request(`http://somememos.test${path}`, { method, ...init }), {
-    clientAddress: '10.0.0.1',
-  });
+  const headers = { 'x-somememos-protocol': '2', ...(init.headers as Record<string, string>) };
+  const r = await app.handle(
+    new Request(`http://somememos.test${path}`, { method, ...init, headers }),
+    { clientAddress: '10.0.0.1' },
+  );
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- JSON of any route
   const body: any = await r.json();
   return { status: r.status, body, headers: r.headers };
@@ -49,6 +51,7 @@ describe('without a database', () => {
     expect(health.status).toBe(200);
     expect(health.body).toEqual({
       version: VERSION,
+      protocol: 2,
       status: 'ok',
       database: { configured: false },
     });
@@ -101,13 +104,17 @@ describePg('the HTTP API', () => {
       ['GET', '/api/brains'],
       ['POST', '/api/brains', { id: 'other' }],
       ['GET', '/api/brains/locked'],
-      ['POST', '/api/brains/locked/sync', { since: 0, events: [], changes: [], edits: [] }],
+      ['POST', '/api/brains/locked/sync', { since: 0, events: [], changes: [], ops: [] }],
+      ['GET', '/api/brains/locked/names?since=0'],
+      ['POST', '/api/brains/locked/changes', { asOf: 0, ops: [] }],
+      ['GET', '/api/brains/locked/links'],
+      ['GET', '/api/brains/locked/folders'],
       ['GET', '/api/brains/locked/search?q=secret'],
       ['GET', '/api/brains/locked/list'],
       ['GET', '/api/brains/locked/notes/memos/a.md'],
       ['PUT', '/api/brains/locked/notes/memos/a.md', { text: 'x' }],
       ['DELETE', '/api/brains/locked/notes/memos/a.md'],
-      ['POST', '/api/brains/locked/rename', { from: 'memos/a.md', to: 'memos/b.md' }],
+      ['POST', '/api/brains/locked/move', { from: 'memos/a.md', to: 'memos/b.md' }],
       ['GET', '/api/brains/locked/notes/memos/a.md/history'],
       ['GET', '/api/brains/locked/log'],
       ['GET', '/api/brains/locked/status'],
@@ -135,7 +142,7 @@ describePg('the HTTP API', () => {
     const from = async (address: string, token: string) => {
       const r = await limited.handle(
         new Request('http://somememos.test/api/brains', {
-          headers: { authorization: `Bearer ${token}` },
+          headers: { authorization: `Bearer ${token}`, 'x-somememos-protocol': '2' },
         }),
         { clientAddress: address },
       );
@@ -204,7 +211,7 @@ describePg('the HTTP API', () => {
     expect((await server.request('GET', '/api/brains/two/dangling')).body.dangling).toEqual([]);
     const two = testClient(server, 'two', 'phone');
     await two.sync();
-    expect(two.content.snapshot()).toEqual({});
+    expect(two.text.snapshot()).toEqual({});
     const list = await server.request('GET', '/api/brains');
     expect(list.body.brains.map((b: { id: string }) => b.id)).toEqual(['one', 'two']);
 
@@ -234,7 +241,7 @@ describePg('the HTTP API', () => {
         await call(multi, 'POST', '/api/brains/one/sync', {
           ...as,
           headers: { ...as.headers, 'content-type': 'application/json' },
-          body: JSON.stringify({ since: 0, events: [], changes: [], edits: [] }),
+          body: JSON.stringify({ since: 0, events: [], changes: [], ops: [] }),
         })
       ).status,
     ).toBe(404);
@@ -251,146 +258,61 @@ describePg('the HTTP API', () => {
     const dir = join(server.dataDir, 'brains', 'strict');
     const commits = (await runGit(dir, ['rev-list', '--count', 'HEAD'])).trim();
     const hash = '0'.repeat(64);
-    const good = { id: 'e1', op: 'write', path: 'memos/new.md', baseHash: null, text: '# New\n' };
+    const ok = (await server.request('GET', '/api/brains/strict/notes/memos/ok.md?record=false'))
+      .body;
+    const nid = 'n_00000000000000b1';
+    const name = (record: object) => ({
+      seq: 1,
+      op: 'name',
+      id: 'entry-1',
+      time: server.now(),
+      record: { op: 'create', id: nid, object: 'note', parent: 'f_root', name: 'new', ...record },
+    });
+    const write = { seq: 2, op: 'write', id: nid, baseHash: null, text: '# New\n' };
+    const req = (extra: object) => ({ since: 0, events: [], changes: [], ops: [], ...extra });
     const bad: [unknown, number, string][] = [
+      [req({ ops: [{ ...write, id: '../escape.md' }] }), 400, 'invalid-request'],
+      [req({ ops: [name({ name: 'a/b' })] }), 400, 'invalid-request'],
+      [req({ ops: [name({ name: '' })] }), 400, 'invalid-request'],
+      [req({ ops: [name({ parent: 'memos' })] }), 400, 'invalid-request'],
+      [req({ ops: [name({ op: 'merge', into: ok.id })] }), 400, 'invalid-request'],
+      [req({ ops: [write, write] }), 400, 'invalid-request'],
       [
-        { since: 0, events: [], changes: [], edits: [{ ...good, path: '../escape.md' }] },
-        400,
-        'invalid-path',
-      ],
-      [
-        { since: 0, events: [], changes: [], edits: [{ ...good, path: 'memos/../x.md' }] },
-        400,
-        'invalid-path',
-      ],
-      [
-        { since: 0, events: [], changes: [], edits: [{ ...good, path: '/abs.md' }] },
-        400,
-        'invalid-path',
-      ],
-      [
-        { since: 0, events: [], changes: [], edits: [{ ...good, path: '.git/config.md' }] },
-        400,
-        'invalid-path',
-      ],
-      [
-        { since: 0, events: [], changes: [], edits: [{ ...good, path: 'memos/x.txt' }] },
-        400,
-        'invalid-path',
-      ],
-      [
-        { since: 0, events: [], changes: [], edits: [{ ...good, path: 'private/diary.md' }] },
-        403,
-        'excluded',
-      ],
-      [
-        { since: 0, events: [], changes: [], edits: [{ ...good, path: 'elsewhere/x.md' }] },
-        400,
-        'no-role',
-      ],
-      [
-        { since: 0, events: [], changes: [], edits: [good, { ...good, id: 'e2' }] },
+        req({ ops: [{ ...write, op: 'delete', baseHash: null, text: undefined }] }),
         400,
         'invalid-request',
       ],
-      [{ since: 0, events: [], changes: [], edits: [good, good] }, 400, 'invalid-request'],
+      [req({ ops: [{ ...write, baseHash: 'abc' }] }), 400, 'invalid-request'],
+      [req({ ops: [{ ...write, text: 'x'.repeat(3 * 1024 * 1024) }] }), 413, 'too-large'],
+      [req({ ops: [write], extra: 1 }), 400, 'invalid-request'],
+      [req({ edits: [] }), 400, 'invalid-request'],
+      [{ since: -1, events: [], changes: [], ops: [] }, 400, 'invalid-request'],
       [
-        {
-          since: 0,
-          events: [],
-          changes: [],
-          edits: [{ ...good, op: 'delete', baseHash: null, text: undefined }],
-        },
-        400,
-        'invalid-request',
-      ],
-      [
-        { since: 0, events: [], changes: [], edits: [{ ...good, baseHash: 'abc' }] },
-        400,
-        'invalid-request',
-      ],
-      [
-        {
-          since: 0,
-          events: [],
-          changes: [],
-          edits: [{ ...good, text: 'x'.repeat(3 * 1024 * 1024) }],
-        },
-        413,
-        'too-large',
-      ],
-      [{ since: 0, events: [], changes: [], edits: [good], extra: 1 }, 400, 'invalid-request'],
-      [{ since: -1, events: [], changes: [], edits: [] }, 400, 'invalid-request'],
-      [
-        {
-          since: 0,
+        req({
           events: [
-            { id: 'x', kind: 'read', item: 'private/diary.md', time: server.now(), client: 'c' },
+            { id: 'x', kind: 'read', item: ok.id, time: server.now() + 10_000, client: 'c' },
           ],
-          changes: [],
-          edits: [good],
-        },
-        403,
-        'excluded',
-      ],
-      [
-        {
-          since: 0,
-          events: [
-            {
-              id: 'x',
-              kind: 'read',
-              item: 'memos/ok.md',
-              time: server.now() + 10_000,
-              client: 'c',
-            },
-          ],
-          changes: [],
-          edits: [good],
-        },
+          ops: [write],
+        }),
         422,
         'future-event',
       ],
       [
-        {
-          since: 0,
-          events: [{ id: 'x', kind: 'gaze', item: 'memos/ok.md', time: server.now(), client: 'c' }],
-          changes: [],
-          edits: [good],
-        },
+        req({
+          events: [{ id: 'x', kind: 'gaze', item: ok.id, time: server.now(), client: 'c' }],
+          ops: [write],
+        }),
         400,
         'invalid-event',
       ],
       [
-        {
-          since: 0,
-          events: [],
-          changes: [
-            {
-              id: 'c',
-              time: server.now(),
-              client: 'c',
-              message: null,
-              op: null,
-              paths: ['private/x.md'],
-            },
-          ],
-          edits: [good],
-        },
-        403,
-        'excluded',
-      ],
-      [
-        {
-          since: 0,
-          events: [],
-          changes: [],
-          edits: [{ ...good, op: 'rename', to: 'memos/new.md', baseHash: hash, text: undefined }],
-        },
+        req({
+          events: [{ id: 'x', kind: 'read', item: 'memos/ok.md', time: server.now(), client: 'c' }],
+        }),
         400,
-        'invalid-request',
+        'invalid-event',
       ],
-      [{ since: 999_999, events: [], changes: [], edits: [good] }, 409, 'since-ahead'],
+      [req({ since: 999_999, ops: [write] }), 409, 'since-ahead'],
       ['not an object', 400, 'invalid-request'],
     ];
     for (const [body, status, code] of bad) {
@@ -404,15 +326,46 @@ describePg('the HTTP API', () => {
     const raw = await server.app.handle(
       new Request('http://somememos.test/api/brains/strict/sync', {
         method: 'POST',
-        headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+        headers: {
+          authorization: `Bearer ${TOKEN}`,
+          'x-somememos-protocol': '2',
+          'content-type': 'application/json',
+        },
         body: '{"since": 0,',
       }),
     );
     expect(raw.status).toBe(400);
+    // Results are per op: a rejected or stale op refuses nothing else, and stores nothing.
+    const mixed = await server.request(
+      'POST',
+      '/api/brains/strict/sync',
+      req({
+        ops: [
+          name({ parent: 'f_0000000000000077' }),
+          write,
+          { seq: 3, op: 'write', id: ok.id, baseHash: hash, text: 'x' },
+          { seq: 4, op: 'delete', id: ok.id, baseHash: hash },
+        ],
+      }),
+    );
+    expect(mixed.status).toBe(200);
+    expect(
+      mixed.body.results.map((r: { status: string; reason?: string }) => [r.status, r.reason]),
+    ).toEqual([
+      ['rejected', 'invalid'],
+      ['rejected', 'depends-on-rejected'],
+      ['conflict', undefined],
+      ['rejected', 'depends-on-rejected'],
+    ]);
+    expect(mixed.body.results[2]).toMatchObject({ currentHash: ok.hash, currentText: '# Ok\n' });
     const plain = await server.app.handle(
       new Request('http://somememos.test/api/brains/strict/sync', {
         method: 'POST',
-        headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'text/plain' },
+        headers: {
+          authorization: `Bearer ${TOKEN}`,
+          'x-somememos-protocol': '2',
+          'content-type': 'text/plain',
+        },
         body: '{}',
       }),
     );
@@ -475,10 +428,19 @@ describePg('the HTTP API', () => {
       const okHash = (await server.request('GET', `${b}/notes/memos/ok.md?record=false`)).body.hash;
       const hash = '0'.repeat(64);
       const now = server.now();
+      const okId = (await server.request('GET', `${b}/notes/memos/ok.md?record=false`)).body.id;
+      const names0 = (await server.request('GET', `${b}/names?since=0`)).body.names;
+      const memosId = names0.find((n: { record: { name: string } }) => n.record.name === 'memos')
+        .record.id as string;
+      const nid = 'n_00000000000000a1';
       const write = { op: 'write', path: 'memos/new.md', text: '# New\n', baseHash: null };
-      const edit = { id: 'e1', ...write };
-      const event = { id: 'v1', kind: 'read', item: 'memos/ok.md', time: now, client: 'c' };
-      const change = { id: 'c1', time: now, client: 'c', message: null, op: null, paths: [] };
+      const batch = (ops: unknown[], extra: object = {}) => ({ asOf: 0, ops, ...extra });
+      const record = { op: 'create', id: nid, object: 'note', parent: memosId, name: 'new' };
+      const nameOp = { seq: 1, op: 'name', id: 'entry-1', time: now, record };
+      const writeOp = { seq: 2, op: 'write', id: nid, baseHash: null, text: '# New\n' };
+      const deleteOp = { seq: 3, op: 'delete', id: okId, baseHash: okHash };
+      const event = { id: 'v1', kind: 'read', item: okId, time: now, client: 'c' };
+      const change = { id: 'c1', time: now, client: 'c', message: null, op: null, notes: [] };
       const sync = (extra: object) => ({ since: 0, ...extra });
       const big = 'x'.repeat(2 * 1024 * 1024 + 1);
       const deep = (n: number) => `${'['.repeat(n)}${']'.repeat(n)}`;
@@ -588,87 +550,132 @@ describePg('the HTTP API', () => {
         ['GET', `${b}/blog/address`, undefined, 400, 'invalid-path'],
         ['GET', `${b}/blog/address?path=..%2Fx.md`, undefined, 400, 'invalid-path'],
 
-        // POST …/changes
+        // POST …/changes (visible text read back at asOf)
         ['POST', `${b}/changes`, 'x', 400, 'invalid-request'],
         ['POST', `${b}/changes`, {}, 400, 'invalid-request'],
-        ['POST', `${b}/changes`, { ops: [] }, 400, 'invalid-request'],
-        ['POST', `${b}/changes`, { ops: {} }, 400, 'invalid-request'],
-        ['POST', `${b}/changes`, { ops: [write], x: 1 }, 400, 'invalid-request'],
+        ['POST', `${b}/changes`, batch([]), 400, 'invalid-request'],
+        ['POST', `${b}/changes`, { asOf: 0, ops: {} }, 400, 'invalid-request'],
+        ['POST', `${b}/changes`, { ops: [write] }, 400, 'invalid-request'],
+        ['POST', `${b}/changes`, batch([write], { asOf: -1 }), 400, 'invalid-request'],
+        ['POST', `${b}/changes`, batch([write], { asOf: '0' }), 400, 'invalid-request'],
+        ['POST', `${b}/changes`, batch([write], { asOf: 1_000_000 }), 400, 'invalid-argument'],
+        ['POST', `${b}/changes`, batch([write], { x: 1 }), 400, 'invalid-request'],
         [
           'POST',
           `${b}/changes`,
-          raw(`{"ops":[${JSON.stringify(write)}],"__proto__":{}}`),
+          raw(`{"asOf":0,"ops":[${JSON.stringify(write)}],"__proto__":{}}`),
           400,
           'invalid-request',
         ],
-        ['POST', `${b}/changes`, { message: 5, ops: [write] }, 400, 'invalid-request'],
+        ['POST', `${b}/changes`, batch([write], { message: 5 }), 400, 'invalid-request'],
         [
           'POST',
           `${b}/changes`,
-          { message: 'x'.repeat(20_001), ops: [write] },
+          batch([write], { message: 'x'.repeat(20_001) }),
           400,
           'invalid-request',
         ],
-        ['POST', `${b}/changes`, { ops: Array(1001).fill(0) }, 413, 'too-large'],
-        ['POST', `${b}/changes`, { ops: [5] }, 400, 'invalid-request'],
-        ['POST', `${b}/changes`, { ops: [[write]] }, 400, 'invalid-request'],
-        ['POST', `${b}/changes`, { ops: [{ ...write, op: 'frob' }] }, 400, 'invalid-request'],
-        ['POST', `${b}/changes`, { ops: [{ ...write, text: undefined }] }, 400, 'invalid-request'],
-        ['POST', `${b}/changes`, { ops: [{ ...write, text: 5 }] }, 400, 'invalid-request'],
-        ['POST', `${b}/changes`, { ops: [{ ...write, text: big }] }, 413, 'too-large'],
-        ['POST', `${b}/changes`, { ops: [{ ...write, to: 'memos/b.md' }] }, 400, 'invalid-request'],
-        ['POST', `${b}/changes`, { ops: [{ ...write, baseHash: 'abc' }] }, 400, 'invalid-request'],
+        ['POST', `${b}/changes`, batch(Array(1001).fill(0)), 413, 'too-large'],
+        ['POST', `${b}/changes`, batch([5]), 400, 'invalid-request'],
+        ['POST', `${b}/changes`, batch([[write]]), 400, 'invalid-request'],
+        ['POST', `${b}/changes`, batch([{ ...write, op: 'frob' }]), 400, 'invalid-request'],
+        ['POST', `${b}/changes`, batch([{ ...write, op: 'rename' }]), 400, 'invalid-request'],
+        ['POST', `${b}/changes`, batch([{ ...write, text: undefined }]), 400, 'invalid-request'],
+        ['POST', `${b}/changes`, batch([{ ...write, text: 5 }]), 400, 'invalid-request'],
+        ['POST', `${b}/changes`, batch([{ ...write, text: big }]), 413, 'too-large'],
+        ['POST', `${b}/changes`, batch([{ ...write, to: 'memos/b.md' }]), 400, 'invalid-request'],
+        ['POST', `${b}/changes`, batch([{ ...write, baseHash: 'abc' }]), 400, 'invalid-request'],
         [
           'POST',
           `${b}/changes`,
-          { ops: [{ ...write, baseHash: undefined }] },
+          batch([{ ...write, baseHash: undefined }]),
           400,
           'invalid-request',
         ],
-        ['POST', `${b}/changes`, { ops: [{ ...write, extra: 1 }] }, 400, 'invalid-request'],
-        ['POST', `${b}/changes`, { ops: [{ ...write, path: '../x.md' }] }, 400, 'invalid-path'],
-        ['POST', `${b}/changes`, { ops: [{ ...write, path: 5 }] }, 400, 'invalid-path'],
-        ['POST', `${b}/changes`, { ops: [{ ...write, path: undefined }] }, 400, 'invalid-path'],
-        ['POST', `${b}/changes`, { ops: [write, write] }, 400, 'invalid-request'],
+        ['POST', `${b}/changes`, batch([{ ...write, extra: 1 }]), 400, 'invalid-request'],
+        ['POST', `${b}/changes`, batch([{ ...write, path: '../x.md' }]), 400, 'invalid-path'],
+        ['POST', `${b}/changes`, batch([{ ...write, path: 5 }]), 400, 'invalid-path'],
+        ['POST', `${b}/changes`, batch([{ ...write, path: undefined }]), 400, 'invalid-request'],
+        ['POST', `${b}/changes`, batch([{ ...write, id: okId }]), 400, 'invalid-request'],
         [
           'POST',
           `${b}/changes`,
-          { ops: [{ op: 'delete', path: 'memos/ok.md', baseHash: null }] },
+          batch([{ ...write, path: undefined, id: 'memos/ok.md' }]),
           400,
           'invalid-request',
         ],
+        ['POST', `${b}/changes`, batch([write, write]), 400, 'invalid-request'],
         [
           'POST',
           `${b}/changes`,
-          { ops: [{ op: 'delete', path: 'memos/ok.md', baseHash: hash, text: '' }] },
-          400,
-          'invalid-request',
-        ],
-        [
-          'POST',
-          `${b}/changes`,
-          { ops: [{ op: 'delete', path: 'memos/ok.md', baseHash: hash, to: 'memos/b.md' }] },
+          batch([{ op: 'delete', id: okId, baseHash: null }]),
           400,
           'invalid-request',
         ],
         [
           'POST',
           `${b}/changes`,
-          { ops: [{ op: 'rename', path: 'memos/ok.md', baseHash: hash }] },
+          batch([{ op: 'delete', path: 'memos/ok.md', baseHash: hash }]),
+          400,
+          'invalid-request',
+        ],
+        [
+          'POST',
+          `${b}/changes`,
+          batch([{ op: 'delete', id: okId, baseHash: hash, text: '' }]),
+          400,
+          'invalid-request',
+        ],
+        ['POST', `${b}/changes`, batch([{ op: 'move', id: okId }]), 400, 'invalid-request'],
+        [
+          'POST',
+          `${b}/changes`,
+          batch([{ op: 'move', id: okId, to: '../x.md' }]),
           400,
           'invalid-path',
         ],
         [
           'POST',
           `${b}/changes`,
-          { ops: [{ op: 'rename', path: 'memos/ok.md', to: 'memos/ok.md', baseHash: hash }] },
+          batch([{ op: 'move', id: memosId, to: 'a/.b' }]),
+          400,
+          'invalid-path',
+        ],
+        [
+          'POST',
+          `${b}/changes`,
+          batch([{ op: 'move', path: 'memos/ok.md', to: 'memos/b.md' }]),
           400,
           'invalid-request',
         ],
-        ['POST', `${b}/changes`, { ops: [{ ...write, path: 'private/x.md' }] }, 403, 'excluded'],
-        ['POST', `${b}/changes`, { ops: [{ ...write, path: 'elsewhere/x.md' }] }, 404, 'not-found'],
+        [
+          'POST',
+          `${b}/changes`,
+          batch([
+            { op: 'delete', id: okId, baseHash: okHash },
+            { op: 'move', id: okId, to: 'memos/b.md' },
+          ]),
+          400,
+          'invalid-request',
+        ],
+        ['POST', `${b}/changes`, batch([{ ...write, path: 'private/x.md' }]), 403, 'excluded'],
+        ['POST', `${b}/changes`, batch([{ ...write, path: 'elsewhere/x.md' }]), 404, 'not-found'],
+        [
+          'POST',
+          `${b}/changes`,
+          batch([{ op: 'move', id: okId, to: 'private/x.md' }], { asOf: before }),
+          403,
+          'excluded',
+        ],
+        [
+          'POST',
+          `${b}/changes`,
+          batch([{ op: 'write', id: okId, text: 'x', baseHash: hash }]),
+          409,
+          'conflict',
+        ],
 
-        // POST …/sync
+        // POST …/sync (protocol 2: ops by id, stored form)
         ['POST', `${b}/sync`, 'x', 400, 'invalid-request'],
         ['POST', `${b}/sync`, [], 400, 'invalid-request'],
         ['POST', `${b}/sync`, {}, 400, 'invalid-request'],
@@ -682,236 +689,118 @@ describePg('the HTTP API', () => {
         ['POST', `${b}/sync`, sync({ client: 'x'.repeat(101) }), 400, 'invalid-request'],
         ['POST', `${b}/sync`, sync({ configRevision: -1 }), 400, 'invalid-request'],
         ['POST', `${b}/sync`, sync({ configRevision: '1' }), 400, 'invalid-request'],
+        ['POST', `${b}/sync`, sync({ config: { roles: {} } }), 400, 'invalid-request'],
+        ['POST', `${b}/sync`, sync({ edits: [] }), 400, 'invalid-request'],
         ['POST', `${b}/sync`, sync({ events: {} }), 400, 'invalid-request'],
-        ['POST', `${b}/sync`, sync({ edits: 'x' }), 400, 'invalid-request'],
+        ['POST', `${b}/sync`, sync({ ops: 'x' }), 400, 'invalid-request'],
         ['POST', `${b}/sync`, sync({ changes: null }), 400, 'invalid-request'],
         ['POST', `${b}/sync`, sync({ events: Array(20_001).fill(0) }), 400, 'too-large'],
         ['POST', `${b}/sync`, sync({ changes: Array(5001).fill(0) }), 400, 'too-large'],
-        ['POST', `${b}/sync`, sync({ edits: Array(1001).fill(0) }), 400, 'too-large'],
-        ['POST', `${b}/sync`, raw('{"since":0,"__proto__":{"edits":[]}}'), 400, 'invalid-request'],
-        ['POST', `${b}/sync`, raw(`{"since":0,"edits":[${deep(10_000)}]}`), 400, 'invalid-request'],
-        ['POST', `${b}/sync`, sync({ edits: [5] }), 400, 'invalid-request'],
-        ['POST', `${b}/sync`, sync({ edits: [[]] }), 400, 'invalid-request'],
+        ['POST', `${b}/sync`, sync({ ops: Array(2001).fill(0) }), 400, 'too-large'],
+        ['POST', `${b}/sync`, raw('{"since":0,"__proto__":{"ops":[]}}'), 400, 'invalid-request'],
+        ['POST', `${b}/sync`, raw(`{"since":0,"ops":[${deep(10_000)}]}`), 400, 'invalid-request'],
+        ['POST', `${b}/sync`, sync({ ops: [5] }), 400, 'invalid-request'],
+        ['POST', `${b}/sync`, sync({ ops: [[]] }), 400, 'invalid-request'],
         ['POST', `${b}/sync`, sync({ events: [[]] }), 400, 'invalid-request'],
         ['POST', `${b}/sync`, sync({ changes: [[]] }), 400, 'invalid-request'],
+        ['POST', `${b}/sync`, sync({ ops: [{ ...nameOp, seq: 0 }] }), 400, 'invalid-request'],
+        ['POST', `${b}/sync`, sync({ ops: [{ ...nameOp, seq: 1.5 }] }), 400, 'invalid-request'],
+        ['POST', `${b}/sync`, sync({ ops: [writeOp, nameOp] }), 400, 'invalid-request'],
         [
           'POST',
           `${b}/sync`,
-          sync({ changes: [{ ...change, paths: [[]] }] }),
-          400,
-          'invalid-event',
-        ],
-        ['POST', `${b}/sync`, sync({ edits: [{ ...edit, id: '' }] }), 400, 'invalid-request'],
-        [
-          'POST',
-          `${b}/sync`,
-          sync({ edits: [{ ...edit, id: 'x'.repeat(129) }] }),
+          sync({ ops: [nameOp, { ...writeOp, seq: 1 }] }),
           400,
           'invalid-request',
         ],
-        ['POST', `${b}/sync`, sync({ edits: [{ ...edit, id: 5 }] }), 400, 'invalid-request'],
-        ['POST', `${b}/sync`, sync({ edits: [{ ...edit, op: 'frob' }] }), 400, 'invalid-request'],
+        ['POST', `${b}/sync`, sync({ ops: [{ ...nameOp, op: 'frob' }] }), 400, 'invalid-request'],
+        ['POST', `${b}/sync`, sync({ ops: [{ ...nameOp, extra: 1 }] }), 400, 'invalid-request'],
+        ['POST', `${b}/sync`, sync({ ops: [{ ...nameOp, id: '' }] }), 400, 'invalid-request'],
         [
           'POST',
           `${b}/sync`,
-          sync({ edits: [{ ...edit, op: undefined }] }),
+          sync({ ops: [{ ...nameOp, id: 'x'.repeat(201) }] }),
           400,
           'invalid-request',
         ],
-        ['POST', `${b}/sync`, sync({ edits: [{ ...edit, extra: 1 }] }), 400, 'invalid-request'],
+        ['POST', `${b}/sync`, sync({ ops: [{ ...nameOp, time: 1.5 }] }), 400, 'invalid-request'],
         [
           'POST',
           `${b}/sync`,
-          raw(
-            `{"since":0,"edits":[{"id":"e1","op":"write","path":"memos/n.md","baseHash":null,"text":"","constructor":1}]}`,
-          ),
-          400,
-          'invalid-request',
-        ],
-        ['POST', `${b}/sync`, sync({ edits: [{ ...edit, path: undefined }] }), 400, 'invalid-path'],
-        ['POST', `${b}/sync`, sync({ edits: [{ ...edit, path: 5 }] }), 400, 'invalid-path'],
-        ['POST', `${b}/sync`, sync({ edits: [{ ...edit, path: '' }] }), 400, 'invalid-path'],
-        [
-          'POST',
-          `${b}/sync`,
-          sync({ edits: [{ ...edit, path: 'memos/a\u0000.md' }] }),
-          400,
-          'invalid-path',
+          sync({ ops: [{ ...nameOp, time: now + 10_000 }] }),
+          422,
+          'future-event',
         ],
         [
           'POST',
           `${b}/sync`,
-          sync({ edits: [{ ...edit, path: 'memos/a\\b.md' }] }),
-          400,
-          'invalid-path',
-        ],
-        [
-          'POST',
-          `${b}/sync`,
-          sync({ edits: [{ ...edit, path: 'memos/é.md' }] }),
-          400,
-          'invalid-path',
-        ],
-        [
-          'POST',
-          `${b}/sync`,
-          sync({ edits: [{ ...edit, path: `memos/${'x'.repeat(256)}.md` }] }),
-          400,
-          'invalid-path',
-        ],
-        [
-          'POST',
-          `${b}/sync`,
-          sync({ edits: [{ ...edit, path: `memos/${'abcdefgh/'.repeat(120)}x.md` }] }),
-          400,
-          'invalid-path',
-        ],
-        [
-          'POST',
-          `${b}/sync`,
-          sync({ edits: [{ ...edit, path: 'memos//x.md' }] }),
-          400,
-          'invalid-path',
-        ],
-        [
-          'POST',
-          `${b}/sync`,
-          sync({ edits: [{ ...edit, path: 'memos/./x.md' }] }),
-          400,
-          'invalid-path',
-        ],
-        [
-          'POST',
-          `${b}/sync`,
-          sync({ edits: [{ ...edit, path: 'memos/.hidden.md' }] }),
-          400,
-          'invalid-path',
-        ],
-        [
-          'POST',
-          `${b}/sync`,
-          sync({ edits: [{ ...edit, baseHash: undefined }] }),
+          sync({ ops: [{ ...nameOp, record: { ...record, op: 'merge', into: okId } }] }),
           400,
           'invalid-request',
         ],
         [
           'POST',
           `${b}/sync`,
-          sync({ edits: [{ ...edit, baseHash: 'A'.repeat(64) }] }),
+          sync({ ops: [{ ...nameOp, record: { ...record, id: 'memos/new.md' } }] }),
           400,
           'invalid-request',
         ],
         [
           'POST',
           `${b}/sync`,
-          sync({ edits: [{ ...edit, text: undefined }] }),
-          400,
-          'invalid-request',
-        ],
-        ['POST', `${b}/sync`, sync({ edits: [{ ...edit, text: 5 }] }), 400, 'invalid-request'],
-        ['POST', `${b}/sync`, sync({ edits: [{ ...edit, text: big }] }), 413, 'too-large'],
-        [
-          'POST',
-          `${b}/sync`,
-          sync({ edits: [{ ...edit, to: 'memos/b.md' }] }),
+          sync({ ops: [{ ...nameOp, record: { ...record, parent: okId } }] }),
           400,
           'invalid-request',
         ],
         [
           'POST',
           `${b}/sync`,
-          sync({
-            edits: [{ id: 'd', op: 'delete', path: 'memos/ok.md', baseHash: okHash, text: '' }],
-          }),
+          sync({ ops: [{ ...nameOp, record: { ...record, name: 'a/b' } }] }),
           400,
           'invalid-request',
         ],
         [
           'POST',
           `${b}/sync`,
-          sync({
-            edits: [
-              { id: 'd', op: 'delete', path: 'memos/ok.md', baseHash: okHash, to: 'memos/b.md' },
-            ],
-          }),
+          sync({ ops: [{ ...nameOp, record: { ...record, extra: 1 } }] }),
           400,
           'invalid-request',
         ],
         [
           'POST',
           `${b}/sync`,
-          sync({ edits: [{ id: 'r', op: 'rename', path: 'memos/ok.md', baseHash: okHash }] }),
-          400,
-          'invalid-path',
-        ],
-        [
-          'POST',
-          `${b}/sync`,
-          sync({
-            edits: [
-              { id: 'r', op: 'rename', path: 'memos/ok.md', to: 'memos/b.md', baseHash: null },
-            ],
-          }),
+          sync({ ops: [{ ...writeOp, id: 'memos/new.md' }] }),
           400,
           'invalid-request',
         ],
         [
           'POST',
           `${b}/sync`,
-          sync({
-            edits: [
-              {
-                id: 'r',
-                op: 'rename',
-                path: 'memos/ok.md',
-                to: 'memos/b.md',
-                baseHash: okHash,
-                text: '',
-              },
-            ],
-          }),
+          sync({ ops: [{ ...writeOp, baseHash: 'A'.repeat(64) }] }),
           400,
           'invalid-request',
         ],
         [
           'POST',
           `${b}/sync`,
-          sync({
-            edits: [
-              { id: 'r', op: 'rename', path: 'memos/ok.md', to: 'private/b.md', baseHash: okHash },
-            ],
-          }),
-          403,
-          'excluded',
-        ],
-        [
-          'POST',
-          `${b}/sync`,
-          sync({
-            edits: [
-              { id: 'r', op: 'rename', path: 'memos/ok.md', to: 'memos/new.md', baseHash: okHash },
-              edit,
-            ],
-          }),
+          sync({ ops: [{ ...writeOp, baseHash: undefined }] }),
           400,
           'invalid-request',
         ],
+        ['POST', `${b}/sync`, sync({ ops: [{ ...writeOp, text: 5 }] }), 400, 'invalid-request'],
+        ['POST', `${b}/sync`, sync({ ops: [{ ...writeOp, text: big }] }), 413, 'too-large'],
+        ['POST', `${b}/sync`, sync({ ops: [{ ...writeOp, path: 'x' }] }), 400, 'invalid-request'],
+        [
+          'POST',
+          `${b}/sync`,
+          sync({ ops: [{ ...deleteOp, baseHash: null }] }),
+          400,
+          'invalid-request',
+        ],
+        ['POST', `${b}/sync`, sync({ ops: [{ ...deleteOp, text: '' }] }), 400, 'invalid-request'],
         ['POST', `${b}/sync`, sync({ events: [5] }), 400, 'invalid-request'],
         ['POST', `${b}/sync`, sync({ events: [{ ...event, extra: 1 }] }), 400, 'invalid-request'],
-        [
-          'POST',
-          `${b}/sync`,
-          sync({ events: [{ ...event, to: 'memos/b.md' }] }),
-          400,
-          'invalid-request',
-        ],
-        [
-          'POST',
-          `${b}/sync`,
-          raw(`{"since":0,"events":[${JSON.stringify(event).slice(0, -1)},"__proto__":{}}]}`),
-          400,
-          'invalid-request',
-        ],
+        ['POST', `${b}/sync`, sync({ events: [{ ...event, to: okId }] }), 400, 'invalid-request'],
         [
           'POST',
           `${b}/sync`,
@@ -933,13 +822,7 @@ describePg('the HTTP API', () => {
           400,
           'invalid-event',
         ],
-        [
-          'POST',
-          `${b}/sync`,
-          sync({ events: [{ ...event, kind: 'rename', to: 'memos/ok.md' }] }),
-          400,
-          'invalid-event',
-        ],
+        ['POST', `${b}/sync`, sync({ events: [{ ...event, kind: 'name' }] }), 400, 'invalid-event'],
         ['POST', `${b}/sync`, sync({ events: [{ ...event, id: '' }] }), 400, 'invalid-event'],
         [
           'POST',
@@ -964,6 +847,13 @@ describePg('the HTTP API', () => {
           'invalid-event',
         ],
         ['POST', `${b}/sync`, sync({ events: [{ ...event, item: '' }] }), 400, 'invalid-event'],
+        [
+          'POST',
+          `${b}/sync`,
+          sync({ events: [{ ...event, item: 'memos/ok.md' }] }),
+          400,
+          'invalid-event',
+        ],
         ['POST', `${b}/sync`, sync({ events: [{ ...event, client: 5 }] }), 400, 'invalid-event'],
         [
           'POST',
@@ -972,22 +862,15 @@ describePg('the HTTP API', () => {
           422,
           'future-event',
         ],
-        [
-          'POST',
-          `${b}/sync`,
-          sync({ events: [{ ...event, item: 'private/x.md' }] }),
-          403,
-          'excluded',
-        ],
-        [
-          'POST',
-          `${b}/sync`,
-          sync({ events: [{ ...event, kind: 'rename', to: 'private/x.md' }] }),
-          403,
-          'excluded',
-        ],
         ['POST', `${b}/sync`, sync({ changes: [5] }), 400, 'invalid-request'],
         ['POST', `${b}/sync`, sync({ changes: [{ ...change, extra: 1 }] }), 400, 'invalid-request'],
+        [
+          'POST',
+          `${b}/sync`,
+          sync({ changes: [{ ...change, paths: [] }] }),
+          400,
+          'invalid-request',
+        ],
         [
           'POST',
           `${b}/sync`,
@@ -1001,15 +884,22 @@ describePg('the HTTP API', () => {
         [
           'POST',
           `${b}/sync`,
-          sync({ changes: [{ ...change, paths: 'memos/ok.md' }] }),
+          sync({ changes: [{ ...change, notes: okId }] }),
           400,
           'invalid-event',
         ],
-        ['POST', `${b}/sync`, sync({ changes: [{ ...change, paths: [5] }] }), 400, 'invalid-event'],
+        ['POST', `${b}/sync`, sync({ changes: [{ ...change, notes: [5] }] }), 400, 'invalid-event'],
         [
           'POST',
           `${b}/sync`,
-          sync({ changes: [{ ...change, paths: [''] }] }),
+          sync({ changes: [{ ...change, notes: ['memos/ok.md'] }] }),
+          400,
+          'invalid-event',
+        ],
+        [
+          'POST',
+          `${b}/sync`,
+          sync({ changes: [{ ...change, conflictOf: 'memos/ok.md' }] }),
           400,
           'invalid-event',
         ],
@@ -1029,14 +919,31 @@ describePg('the HTTP API', () => {
           422,
           'future-event',
         ],
-        [
-          'POST',
-          `${b}/sync`,
-          sync({ changes: [{ ...change, paths: ['private/x.md'] }] }),
-          403,
-          'excluded',
-        ],
         ['POST', `${b}/sync`, sync({ configRevision: 99 }), 409, 'config-changed'],
+        ['POST', `${b}/sync`, { since: 999_999 }, 409, 'since-ahead'],
+
+        // GET …/names, links, folders
+        ['GET', `${b}/names?since=x`, undefined, 400, 'invalid-argument'],
+        ['GET', `${b}/names?since=-1`, undefined, 400, 'invalid-argument'],
+        ['GET', `${b}/names?since=1.5`, undefined, 400, 'invalid-argument'],
+        ['GET', `${b}/names?since=999999`, undefined, 409, 'since-ahead'],
+        ['GET', `${b}/links?broken=maybe`, undefined, 400, 'invalid-argument'],
+        ['POST', `${b}/links`, 'x', 400, 'invalid-request'],
+        ['POST', `${b}/links`, {}, 400, 'invalid-argument'],
+        ['POST', `${b}/links`, { note: okId, path: '../x.md' }, 400, 'invalid-path'],
+        ['POST', `${b}/links`, { note: okId, path: 'memos/x.md', x: 1 }, 400, 'invalid-request'],
+        ['POST', `${b}/links`, { note: 'memos/gone.md', path: 'memos/x.md' }, 404, 'not-found'],
+        ['POST', `${b}/links`, { note: okId, path: 'private/x.md' }, 403, 'excluded'],
+        ['POST', `${b}/links`, { note: okId, path: 'memos/ok.md' }, 409, 'exists'],
+        ['POST', `${b}/links/retarget`, {}, 400, 'invalid-argument'],
+        ['POST', `${b}/links/retarget`, { link: 'memos/none.md', note: okId }, 404, 'not-found'],
+        ['POST', `${b}/links/delete`, { link: 5 }, 400, 'invalid-argument'],
+        ['POST', `${b}/links/delete`, { link: 'memos/none.md' }, 404, 'not-found'],
+        ['GET', `${b}/links/frob`, undefined, 404, 'not-found'],
+        ['POST', `${b}/folders`, {}, 405, 'method-not-allowed'],
+        ['POST', `${b}/folders/delete`, {}, 400, 'invalid-argument'],
+        ['POST', `${b}/folders/delete`, { folder: 'memos' }, 409, 'not-empty'],
+        ['POST', `${b}/folders/delete`, { folder: 'nowhere' }, 404, 'not-found'],
 
         // Notes: path parameters, query strings and bodies
         ['GET', `${b}/notes/memos%2F..%2Fx.md`, undefined, 400, 'invalid-path'],
@@ -1062,6 +969,11 @@ describePg('the HTTP API', () => {
         ],
         ['PUT', `${b}/notes/memos/ok.md`, { text: big }, 413, 'too-large'],
         ['PUT', `${b}/notes/memos/ok.md`, { text: 'x', baseHash: hash }, 409, 'conflict'],
+        ['PUT', `${b}/notes/memos/ok.md`, { text: 'x', asOf: -1 }, 400, 'invalid-argument'],
+        ['PUT', `${b}/notes/memos/ok.md`, { text: 'x', asOf: 1_000_000 }, 400, 'invalid-argument'],
+        ['GET', `${b}/notes/n_0000000000000009`, undefined, 404, 'not-found'],
+        ['GET', `${b}/notes/n_0000000000000009/history`, undefined, 404, 'not-found'],
+        ['GET', `${b}/notes/memos/gone.md/history`, undefined, 404, 'not-found'],
         ['PUT', `${b}/notes/private/x.md`, { text: 'x' }, 403, 'excluded'],
         ['PUT', `${b}/notes/sources/s.md`, 'x', 400, 'invalid-request'],
         ['DELETE', `${b}/notes/memos/gone.md`, undefined, 404, 'not-found'],
@@ -1095,28 +1007,50 @@ describePg('the HTTP API', () => {
         ],
         ['POST', `${b}/notes/memos/ok.md/restore`, { commit: '0'.repeat(40) }, 404, 'not-found'],
 
-        // Rename, search, list, log, diary
-        ['POST', `${b}/rename`, 'x', 400, 'invalid-request'],
-        ['POST', `${b}/rename`, {}, 400, 'invalid-path'],
-        ['POST', `${b}/rename`, { from: '../x.md', to: 'memos/b.md' }, 400, 'invalid-path'],
-        ['POST', `${b}/rename`, { from: 'memos/ok.md' }, 400, 'invalid-path'],
-        ['POST', `${b}/rename`, { from: 'memos/ok.md', to: 5 }, 400, 'invalid-path'],
+        // Move, search, list, log, diary
+        ['POST', `${b}/move`, 'x', 400, 'invalid-request'],
+        ['POST', `${b}/move`, {}, 400, 'invalid-argument'],
+        ['POST', `${b}/move`, { from: '../x.md', to: 'memos/b.md' }, 400, 'invalid-path'],
+        ['POST', `${b}/move`, { from: 'memos/ok.md' }, 400, 'invalid-argument'],
+        ['POST', `${b}/move`, { from: 'memos/ok.md', to: 5 }, 400, 'invalid-argument'],
         [
           'POST',
-          `${b}/rename`,
+          `${b}/move`,
+          { from: 'memos/ok.md', to: 'memos/b.md', x: 1 },
+          400,
+          'invalid-request',
+        ],
+        [
+          'POST',
+          `${b}/move`,
           { from: 'memos/ok.md', to: 'memos/b.md', message: 5 },
           400,
           'invalid-argument',
         ],
-        ['POST', `${b}/rename`, { from: 'memos/ok.md', to: 'private/b.md' }, 403, 'excluded'],
-        ['POST', `${b}/rename`, { from: 'memos/gone.md', to: 'memos/b.md' }, 404, 'not-found'],
+        [
+          'POST',
+          `${b}/move`,
+          { from: 'memos/ok.md', to: 'memos/b.md', asOf: -1 },
+          400,
+          'invalid-argument',
+        ],
+        [
+          'POST',
+          `${b}/move`,
+          { from: 'memos/ok.md', to: 'memos/b.md', asOf: 1_000_000 },
+          400,
+          'invalid-argument',
+        ],
+        ['POST', `${b}/move`, { from: 'memos/ok.md', to: 'private/b.md' }, 403, 'excluded'],
+        ['POST', `${b}/move`, { from: 'memos/gone.md', to: 'memos/b.md' }, 404, 'not-found'],
+        ['POST', `${b}/move`, { from: 'memos', to: 'memos/inner' }, 409, 'cycle'],
         ['GET', `${b}/search?q=x&mode=frob`, undefined, 400, 'invalid-argument'],
         ['GET', `${b}/search?q=x&limit=abc`, undefined, 400, 'invalid-argument'],
         ['GET', `${b}/search?q=x&limit=1.5`, undefined, 400, 'invalid-argument'],
         ['GET', `${b}/search?q=x&limit=${2 ** 53}`, undefined, 400, 'invalid-argument'],
         ['GET', `${b}/list?mode=frob`, undefined, 400, 'invalid-argument'],
         ['GET', `${b}/list?limit=x`, undefined, 400, 'invalid-argument'],
-        ['GET', `${b}/log?path=..%2Fx.md`, undefined, 400, 'invalid-path'],
+        ['GET', `${b}/log?note=..%2Fx.md`, undefined, 400, 'invalid-path'],
         ['GET', `${b}/log?since=x`, undefined, 400, 'invalid-argument'],
         ['GET', `${b}/log?until=1.5`, undefined, 400, 'invalid-argument'],
         ['GET', `${b}/log?limit=x`, undefined, 400, 'invalid-argument'],
@@ -1138,7 +1072,11 @@ describePg('the HTTP API', () => {
           const r = await server.app.handle(
             new Request(`http://somememos.test${path}`, {
               method,
-              headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+              headers: {
+                authorization: `Bearer ${TOKEN}`,
+                'x-somememos-protocol': '2',
+                'content-type': 'application/json',
+              },
               body: (body as { raw: string }).raw,
             }),
           );
@@ -1160,7 +1098,7 @@ describePg('the HTTP API', () => {
         expect(text, `${method} ${path}`).not.toMatch(/private\/[a-z]/);
         expect(text, `${method} ${path}`).not.toContain(TOKEN);
       }
-      expect(failures).toEqual([]);
+      expect(failures.join('\n')).toBe('');
 
       for (const [text, type, status, code] of [
         ['{"since":0,', 'application/json', 400, 'invalid-json'],
@@ -1170,7 +1108,11 @@ describePg('the HTTP API', () => {
         const r = await server.app.handle(
           new Request(`http://somememos.test${b}/sync`, {
             method: 'POST',
-            headers: { authorization: `Bearer ${TOKEN}`, 'content-type': type },
+            headers: {
+              authorization: `Bearer ${TOKEN}`,
+              'x-somememos-protocol': '2',
+              'content-type': type,
+            },
             body: text,
           }),
         );
@@ -1198,7 +1140,7 @@ describePg('the HTTP API', () => {
         ['GET', `${b}/list?mode=all&limit=1`, undefined, 200],
         [
           'GET',
-          `${b}/log?path=memos%2Fok.md&since=0&until=${now}&limit=5&all=1&op=update&q=x`,
+          `${b}/log?note=memos%2Fok.md&since=0&until=${now}&limit=5&all=1&op=update&q=x`,
           undefined,
           200,
         ],
@@ -1227,7 +1169,7 @@ describePg('the HTTP API', () => {
         ],
         ['POST', `${b}/sync`, { since: 0 }, 200],
         ['POST', `${b}/sync`, { since: -0, client: 'a.b:c-d_E9', configRevision: 1 }, 200],
-        ['POST', `${b}/sync`, sync({ events: [], changes: [], edits: [] }), 200],
+        ['POST', `${b}/sync`, sync({ events: [], changes: [], ops: [] }), 200],
         ['POST', `${b}/sync`, sync({ changes: [{ id: 'c2', time: now, client: 'c' }] }), 200],
         [
           'POST',
@@ -1237,7 +1179,28 @@ describePg('the HTTP API', () => {
         ],
         ['POST', `${b}/sync`, sync({ events: [{ ...event, id: 'v2', time: now + 300 }] }), 200],
         ['POST', `${b}/sync`, sync({ events: [{ ...event, id: 'x'.repeat(200), time: -1 }] }), 200],
-        ['POST', `${b}/sync`, sync({ edits: [{ ...edit, path: 'memos/café.md', text: '' }] }), 200],
+        [
+          'POST',
+          `${b}/sync`,
+          sync({
+            ops: [
+              { ...nameOp, record: { ...record, name: 'café' } },
+              { ...writeOp, text: '' },
+            ],
+          }),
+          200,
+        ],
+        ['GET', `${b}/names?since=0`, undefined, 200],
+        ['GET', `${b}/names`, undefined, 200],
+        ['GET', `${b}/links`, undefined, 200],
+        ['GET', `${b}/links?broken=true`, undefined, 200],
+        ['GET', `${b}/folders`, undefined, 200],
+        ['GET', `${b}/notes/${okId}?record=false`, undefined, 200],
+        ['GET', `${b}/notes/${okId}/history`, undefined, 200],
+        ['POST', `${b}/links`, { note: okId, path: 'memos/OK again.md', message: null }, 200],
+        ['POST', `${b}/move`, { from: 'memos/OK again.md', to: 'memos/sub/again.md' }, 200],
+        ['POST', `${b}/links/delete`, { link: 'memos/sub/again.md' }, 200],
+        ['POST', `${b}/folders/delete`, { folder: 'memos/sub' }, 200],
         [
           'PUT',
           `${b}/notes/memos/edge.md`,
@@ -1248,7 +1211,7 @@ describePg('the HTTP API', () => {
         [
           'POST',
           `${b}/changes`,
-          { message: null, ops: [{ ...write, path: 'memos/batch.md' }] },
+          batch([{ ...write, path: 'memos/batch.md' }], { message: null }),
           200,
         ],
         ['POST', `${b}/diary`, {}, 200],
@@ -1295,7 +1258,7 @@ describePg('the HTTP API', () => {
         ],
         [
           'POST',
-          `${b}/rename`,
+          `${b}/move`,
           { from: 'memos/ok.md', to: 'memos/b.md', extra: 1 },
           400,
           'invalid-request',
@@ -1319,18 +1282,11 @@ describePg('the HTTP API', () => {
         ['GET', `${b}/list?limit=1e3`, undefined, 400, 'invalid-argument'],
         ['GET', `${b}/log?since=%205`, undefined, 400, 'invalid-argument'],
         ['GET', `${b}/notes/memos/ok.md/history?limit=0b11`, undefined, 400, 'invalid-argument'],
-        ['POST', `${b}/rename`, { from: 'memos/ok.md', to: lone }, 400, 'invalid-path'],
-        [
-          'POST',
-          `${b}/sync`,
-          { since: 0, edits: [{ id: 'e', op: 'write', path: lone, baseHash: null, text: '' }] },
-          400,
-          'invalid-path',
-        ],
+        ['POST', `${b}/move`, { from: 'memos/ok.md', to: lone }, 400, 'invalid-path'],
         [
           'POST',
           `${b}/changes`,
-          { ops: [{ op: 'write', path: lone, baseHash: null, text: '' }] },
+          { asOf: 0, ops: [{ op: 'write', path: lone, baseHash: null, text: '' }] },
           400,
           'invalid-path',
         ],
@@ -1352,11 +1308,35 @@ describePg('the HTTP API', () => {
           failures.push(`${method} ${path.slice(0, 80)}: got ${r.status} ${r.body?.error?.code}`);
         }
       }
-      expect(failures).toEqual([]);
+      expect(failures.join('\n')).toBe('');
+      // A name no path can carry (a lone surrogate) is refused per op, never stored.
+      const lonely = await server.request('POST', `${b}/sync`, {
+        since: 0,
+        ops: [
+          {
+            seq: 1,
+            op: 'name',
+            id: 'e',
+            time: 0,
+            record: {
+              op: 'create',
+              id: 'n_00000000000000c1',
+              object: 'note',
+              parent: 'f_root',
+              name: '\ud800',
+            },
+          },
+        ],
+      });
+      expect(lonely.body.results).toEqual([{ seq: 1, status: 'rejected', reason: 'invalid' }]);
       const notUtf8 = await server.app.handle(
         new Request(`http://somememos.test${b}/sync`, {
           method: 'POST',
-          headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+          headers: {
+            authorization: `Bearer ${TOKEN}`,
+            'x-somememos-protocol': '2',
+            'content-type': 'application/json',
+          },
           body: new Uint8Array([0x7b, 0x22, 0xff, 0x22, 0x3a, 0x30, 0x7d]),
         }),
       );
@@ -1367,7 +1347,7 @@ describePg('the HTTP API', () => {
     },
   );
 
-  it('maps the engine one-to-one over HTTP, with history, past versions and restore', async () => {
+  it('maps the engine one-to-one over HTTP, in visible text with asOf', async () => {
     const server = await testServer();
     const r = await server.request('POST', '/api/brains', {
       id: 'routes',
@@ -1380,6 +1360,7 @@ describePg('the HTTP API', () => {
     expect(info.body.config.clientId).toBeUndefined();
     const as = { headers: { 'x-somememos-client': 'agent-7' } };
     const b = '/api/brains/routes';
+    const mutationOf = (x: { headers: Headers }) => Number(x.headers.get('x-somememos-mutation'));
 
     const v1 = await server.request(
       'PUT',
@@ -1391,8 +1372,12 @@ describePg('the HTTP API', () => {
     expect(v1.body).toMatchObject({
       status: 'saved',
       created: true,
+      path: 'memos/kiln.md',
       change: { op: 'ingest', client: 'agent-7' },
     });
+    const kiln = v1.body.id as string;
+    expect(kiln).toMatch(/^n_[0-9a-z]{16}$/);
+    expect(v1.body.namesRevision).toBe(mutationOf(v1));
     server.now.tick();
     const stale = await server.request(
       'PUT',
@@ -1401,13 +1386,20 @@ describePg('the HTTP API', () => {
       as,
     );
     expect(stale.status).toBe(409);
-    expect(stale.body).toMatchObject({ status: 'conflict', currentHash: v1.body.hash });
+    expect(stale.body).toMatchObject({
+      status: 'conflict',
+      id: kiln,
+      currentHash: v1.body.hash,
+      currentText: '# Kiln\n\nCone 6 [[glaze]].\n',
+      namesRevision: mutationOf(stale),
+    });
     const v2 = await server.request(
       'PUT',
-      `${b}/notes/memos/kiln.md`,
+      `${b}/notes/${kiln}`,
       {
         text: '# Kiln\n\nCone 10 [[glaze]] [[shelf]].\n',
         baseHash: v1.body.hash,
+        asOf: v1.body.namesRevision,
         message: 'update firing',
       },
       as,
@@ -1415,12 +1407,22 @@ describePg('the HTTP API', () => {
     expect(v2.body.status).toBe('saved');
     const note = await server.request('GET', `${b}/notes/memos/kiln.md`, undefined, as);
     expect(note.body).toMatchObject({
+      id: kiln,
       path: 'memos/kiln.md',
+      notePath: 'memos/kiln.md',
       hash: v2.body.hash,
       recorded: true,
       role: 'memo',
+      text: '# Kiln\n\nCone 10 [[glaze]] [[shelf]].\n',
     });
-    const quiet2 = await server.request('GET', `${b}/notes/memos/kiln.md?record=false`);
+    expect(note.body.namesRevision).toBe(mutationOf(note));
+    expect(
+      note.body.links.map((l: { name: string; dangling: boolean }) => [l.name, l.dangling]),
+    ).toEqual([
+      ['glaze', true],
+      ['shelf', true],
+    ]);
+    const quiet2 = await server.request('GET', `${b}/notes/${kiln}?record=false`);
     expect(quiet2.body.recorded).toBe(false);
 
     expect(
@@ -1433,20 +1435,25 @@ describePg('the HTTP API', () => {
       (await server.request('GET', `${b}/list?mode=hot&limit=5`)).body.results.map(
         (x: { item: string }) => x.item,
       ),
-    ).toContain('memos/kiln.md');
-    expect(
-      (await server.request('GET', `${b}/dangling`)).body.dangling
-        .map((d: { key: string }) => d.key)
-        .sort(),
-    ).toEqual(['glaze', 'shelf']);
+    ).toContain(kiln);
+    const dangling = (await server.request('GET', `${b}/dangling`)).body.dangling as {
+      id: string;
+      name: string;
+      count: number;
+    }[];
+    expect(dangling.map((d) => [d.name, d.count]).sort()).toEqual([
+      ['glaze', 1],
+      ['shelf', 1],
+    ]);
     expect((await server.request('GET', `${b}/titles`)).body.notes).toEqual([
-      { path: 'memos/kiln.md', title: 'Kiln', role: 'memo', date: null, published: null },
+      { id: kiln, path: 'memos/kiln.md', title: 'Kiln', role: 'memo', date: null, published: null },
     ]);
     const status = await server.request('GET', `${b}/status`, undefined, as);
     expect(status.body).toMatchObject({
       clientId: 'agent-7',
       notes: { total: 1 },
       events: { read: 1, edit: 2 },
+      names: { revision: mutationOf(status), pending: 0 },
     });
     expect(
       (await server.request('GET', `${b}/log`)).body.changes.map(
@@ -1456,9 +1463,14 @@ describePg('the HTTP API', () => {
     expect((await server.request('GET', `${b}/log?op=ingest&limit=1`)).body.changes).toHaveLength(
       1,
     );
+    expect(
+      (await server.request('GET', `${b}/log?note=${kiln}`)).body.changes.map(
+        (c: { paths: string[] }) => c.paths,
+      ),
+    ).toEqual([['memos/kiln.md'], ['memos/kiln.md']]);
 
     const day = await server.request('GET', `${b}/diary?date=2027-01-15`);
-    expect(day.body).toEqual({ path: 'diary/2027/01/2027-01-15.md', date: '2027-01-15' });
+    expect(day.body).toEqual({ path: 'diary/2027/01/2027-01-15.md', date: '2027-01-15', id: null });
     expect((await server.request('POST', `${b}/diary`, { date: '2027-01-15' })).body.created).toBe(
       true,
     );
@@ -1470,70 +1482,134 @@ describePg('the HTTP API', () => {
     expect(diaryLog.body.changes[0].paths).toEqual(['diary/2027/01/2027-01-15.md']);
     expect((await server.request('GET', `${b}/diary?date=2027-02-30`)).status).toBe(400);
 
-    // History, a past version, and restoring it as a new commit.
+    // A move is a name change: no new version of any text; the names say so.
     server.now.tick();
+    const beforeMove = mutationOf(await server.request('GET', `${b}/status`));
     const moved = await server.request(
       'POST',
-      `${b}/rename`,
+      `${b}/move`,
       { from: 'memos/kiln.md', to: 'memos/kilns/electric.md', message: 'update move' },
       as,
     );
-    expect(moved.body).toMatchObject({ status: 'renamed', to: 'memos/kilns/electric.md' });
+    expect(moved.body).toMatchObject({
+      status: 'moved',
+      id: kiln,
+      object: 'note',
+      from: 'memos/kiln.md',
+      to: 'memos/kilns/electric.md',
+      namesRevision: mutationOf(moved),
+    });
+    const names = await server.request('GET', `${b}/names?since=${beforeMove}`);
+    expect(names.body.mutation).toBe(mutationOf(names));
     expect(
-      (await server.request('POST', `${b}/rename`, { from: 'memos/kiln.md', to: 'memos/x.md' }))
-        .status,
-    ).toBe(404);
+      names.body.names.map((n: { record: { op: string; object: string; name: string } }) => [
+        n.record.op,
+        n.record.object,
+        n.record.name,
+      ]),
+    ).toEqual([
+      ['create', 'folder', 'kilns'],
+      ['move', 'note', 'electric'],
+    ]);
+    expect(
+      (await server.request('GET', `${b}/folders`)).body.folders.map(
+        (f: { path: string }) => f.path,
+      ),
+    ).toEqual(['diary', 'diary/2027', 'diary/2027/01', 'memos', 'memos/kilns']);
+    // Text typed against the names before the move still finds the note.
+    const shelf = await server.request('PUT', `${b}/notes/memos/shelf.md`, {
+      text: '# Shelf\n\nNext to [[kiln]].\n',
+      baseHash: null,
+      asOf: beforeMove,
+    });
+    expect(shelf.body.status).toBe('saved');
+    const shelfNote = await server.request('GET', `${b}/notes/memos/shelf.md?record=false`);
+    expect(shelfNote.body.text).toBe('# Shelf\n\nNext to [[electric]].\n');
+    expect(shelfNote.body.links.map((l: { id: string }) => l.id)).toEqual([kiln]);
+    // The note's dangling link [[shelf]] now finds the new note: the same id.
+    expect((await server.request('GET', `${b}/notes/${kiln}?record=false`)).body.text).toBe(
+      '# Kiln\n\nCone 10 [[glaze]] [[shelf]].\n',
+    );
+    expect(dangling.find((d) => d.name === 'shelf')?.id).toBe(shelf.body.id);
+
+    // Links: a second name for a note.
+    const link = await server.request('POST', `${b}/links`, {
+      note: kiln,
+      path: 'memos/KILN.md',
+      message: 'update another name',
+    });
+    expect(link.body).toMatchObject({
+      status: 'linked',
+      link: {
+        path: 'memos/KILN.md',
+        target: kiln,
+        targetPath: 'memos/kilns/electric.md',
+        broken: false,
+      },
+    });
+    expect(
+      (await server.request('GET', `${b}/notes/memos/KILN.md?record=false`)).body,
+    ).toMatchObject({
+      id: kiln,
+      path: 'memos/KILN.md',
+      notePath: 'memos/kilns/electric.md',
+    });
+    expect((await server.request('GET', `${b}/links`)).body.links).toHaveLength(1);
+    const retarget = await server.request('POST', `${b}/links/retarget`, {
+      link: 'memos/KILN.md',
+      note: 'memos/shelf.md',
+    });
+    expect(retarget.body).toMatchObject({ status: 'retargeted', link: { target: shelf.body.id } });
+    expect((await server.request('GET', `${b}/links?broken=true`)).body.links).toEqual([]);
+    const unlink = await server.request('POST', `${b}/links/delete`, { link: 'memos/KILN.md' });
+    expect(unlink.body).toMatchObject({ status: 'unlinked' });
+    expect((await server.request('GET', `${b}/links`)).body.links).toEqual([]);
+
+    // History by id: every version with its path then, and the name changes.
     const history = await server.request('GET', `${b}/notes/memos/kilns/electric.md/history`);
     expect(history.status).toBe(200);
+    expect(history.body).toMatchObject({ id: kiln, path: 'memos/kilns/electric.md' });
     const versions = history.body.versions as {
       path: string;
       hash: string | null;
       commit: string;
       message: string;
       client: string;
-      time: number;
-      renamedFrom: string | null;
+      format: number;
     }[];
-    // The rename is one version, at the new path, naming the old one.
-    expect(versions.map((v) => [v.path, v.message, v.client, v.renamedFrom])).toEqual([
-      ['memos/kilns/electric.md', 'update move', 'agent-7', 'memos/kiln.md'],
-      ['memos/kiln.md', 'update firing', 'agent-7', null],
-      ['memos/kiln.md', 'ingest kiln', 'agent-7', null],
+    expect(versions.map((v) => [v.path, v.message, v.client, v.format])).toEqual([
+      ['memos/kiln.md', 'update firing', 'agent-7', 2],
+      ['memos/kiln.md', 'ingest kiln', 'agent-7', 2],
     ]);
-    expect(new Set(versions.map((v) => v.commit)).size).toBe(versions.length);
-    // The old path's own history still shows the move away, once.
-    const old = await server.request('GET', `${b}/notes/memos/kiln.md/history`);
     expect(
-      (old.body.versions as { message: string; renamedTo: string | null }[]).map((v) => [
-        v.message,
-        v.renamedTo,
-      ]),
+      (history.body.names as { op: string; path: string }[]).map((n) => [n.op, n.path]),
     ).toEqual([
-      ['update move', 'memos/kilns/electric.md'],
-      ['update firing', null],
-      ['ingest kiln', null],
+      ['move', 'memos/kilns/electric.md'],
+      ['create', 'memos/kiln.md'],
     ]);
-    const first = versions[2] as (typeof versions)[number];
+    expect((await server.request('GET', `${b}/notes/${kiln}/history`)).body).toEqual(history.body);
+    const first = versions[1] as (typeof versions)[number];
     expect(first.hash).toBe(v1.body.hash);
-    const past = await server.request('GET', `${b}/notes/memos/kiln.md/versions/${first.commit}`);
-    expect(past.body).toEqual({
-      path: 'memos/kiln.md',
+    const past = await server.request('GET', `${b}/notes/${kiln}/versions/${first.commit}`);
+    expect(past.body).toMatchObject({
+      id: kiln,
       commit: first.commit,
       hash: v1.body.hash,
+      format: 2,
       text: '# Kiln\n\nCone 6 [[glaze]].\n',
+      textAtCommit: '# Kiln\n\nCone 6 [[glaze]].\n',
+      path: 'memos/kiln.md',
     });
-    const byHash = await server.request(
-      'GET',
-      `${b}/notes/memos/kiln.md/versions?hash=${v1.body.hash}`,
-    );
+    expect(past.body.stored).toMatch(/^# Kiln\n\nCone 6 \[\[id:n_[0-9a-z]{16}\]\]\.\n$/);
+    expect(past.body.namesRevision).toBeUndefined();
+    const byHash = await server.request('GET', `${b}/notes/${kiln}/versions?hash=${v1.body.hash}`);
     expect(byHash.body.commit).toBe(first.commit);
     expect(
-      (await server.request('GET', `${b}/notes/memos/kilns/electric.md/versions/${first.commit}`))
-        .status,
+      (await server.request('GET', `${b}/notes/memos/shelf.md/versions/${first.commit}`)).status,
     ).toBe(404);
     const restored = await server.request(
       'POST',
-      `${b}/notes/memos/kilns/electric.md/restore`,
+      `${b}/notes/${kiln}/restore`,
       { commit: versions[0]?.commit },
       as,
     );
@@ -1542,14 +1618,17 @@ describePg('the HTTP API', () => {
     const count = Number((await runGit(dir, ['rev-list', '--count', 'HEAD'])).trim());
     const restore = await server.request(
       'POST',
-      `${b}/notes/memos/kiln.md/restore`,
-      { commit: first.commit, baseHash: null },
+      `${b}/notes/memos/kilns/electric.md/restore`,
+      { commit: first.commit, baseHash: v2.body.hash },
       as,
     );
-    expect(restore.body).toMatchObject({ status: 'saved', created: true });
+    expect(restore.body).toMatchObject({ status: 'saved', created: false, id: kiln });
     expect(Number((await runGit(dir, ['rev-list', '--count', 'HEAD'])).trim())).toBe(count + 1);
     expect((await runGit(dir, ['log', '-1', '--format=%s'])).trim()).toMatch(
-      /^restore memos\/kiln\.md/,
+      /^restore to the version of /,
+    );
+    expect((await server.request('GET', `${b}/notes/${kiln}?record=false`)).body.text).toBe(
+      '# Kiln\n\nCone 6 [[glaze]].\n',
     );
 
     // Errors: codes and statuses, never naming an excluded path.
@@ -1567,8 +1646,8 @@ describePg('the HTTP API', () => {
     });
     expect(
       (
-        await server.request('POST', `${b}/rename`, {
-          from: 'memos/kiln.md',
+        await server.request('POST', `${b}/move`, {
+          from: 'memos/shelf.md',
           to: 'memos/kilns/electric.md',
         })
       ).status,
@@ -1582,21 +1661,28 @@ describePg('the HTTP API', () => {
       'DELETE',
       `${b}/notes/memos/kilns/electric.md?message=lint%20drop`,
     );
-    expect(del.body).toMatchObject({ status: 'deleted', change: { op: 'lint' } });
-    expect((await server.request('PATCH', `${b}/notes/memos/kiln.md`, { text: 'x' })).status).toBe(
+    expect(del.body).toMatchObject({ status: 'deleted', id: kiln, change: { op: 'lint' } });
+    // A deleted note keeps its id and its history.
+    expect((await server.request('GET', `${b}/notes/${kiln}/history`)).body.versions).toHaveLength(
+      4,
+    );
+    expect((await server.request('GET', `${b}/notes/${kiln}`)).status).toBe(404);
+    expect((await server.request('PATCH', `${b}/notes/memos/shelf.md`, { text: 'x' })).status).toBe(
       405,
     );
   });
+
   it('serves pure reads without the brain lock, from the recorded commit', async () => {
     const server = await testServer();
     await createBrain(server, 'reads');
     const b = '/api/brains/reads';
     // Before the first commit a read falls back to the locked path, and still works.
     expect((await server.request('GET', `${b}/list`)).status).toBe(200);
-    await server.request('PUT', `${b}/notes/memos/kiln.md`, {
+    const saved = await server.request('PUT', `${b}/notes/memos/kiln.md`, {
       text: '# Kiln\n\nGlaze firing [[Cone Six]].\n',
       message: 'ingest kiln notes',
     });
+    const kiln = saved.body.id as string;
     // Another process holds the brain's lock (as a long write would).
     const holder = await server.pool.connect();
     await holder.query('BEGIN');
@@ -1605,7 +1691,7 @@ describePg('the HTTP API', () => {
     ]);
     // A stray edit in the working tree that no request committed: reads never see it.
     const { writeFileSync } = await import('node:fs');
-    writeFileSync(join(server.dataDir, 'brains', 'reads', 'memos', 'kiln.md'), '# Torn\n');
+    writeFileSync(join(server.dataDir, 'brains', 'reads', `${kiln}.md`), '# Torn\n');
     try {
       const reads = await Promise.all([
         server.request('GET', `${b}/search?q=glaze`),
@@ -1616,16 +1702,20 @@ describePg('the HTTP API', () => {
         server.request('GET', `${b}/log?q=kiln`),
         server.request('GET', `${b}/notes/memos/kiln.md/history`),
         server.request('GET', `${b}/notes/memos/kiln.md?record=false`),
+        server.request('GET', `${b}/names?since=0`),
+        server.request('GET', `${b}/folders`),
+        server.request('GET', `${b}/links`),
       ]);
-      expect(reads.map((r) => r.status)).toEqual(Array(8).fill(200));
-      expect(reads[0]?.body.results.map((r: { item: string }) => r.item)).toEqual([
-        'memos/kiln.md',
+      expect(reads.map((r) => r.status)).toEqual(Array(11).fill(200));
+      expect(reads[0]?.body.results.map((r: { item: string }) => r.item)).toEqual([kiln]);
+      expect(reads[4]?.body.dangling).toEqual([
+        { id: expect.stringMatching(/^n_/), name: 'Cone Six', count: 1 },
       ]);
-      expect(reads[4]?.body.dangling).toEqual([{ key: 'cone six', display: 'Cone Six', count: 1 }]);
       expect(reads[5]?.body.changes.map((c: { message: string }) => c.message)).toEqual([
         'ingest kiln notes',
       ]);
       expect(reads[7]?.body).toMatchObject({ text: '# Kiln\n\nGlaze firing [[Cone Six]].\n' });
+      expect(reads[8]?.body.names).toHaveLength(3); // the folder, the note, the dangling target
       // A read that logs an event waits for the lock.
       let done = false;
       const recorded = server.request('GET', `${b}/notes/memos/kiln.md`).then((r) => {

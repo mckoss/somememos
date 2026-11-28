@@ -1,26 +1,33 @@
-// A note's version history (IMPLEMENTATION.md task 3.6): every version the
-// server stored, newest first, following renames back to the old path, with
-// each version's commit, time, author, message and content hash; and the
-// text of one past version, read from git. Restoring a version is an
-// ordinary save of its text (a new commit): history is never rewritten.
+// A note's version history (IMPLEMENTATION.md task 3.6, on ids since
+// milestone I): every version the server stored of one note id, newest first,
+// with each version's commit, time, author, message, content hash and the
+// path the note had then; the name changes it went through; and the text of
+// one past version, read from git. A rename is a name entry, never a
+// version, so history needs no rename-following. Restoring a version is an
+// ordinary save of its stored form (a new commit): history is never
+// rewritten.
+//
+// Versions made before a brain was converted from version 1 were stored by
+// path, as visible text: `v1-paths.json` (./convert.ts) says where each
+// note's file was in those commits. Such a version has `format: 1`, and its
+// text is restored by reading it back at the current names.
 
-import { HttpError } from './errors.js';
+import { names } from '@somememos/core';
 import type { BrainContext } from './brains.js';
+import { V1_PATHS_FILE, type V1PathsFile } from './convert.js';
+import { HttpError } from './errors.js';
+import { noteFile } from './git-text.js';
+import { NAMES_FILE, parseNamesFile, tableOfNamesFile } from './names-file.js';
 
 export interface NoteVersion {
-  /** The path the note had in this version. */
-  readonly path: string;
   readonly mutation: number;
   readonly commit: string;
-  /** The content hash (`NoteView.hash`), or null for the version that deleted or renamed it away. */
+  /** `storage.contentHash` of the version's text (the stored form; for `format` 1, the visible text), or null for the version that deleted it. */
   readonly hash: string | null;
-  /** Set on the version that renamed the note away from `path`. */
-  readonly renamedTo: string | null;
-  /**
-   * Set on the version that renamed the note to `path`, from this older
-   * path. A rename is listed once, at its new path.
-   */
-  readonly renamedFrom: string | null;
+  /** The note's path at that version; null when it was not placed then. */
+  readonly path: string | null;
+  /** 2: stored by id; 1: a version from before the brain's conversion to ids. */
+  readonly format: 1 | 2;
   /** Author time (when the change was made), Unix seconds. */
   readonly time: number;
   /** The client that made the change. */
@@ -28,103 +35,157 @@ export interface NoteVersion {
   readonly message: string;
 }
 
+/** One name entry of the note: its create, renames, moves and delete. */
+export interface NoteNameChange {
+  readonly mutation: number;
+  readonly op: names.NameOp;
+  /** The note's path after it; null when it left the note unplaced. */
+  readonly path: string | null;
+  readonly time: number;
+  readonly client: string;
+}
+
 export interface NoteHistory {
-  readonly path: string;
+  readonly id: string;
+  /** The note's current path; null when it is not placed. */
+  readonly path: string | null;
+  /** Newest first. */
   readonly versions: NoteVersion[];
+  /** Newest first. */
+  readonly names: NoteNameChange[];
 }
 
-interface Row {
-  path: string;
-  mutation: string;
-  hash: string | null;
-  renamed_to: string | null;
-  commit: string;
+/** The commit the request's view of the brain is at. */
+async function headOf(ctx: BrainContext): Promise<string | null> {
+  const rows = await ctx.query<{ git_head: string | null }>(
+    'SELECT git_head FROM server_brains WHERE brain_id = $1',
+    [ctx.brainId],
+  );
+  return ctx.readOnly ? (rows[0]?.git_head ?? null) : await ctx.repo.head();
 }
 
-/** The versions of `path`, newest first, at most `limit`. */
+/** The version 1 paths of the note's files, by commit (empty for a brain that never was version 1). */
+async function v1PathsOf(ctx: BrainContext, id: string): Promise<Readonly<Record<string, string>>> {
+  const head = await headOf(ctx);
+  if (head === null) return {};
+  const [text] = await ctx.repo.readAt([{ commit: head, path: V1_PATHS_FILE }]);
+  if (text === undefined) return {};
+  try {
+    return (JSON.parse(text) as V1PathsFile).versions[id] ?? {};
+  } catch {
+    return {};
+  }
+}
+
+/** The versions and name changes of note `id`, newest first, at most `limit` versions. */
 export async function noteHistory(
   ctx: BrainContext,
-  path: string,
+  id: string,
   limit = 200,
 ): Promise<NoteHistory> {
-  const rows: Row[] = [];
-  let current = path;
-  let before = Number.MAX_SAFE_INTEGER;
-  const seen = new Set<string>();
-  const renamedFrom = new Map<Row, string>();
-  while (rows.length < limit && !seen.has(`${current}\0${before}`)) {
-    seen.add(`${current}\0${before}`);
-    const found = await ctx.query<Row>(
-      `SELECT path, mutation, hash, renamed_to, commit FROM note_versions
-       WHERE brain_id = $1 AND path = $2 AND mutation < $3 ORDER BY mutation DESC LIMIT $4`,
-      [ctx.brainId, current, before, limit - rows.length],
-    );
-    rows.push(...found);
-    const oldest = found.at(-1);
-    if (!oldest || oldest.hash === null) break;
-    // Did this path begin as a rename? Then continue with the old path.
-    const from = await ctx.query<{ path: string }>(
-      `SELECT path FROM note_versions WHERE brain_id = $1 AND mutation = $2 AND renamed_to = $3`,
-      [ctx.brainId, oldest.mutation, current],
-    );
-    if (!from[0]) break;
-    // The rename is one version, the one at the new path: the old path's
-    // record of the same mutation (renamed away) is not listed again.
-    renamedFrom.set(oldest, from[0].path);
-    before = Number(oldest.mutation);
-    current = from[0].path;
-  }
+  const rows = await ctx.query<{ mutation: string; hash: string | null; commit: string }>(
+    `SELECT mutation, hash, commit FROM note_versions
+     WHERE brain_id = $1 AND note = $2 ORDER BY mutation DESC LIMIT $3`,
+    [ctx.brainId, id, limit],
+  );
   // A folder accepted again after being excluded re-records its notes'
-  // versions (./config-sync.ts): the same commit and path, shown once.
-  const seenVersion = new Set<string>();
+  // versions (./config-sync.ts): the same commit, shown once (the oldest).
+  const seen = new Set<string>();
   for (let i = rows.length - 1; i >= 0; i--) {
-    const key = `${(rows[i] as Row).commit}\0${(rows[i] as Row).path}`;
-    if (seenVersion.has(key)) rows.splice(i, 1);
-    else seenVersion.add(key);
+    const commit = (rows[i] as { commit: string }).commit;
+    if (seen.has(commit)) rows.splice(i, 1);
+    else seen.add(commit);
   }
+  const { table, entries } = await ctx.names();
+  const v1 = await v1PathsOf(ctx, id);
   const info = await ctx.repo.commitInfo(rows.map((r) => r.commit));
-  return {
-    path,
-    versions: rows.map((r) => {
-      const c = info.get(r.commit);
-      return {
-        path: r.path,
-        mutation: Number(r.mutation),
-        commit: r.commit,
-        hash: r.hash,
-        renamedTo: r.renamed_to,
-        renamedFrom: renamedFrom.get(r) ?? null,
-        time: c?.time ?? 0,
-        client: c?.author ?? '',
-        message: c?.message ?? '',
-      };
-    }),
-  };
+  const versions: NoteVersion[] = rows.map((r) => {
+    const mutation = Number(r.mutation);
+    const old = v1[r.commit];
+    const c = info.get(r.commit);
+    return {
+      mutation,
+      commit: r.commit,
+      hash: r.hash,
+      path: old ?? table.asOf(mutation).path(id),
+      format: old !== undefined ? 1 : 2,
+      time: c?.time ?? 0,
+      client: c?.author ?? '',
+      message: c?.message ?? '',
+    };
+  });
+  const changes: NoteNameChange[] = entries
+    .filter((e) => e.record.id === id && e.mutation !== null)
+    .map((e) => ({
+      mutation: e.mutation as number,
+      op: e.record.op,
+      path: table.asOf(e.mutation as number).path(id),
+      time: e.time,
+      client: e.client,
+    }))
+    .reverse();
+  return { id, path: table.path(id), versions, names: changes };
 }
 
 export interface PastVersion {
-  readonly path: string;
+  readonly id: string;
   readonly commit: string;
   readonly hash: string;
+  /** 2: `stored` is the stored form; 1: a version 1 version, whose `textAtCommit` is its visible text and `stored` null. */
+  readonly format: 1 | 2;
+  /** The stored form (links by id), for a format 2 version; null for format 1. */
+  readonly stored: string | null;
+  /** The version as visible text at the current names (`namesRevision`), for comparing with the note now. */
   readonly text: string;
+  /** The version as it read at its own commit (rendered with that commit's `names.json`). */
+  readonly textAtCommit: string;
+  /** The note's path at that commit, when it had one. */
+  readonly path: string | null;
 }
 
 /**
- * The text of `path` as `commit` stored it; 404 unless that commit made a
- * version of it. The caller has checked `commit` (`CommitIdSchema`).
+ * The text of note `id` as `commit` stored it; 404 unless that commit made
+ * a version of it. The caller has checked `commit` (`CommitIdSchema`).
  */
 export async function pastVersion(
   ctx: BrainContext,
-  path: string,
+  id: string,
   commit: string,
 ): Promise<PastVersion> {
   const rows = await ctx.query<{ hash: string | null }>(
-    `SELECT hash FROM note_versions WHERE brain_id = $1 AND path = $2 AND commit = $3`,
-    [ctx.brainId, path, commit],
+    `SELECT hash FROM note_versions WHERE brain_id = $1 AND note = $2 AND commit = $3`,
+    [ctx.brainId, id, commit],
   );
   const hash = rows.find((r) => r.hash !== null)?.hash;
-  if (!hash) throw new HttpError(404, 'not-found', 'no such version of that note');
+  const missing = () => new HttpError(404, 'not-found', 'no such version of that note');
+  if (!hash) throw missing();
+  const [stored, namesText] = await ctx.repo.readAt([
+    { commit, path: noteFile(id) },
+    { commit, path: NAMES_FILE },
+  ]);
+  if (stored !== undefined) {
+    let then: names.NameView | null = null;
+    if (namesText !== undefined) {
+      try {
+        then = tableOfNamesFile(parseNamesFile(namesText));
+      } catch {
+        then = null;
+      }
+    }
+    return {
+      id,
+      commit,
+      hash,
+      format: 2,
+      stored,
+      text: await ctx.engine.render(stored),
+      textAtCommit: then ? names.render(stored, then) : stored,
+      path: then?.path(id) ?? null,
+    };
+  }
+  const path = (await v1PathsOf(ctx, id))[commit];
+  if (path === undefined) throw missing();
   const [text] = await ctx.repo.readAt([{ commit, path }]);
-  if (text === undefined) throw new HttpError(404, 'not-found', 'no such version of that note');
-  return { path, commit, hash, text };
+  if (text === undefined) throw missing();
+  return { id, commit, hash, format: 1, stored: null, text, textAtCommit: text, path };
 }
