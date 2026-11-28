@@ -5,17 +5,15 @@
 // Folding is incremental. Cases are taken in time order, and each distinct
 // fold setting (half-lives, burst rule) keeps one in-memory score table that
 // advances from one case time to the next: new events are folded with
-// `timescore.foldEvents` and combined into the table, and a rename record
-// moves the old name's scores to the new name, exactly as `storage.foldPending`
-// does for a time-ordered log. Renames at the same second move together, as
-// one simultaneous step (`storage.RenameIndex`: they never chain into each
-// other, and of several renames of one item the smallest id applies). An
-// entry dated at or after a case's time is never folded for that case.
+// `timescore.foldEvents` and combined into the table, exactly as
+// `storage.foldPending` does. Items are note ids, so a rename moves nothing
+// (name entries in the log are skipped). An event dated at or after a case's
+// time is never folded for that case.
 
 import type { PostingsSource } from '../keyword/search.js';
 import { searchSource } from '../keyword/search.js';
 import type { HalfLives } from '../storage/types.js';
-import { assertValidHalfLives, compareStrings } from '../storage/validate.js';
+import { assertValidHalfLives } from '../storage/validate.js';
 import { foldEvents, type ItemScores, type ScoreEvent } from '../timescore/events.js';
 import { HALF_LIVES } from '../timescore/halfLives.js';
 import { EVENT_KINDS } from '../timescore/kinds.js';
@@ -38,11 +36,10 @@ import {
 import type { EvalCase } from './cases.js';
 import {
   collapseBursts,
-  isRename,
   timeOrdered,
-  type ReplayRename,
   type BurstOptions,
   type ReplayEntry,
+  type ReplayEvent,
 } from './log.js';
 import {
   DEFAULT_KS,
@@ -73,14 +70,16 @@ export interface EvalSetting {
 }
 
 export interface ReplayOptions {
-  /** The full event log, with rename records, in any order. */
+  /** The full event log, in any order (name entries are skipped). */
   readonly log: readonly ReplayEntry[];
   readonly cases: readonly EvalCase[];
   readonly settings: readonly EvalSetting[];
   /** The keyword index as of a case's time. Called once per search case; never for orientation cases. */
   readonly indexAt?: (c: EvalCase) => Awaitable<PostingsSource>;
-  /** Note metadata (path, title, role) as of a case's time. Called once per case. */
+  /** Note metadata (path, title, role) by note id, as of a case's time. Called once per case. */
   readonly notesAt: (c: EvalCase) => Awaitable<ReadonlyMap<string, NoteMeta>>;
+  /** The dangling targets as of a case's time (`RankContext.dangling`). Optional. */
+  readonly danglingAt?: (c: EvalCase) => Awaitable<ReadonlySet<string>>;
   /** The link graph as of a case's time. Called once per case, only if a setting spreads. */
   readonly linksAt?: (c: EvalCase) => Awaitable<LinkGraph>;
   /** Recall cutoffs. Default `[1, 5, 10, 20]`. */
@@ -131,7 +130,7 @@ type Table = Map<string, Record<string, ScoresByKind>>;
 class Replayer {
   readonly scores: Table = new Map();
   private pos = 0;
-  private readonly entries: readonly ReplayEntry[];
+  private readonly entries: readonly ReplayEvent[];
   private readonly halfLives: HalfLives;
 
   constructor(log: readonly ReplayEntry[], fold: FoldSettings) {
@@ -152,23 +151,10 @@ class Replayer {
       pending = [];
     };
     while (this.pos < this.entries.length) {
-      const entry = this.entries[this.pos] as ReplayEntry;
+      const entry = this.entries[this.pos] as ReplayEvent;
       if (!(entry.time < time)) break;
       this.pos++;
-      if (isRename(entry)) {
-        flush();
-        // Every rename at this second (they are consecutive: events come first).
-        const group: ReplayRename[] = [entry];
-        while (this.pos < this.entries.length) {
-          const next = this.entries[this.pos] as ReplayEntry;
-          if (!isRename(next) || next.time !== entry.time) break;
-          group.push(next);
-          this.pos++;
-        }
-        this.moveTogether(group);
-      } else {
-        pending.push({ item: entry.item, kind: entry.kind, time: entry.time });
-      }
+      pending.push({ item: entry.item, kind: entry.kind, time: entry.time });
     }
     flush();
   }
@@ -185,23 +171,6 @@ class Replayer {
         into[kind] = prev === undefined ? s : combine(prev, s);
       }
     }
-  }
-
-  /** Applies renames of one second at once: each item's scores move to where its applying rename says. */
-  private moveTogether(group: readonly ReplayRename[]): void {
-    const applies = new Map<string, ReplayRename>();
-    for (const r of group) {
-      const was = applies.get(r.item);
-      if (!was || compareStrings(r.id ?? '', was.id ?? '') < 0) applies.set(r.item, r);
-    }
-    const moving: [string, ItemScores<string>][] = [];
-    for (const r of applies.values()) {
-      const scores = this.scores.get(r.item);
-      if (!scores || r.item === r.to) continue;
-      this.scores.delete(r.item);
-      moving.push([r.to, scores]);
-    }
-    for (const [to, scores] of moving) this.merge(to, scores);
   }
 }
 
@@ -263,6 +232,7 @@ export async function runReplay(options: ReplayOptions): Promise<EvalReport> {
     for (const r of replayers.values()) r.advanceTo(c.time);
     const notes = await options.notesAt(c);
     const links = needLinks && options.linksAt ? await options.linksAt(c) : undefined;
+    const dangling = options.danglingAt ? await options.danglingAt(c) : undefined;
     let index: PostingsSource | undefined;
     if (c.query !== null) {
       if (!options.indexAt) throw new Error(`case ${c.id} has a query, but no indexAt was given`);
@@ -272,7 +242,12 @@ export async function runReplay(options: ReplayOptions): Promise<EvalReport> {
 
     for (const s of settings) {
       const p: RankingParams = { ...s.params, now: c.time };
-      const ctx: RankContext = { scores: s.replayer.scores, notes, ...(links ? { links } : {}) };
+      const ctx: RankContext = {
+        scores: s.replayer.scores,
+        notes,
+        ...(dangling ? { dangling } : {}),
+        ...(links ? { links } : {}),
+      };
       let ranked: string[];
       if (c.query === null) {
         ranked = rankByActivation(ctx, s.mode, p).map((r) => r.item);

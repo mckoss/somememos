@@ -1,6 +1,10 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
+import { createEngine } from '../engine/index.js';
 import { createFolderRecord, createNoteRecord } from '../names/records.js';
+import { parseBrainConfig } from '../storage/config.js';
+import { createMemoryTextStore } from '../storage/content.js';
+import { createMemoryStores } from '../storage/memory.js';
 import { SYNC_LIMITS, protocolProblem, syncPathProblem } from './protocol.js';
 import {
   BatchRequestSchema,
@@ -254,5 +258,28 @@ describe('the sync response schema', () => {
       ok: true,
       value: { mutation: 0, names: [] },
     });
+  });
+
+  it('makes applySync refuse a malformed response without repeating its text', async () => {
+    const now = () => 1_800_000_000;
+    const engine = createEngine({
+      stores: createMemoryStores({ now }),
+      text: createMemoryTextStore({ now }),
+      config: parseBrainConfig({ clientId: 'phone' }),
+      now,
+    });
+    await engine.index();
+    const prepared = await engine.prepareSync();
+    const bad = {
+      more: false,
+      results: [],
+      notes: [{ id: A, hash: 'nope', text: 'secret text' }],
+      events: [],
+      changes: [],
+    };
+    const error = await engine.applySync(prepared, bad as never).catch((e: unknown) => e as Error);
+    expect(error).toMatchObject({ code: 'invalid-argument' });
+    expect((error as Error).message).toMatch(/malformed \(/);
+    expect((error as Error).message).not.toContain('secret');
   });
 });

@@ -3,7 +3,7 @@
 // them, and any per-case output, inside the brain's `.somememos/` directory.
 
 import type { EventKind } from '../timescore/kinds.js';
-import { isRename, timeOrdered, type ReplayEntry, type ReplayRename } from './log.js';
+import { timeOrdered, type ReplayEntry, type ReplayEvent } from './log.js';
 
 /**
  * One evaluation case. A null `query` is an orientation case: "what's on my
@@ -14,7 +14,7 @@ export interface EvalCase {
   /** Unix seconds. Only events strictly before it are folded. */
   readonly time: number;
   readonly query: string | null;
-  /** The right items (note paths or dangling keys), as named at `time`. */
+  /** The right items: note ids (a dangling target is a note too). */
   readonly answers: readonly string[];
 }
 
@@ -46,7 +46,7 @@ export interface OrientationOptions {
   readonly end?: number;
   /** Event kinds that make an item an answer. Default: every kind. */
   readonly answerKinds?: readonly EventKind[];
-  /** Keep only answers this accepts (for example memo notes), given the item's name at the case time. */
+  /** Keep only answers this accepts (for example memo notes), given the item (a note id) and the case time. */
   readonly isAnswer?: (item: string, time: number) => boolean;
   /** Case id prefix. Default `'orientation'`. */
   readonly idPrefix?: string;
@@ -59,27 +59,9 @@ export interface OrientationResult {
 }
 
 /**
- * The name at time `t` of an item that is called `name` at a later time
- * `later`: undo the renames to `name` in `[t, later]`, latest first.
- */
-function nameAt(name: string, t: number, later: number, renames: readonly ReplayRename[]): string {
-  let current = name;
-  let before = later;
-  for (let i = renames.length - 1; i >= 0; i--) {
-    const r = renames[i] as ReplayRename;
-    if (r.time > before || r.time < t) continue;
-    if (r.to === current) {
-      current = r.item;
-      before = r.time;
-    }
-  }
-  return current;
-}
-
-/**
  * Orientation cases from the log: at seeded sample times `t` (whole seconds,
  * sorted, distinct), the answers are the items with events in
- * `[t, t + window)`, named as they were at `t`. History is the events before
+ * `[t, t + window)`. History is the events before
  * `t`. Deterministic for a seed and a log, whatever the log's order.
  */
 export function buildOrientationCases(
@@ -95,13 +77,11 @@ export function buildOrientationCases(
   const prefix = options.idPrefix ?? 'orientation';
   if (!(window > 0)) throw new RangeError(`window must be > 0, not ${window}`);
 
-  const ordered = timeOrdered(log);
-  const events = ordered.filter((e) => !isRename(e));
-  const renames = ordered.filter(isRename);
+  const events = timeOrdered(log);
   if (events.length === 0) return { cases: [], skipped: { history: 0, answers: 0 } };
 
-  const start = options.start ?? (events[0] as ReplayEntry).time;
-  const end = (options.end ?? (events[events.length - 1] as ReplayEntry).time) - window;
+  const start = options.start ?? (events[0] as ReplayEvent).time;
+  const end = (options.end ?? (events[events.length - 1] as ReplayEvent).time) - window;
   const random = seededRandom(seed);
   const times = new Set<number>();
   if (end >= start) {
@@ -114,7 +94,7 @@ export function buildOrientationCases(
     let hi = events.length;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      if ((events[mid] as ReplayEntry).time < t) lo = mid + 1;
+      if ((events[mid] as ReplayEvent).time < t) lo = mid + 1;
       else hi = mid;
     }
     return lo;
@@ -132,10 +112,9 @@ export function buildOrientationCases(
     const to = lowerBound(t + window);
     const answers = new Set<string>();
     for (let i = from; i < to; i++) {
-      const e = events[i] as ReplayEntry;
-      if (isRename(e) || (kinds && !kinds.has(e.kind))) continue;
-      const name = nameAt(e.item, t, e.time, renames);
-      if (!options.isAnswer || options.isAnswer(name, t)) answers.add(name);
+      const e = events[i] as ReplayEvent;
+      if (kinds && !kinds.has(e.kind)) continue;
+      if (!options.isAnswer || options.isAnswer(e.item, t)) answers.add(e.item);
     }
     if (answers.size < minAnswers || answers.size === 0) {
       skippedAnswers++;

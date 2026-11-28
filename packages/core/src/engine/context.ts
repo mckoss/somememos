@@ -1,0 +1,484 @@
+// The engine's working state for one brain: its stores, where its text lives,
+// its config, and the effective name table, with the operations the engine
+// methods and sync share (PLAN.md section 4, "Identity"). Internal to the
+// engine. Isomorphic.
+
+import { ExcludedLinks, keepExcludedTargets } from '../indexing/links.js';
+import { runIndexPass, type IndexSummary } from '../indexing/pass.js';
+import { readFingerprints, readUncommitted, writeUncommitted } from '../indexing/state.js';
+import * as markdown from '../markdown/index.js';
+import { normalizeDanglingKey } from '../markdown/resolve.js';
+import { idGenerator, type IdGenerator } from '../names/ids.js';
+import { createNoteRecord, type NameRecord } from '../names/records.js';
+import { NameTable, ensureFolders, type NameRejection, type NameView } from '../names/table.js';
+import { readBack, resolveTarget, type ReadBackOptions } from '../names/text.js';
+import { parseBrainConfig, serializeBrainConfig, type BrainConfig } from '../storage/config.js';
+import {
+  contentFingerprint,
+  contentHash,
+  type NoteTextStore,
+  type RespellReport,
+  type TextEntry,
+  type WorkingFolder,
+} from '../storage/content.js';
+import { namesAt, refreshNames } from '../storage/names.js';
+import type {
+  Awaitable,
+  ChangeInput,
+  ChangeRecord,
+  NameInput,
+  NoteId,
+  NoteRole,
+  Stores,
+} from '../storage/types.js';
+import { changeOp, newId, normalizeChangeNotes, unixNow } from '../storage/validate.js';
+import { isWorkingFolder } from '../storage/working.js';
+import { EngineError, type IndexOptions } from './types.js';
+
+export interface EngineOptions {
+  readonly stores: Stores;
+  /**
+   * Where the notes' text lives: a `storage.NoteTextStore` holding the stored
+   * form by note id (the web app's database, the server's repository,
+   * `storage.createMemoryTextStore`), or a `storage.WorkingFolder` of visible
+   * files at one names revision (the CLI's local mode and clones,
+   * `storage.createWorkingFolder`). The engine tells them apart with
+   * `storage.isWorkingFolder`.
+   */
+  readonly text: NoteTextStore | WorkingFolder;
+  readonly config: BrainConfig;
+  /** The clock, whole Unix seconds. Default: the system clock. Use the stores' clock. */
+  readonly now?: () => number;
+  /** Makes the ids of new notes, folders and links. Default: Web Crypto (`names.idGenerator()`). */
+  readonly newId?: IdGenerator;
+  /**
+   * Called when a folder move rewrote role patterns in the config (PLAN.md
+   * section 4), with the new config, so the host can store it. The engine
+   * uses the new config from then on (`Engine.config`).
+   */
+  readonly onConfigChange?: (config: BrainConfig) => Awaitable<void>;
+}
+
+/** Durable meta: the config the index was last built for (`serializeBrainConfig`). Also in ./reconfigure.ts. */
+export const META_APPLIED_CONFIG = 'config.applied';
+
+/** The names as the engine sees them now. */
+export interface Names {
+  /** The effective table, at its head. */
+  readonly table: NameTable;
+  /** The head revision. */
+  readonly head: number;
+}
+
+/** What the working-folder step before a pass found and did. */
+export interface WorkingStep {
+  /** Unknown files, not adopted, excluded ones left out. */
+  readonly unknown: string[];
+  /** Missing notes, excluded ones left out. */
+  readonly missing: { id: NoteId; path: string }[];
+  /** Unknown files adopted as new notes. */
+  readonly adopted: { id: NoteId; path: string }[];
+}
+
+/** An EngineError for a name record the table refused. */
+export function nameError(rejection: NameRejection, path: string | null): EngineError {
+  switch (rejection.reason) {
+    case 'name-taken':
+      return new EngineError('exists', 'that name is taken in that folder', path);
+    case 'cycle':
+      return new EngineError('cycle', 'a folder cannot move inside itself', path);
+    case 'folder-not-empty':
+      return new EngineError('not-empty', 'the folder is not empty', path);
+    case 'invalid-name':
+      return new EngineError('invalid-path', `not an allowed name (${rejection.problem})`, path);
+    case 'missing-parent':
+    case 'unknown-id':
+      return new EngineError('not-found', 'no such note or folder', path);
+    default:
+      return new EngineError(
+        'invalid-argument',
+        `the name change was refused (${rejection.reason})`,
+        path,
+      );
+  }
+}
+
+/** The brain the engine works on (see the top of this file). */
+export class BrainContext {
+  readonly stores: Stores;
+  readonly text: NoteTextStore;
+  readonly working: WorkingFolder | null;
+  readonly now: () => number;
+  readonly newId: IdGenerator;
+  readonly onConfigChange: ((config: BrainConfig) => Awaitable<void>) | undefined;
+  config: BrainConfig;
+  classifier: markdown.RoleClassifier;
+  /** The working folder's last respell (`syncWorking`), for results that report it. */
+  lastRespell: RespellReport | null = null;
+
+  #names: (Names & { readonly lastSeq: number; readonly chain: ReadonlySet<number> }) | null = null;
+  /** Excluded paths a working folder holds (no ids): links to them are kept as typed. */
+  #excludedFiles: string[] = [];
+  readonly #excludedLinks = new WeakMap<NameView, ExcludedLinks>();
+
+  constructor(options: EngineOptions) {
+    this.stores = options.stores;
+    this.text = options.text;
+    this.working = isWorkingFolder(options.text) ? options.text : null;
+    this.now = options.now ?? unixNow;
+    this.newId = options.newId ?? idGenerator();
+    this.onConfigChange = options.onConfigChange;
+    this.config = options.config;
+    this.classifier = markdown.createRoleClassifier(options.config.roles);
+  }
+
+  // --- Config and roles
+
+  /** Replaces the config (a move rewrote role patterns), records it, and tells the host. */
+  async setConfig(config: BrainConfig): Promise<void> {
+    this.config = parseBrainConfig(JSON.parse(serializeBrainConfig(config)) as object);
+    this.classifier = markdown.createRoleClassifier(this.config.roles);
+    await this.stores.meta.set(META_APPLIED_CONFIG, serializeBrainConfig(this.config));
+    await this.onConfigChange?.(this.config);
+  }
+
+  /** A path's role, `'excluded'`, or null for none. */
+  roleAt(path: string): NoteRole | 'excluded' | null {
+    return this.classifier.classify(path)?.role ?? null;
+  }
+
+  /** The role of a note path, or an EngineError for excluded and role-less paths. */
+  roleOf(path: string): NoteRole {
+    const role = this.roleAt(path);
+    if (role === 'excluded') {
+      throw new EngineError('excluded', 'that path is excluded from somememos', null);
+    }
+    if (role === null) {
+      throw new EngineError('not-found', `${path} has no role in this brain's config`, path);
+    }
+    return role;
+  }
+
+  /** True when an object's current path is in excluded territory (a folder: anything inside it would be). */
+  isExcludedObject(view: NameView, id: string): boolean {
+    const entry = view.get(id);
+    if (!entry) return false;
+    let path = view.path(entry.id);
+    if (path === null) {
+      // An unplaced note: excluded when its name reads as an excluded path.
+      if (entry.object !== 'note' || entry.name === null) return false;
+      path = markdown.isMarkdownPath(entry.name) ? entry.name : `${entry.name}.md`;
+      return this.roleAt(path) === 'excluded';
+    }
+    if (entry.object === 'folder') return this.roleAt(`${path}/x.md`) === 'excluded';
+    return this.roleAt(path) === 'excluded';
+  }
+
+  // --- Names
+
+  /** The effective names, refreshed when the log or the history moved since last read. */
+  async names(): Promise<Names> {
+    const cached = this.#names;
+    if (cached) {
+      const [head, lastSeq] = await Promise.all([
+        this.stores.names.head(),
+        this.stores.events.lastSeq(),
+      ]);
+      if (head === cached.head && lastSeq === cached.lastSeq) return cached;
+    }
+    return this.refreshNames();
+  }
+
+  /**
+   * Rebuilds the effective names from the log (after appending or settling
+   * name entries). `forked` is true when the new head does not descend from
+   * the old one (a sync reordered pending records).
+   */
+  async refreshNames(): Promise<Names & { readonly forked: boolean }> {
+    const lastSeq = await this.stores.events.lastSeq();
+    const r = await refreshNames(this.stores.events, this.stores.names);
+    const chain = new Set((await this.stores.names.chain(r.head)).map((c) => c.revision));
+    this.#names = { table: r.table, head: r.head, lastSeq, chain };
+    return { ...this.#names, forked: r.forked };
+  }
+
+  invalidateNames(): void {
+    this.#names = null;
+  }
+
+  /** The names as of `revision` (any stored revision; 0 is the empty table). */
+  async viewAt(revision: number | undefined): Promise<NameView> {
+    const n = await this.names();
+    if (revision === undefined || revision === n.head) return n.table;
+    if (!Number.isSafeInteger(revision) || revision < 0) {
+      throw new EngineError('invalid-argument', `not a names revision: ${String(revision)}`);
+    }
+    if (revision === 0) return new NameTable();
+    const cached = this.#names;
+    if (cached?.chain.has(revision)) return n.table.asOf(revision);
+    try {
+      return await namesAt(this.stores.names, revision);
+    } catch {
+      throw new EngineError('invalid-argument', `names revision ${revision} is not known here`);
+    }
+  }
+
+  /**
+   * Appends name records as pending local entries, after checking each one
+   * applies on top of the current names (else an EngineError, nothing
+   * written); then refreshes the names and brings a working folder to them.
+   */
+  async appendNames(records: readonly NameRecord[], path: string | null = null): Promise<Names> {
+    if (records.length === 0) return this.names();
+    const { table } = await this.names();
+    // Check against the head, in order. The cached table is replaced by the refresh below.
+    let seq = table.revision;
+    try {
+      for (const record of records) {
+        const result = table.apply(record, ++seq);
+        if (!result.ok) throw nameError(result, path);
+      }
+    } catch (error) {
+      this.invalidateNames();
+      throw error;
+    }
+    const time = this.now();
+    const entries: NameInput[] = records.map((record) => ({
+      id: newId(),
+      kind: 'name',
+      record,
+      time,
+      client: this.config.clientId,
+    }));
+    await this.stores.events.append(entries, { now: time });
+    const names = await this.refreshNames();
+    await this.syncWorking();
+    return names;
+  }
+
+  /**
+   * The records that create a note at `path` (with any missing folders): it
+   * claims the unplaced note with its name (a dangling target or a deleted
+   * note) if there is one (PLAN.md section 4), else gets a new id.
+   */
+  createRecords(view: NameView, path: string): { id: NoteId; records: NameRecord[] } {
+    const name = markdown.stripMd(markdown.baseName(path));
+    const folders = ensureFolders(view, markdown.dirName(path), this.newId);
+    if (!folders.ok) throw nameError(folders.rejection, path);
+    const claimed = view
+      .danglingByKey(normalizeDanglingKey(name))
+      .find((id) => view.get(id)?.parent === null);
+    const id = claimed ?? this.newId('note');
+    return { id, records: [...folders.records, createNoteRecord(id, folders.folder, name)] };
+  }
+
+  // --- Reading text back
+
+  /** Links into excluded territory are kept as typed (PLAN.md section 4). */
+  #excluded(view: NameView): ExcludedLinks {
+    let e = this.#excludedLinks.get(view);
+    if (!e) {
+      const paths: string[] = [...this.#excludedFiles];
+      for (const n of view.notes()) {
+        const p = view.path(n.id);
+        if (p !== null && this.roleAt(p) === 'excluded') paths.push(p);
+      }
+      e = new ExcludedLinks((p) => this.roleAt(p), paths);
+      this.#excludedLinks.set(view, e);
+    }
+    return e;
+  }
+
+  /** `readBack` options for this brain: new ids from `newId`, excluded links kept. */
+  readBackOptions(view: NameView, extra: Partial<ReadBackOptions> = {}): ReadBackOptions {
+    const excluded = keepExcludedTargets(this.#excluded(view));
+    return {
+      newId: this.newId,
+      // A link into excluded territory makes no new object (no name of an
+      // excluded note is ever created). One that finds a note the table
+      // already has (excluded after it was made) keeps its id, so a folder
+      // becoming excluded never changes the stored form of a note linking
+      // into it.
+      keepTarget: (target, source) =>
+        excluded(target, source) && resolveTarget(view, target, source).kind !== 'id',
+      ...extra,
+    };
+  }
+
+  // --- Text
+
+  /**
+   * A note's stored form, or undefined when it has none. For a working
+   * folder, the file is read back at the current names; dangling targets it
+   * names for the first time are created (as pending name entries) unless
+   * `createNames` is false.
+   */
+  async loadStored(id: NoteId, createNames = true): Promise<string | undefined> {
+    const working = this.working;
+    if (!working) return this.text.read(id);
+    await this.syncWorking();
+    const path = await working.pathOf(id);
+    if (path === null) return undefined;
+    const visible = await working.readFile(path);
+    if (visible === undefined) return undefined;
+    const { table } = await this.names();
+    const back = readBack(visible, table, id, this.readBackOptions(table));
+    if (back.records.length > 0 && createNames) {
+      await this.appendNames(back.records);
+      const again = await this.names();
+      return readBack(visible, again.table, id, this.readBackOptions(again.table)).text;
+    }
+    return back.text;
+  }
+
+  /** The stored form's hash, or null when the note has no text. */
+  async storedHash(id: NoteId): Promise<string | null> {
+    const entry = await this.text.stat(id);
+    if (!entry) return null;
+    // A working folder knows a file's stored hash only while the file is untouched.
+    if (entry.hash !== undefined) return entry.hash;
+    const stored = await this.loadStored(id, false);
+    return stored === undefined ? null : contentHash(stored);
+  }
+
+  /** Writes a note's stored form (a working folder renders it at the current names). */
+  async writeStored(id: NoteId, stored: string, mtime: number): Promise<TextEntry> {
+    if (this.working) await this.syncWorking();
+    return this.text.write(id, stored, { mtime });
+  }
+
+  async removeText(id: NoteId): Promise<boolean> {
+    if (this.working) await this.syncWorking();
+    return this.text.remove(id);
+  }
+
+  /** Brings a working folder to the current names (a respell); null when it is there already, or there is none. */
+  async syncWorking(): Promise<RespellReport | null> {
+    const working = this.working;
+    if (!working) return null;
+    const { head } = await this.names();
+    if ((await working.revision()) === head) return null;
+    this.lastRespell = await working.respell(head);
+    return this.lastRespell;
+  }
+
+  /**
+   * The working-folder step before a pass: respell to the current names;
+   * adopt unknown files as new notes, unless a known file is missing at the
+   * same time (then both are only reported; PLAN.md section 4), except
+   * unknown files inside `force` (a commit naming them); and read back
+   * changed files once, so the dangling targets they name exist before the
+   * pass reads them.
+   */
+  async prepareWorking(force: readonly string[] = [], changedIds: readonly NoteId[] = []) {
+    const working = this.working;
+    const none: WorkingStep = { unknown: [], missing: [], adopted: [] };
+    if (!working) return none;
+    await this.syncWorking();
+    const scan = await working.scan();
+    const excluded: string[] = [];
+    const candidates: string[] = [];
+    for (const path of scan.unknown) {
+      if (!markdown.isMarkdownPath(path)) continue;
+      const role = this.roleAt(path);
+      if (role === 'excluded') excluded.push(path);
+      else if (role !== null && markdown.normalizePath(path) === path) candidates.push(path);
+    }
+    if (excluded.join('\0') !== this.#excludedFiles.join('\0')) {
+      this.#excludedFiles = excluded;
+      this.invalidateNames(); // the excluded-link cache hangs off the table
+    }
+    const missing = scan.missing.filter((m) => this.roleAt(m.path) !== 'excluded');
+    const forced = (p: string) => force.some((f) => pathCovers(f, p));
+    const adopt = missing.length === 0 ? candidates : candidates.filter(forced);
+    const adopted: { id: NoteId; path: string }[] = [];
+    for (const path of adopt) {
+      const { table } = await this.names();
+      if (table.lookup(path) !== undefined) continue;
+      try {
+        const { id, records } = this.createRecords(table, path);
+        await this.appendNames(records, path);
+        adopted.push({ id, path });
+      } catch (error) {
+        if (!(error instanceof EngineError)) throw error;
+        // A file whose name the table cannot hold (taken under case folding,
+        // say) stays unknown.
+      }
+    }
+    const unknown = candidates.filter((p) => !adopted.some((a) => a.path === p));
+    // Read back changed files once, creating the dangling targets they name.
+    const prints = await readFingerprints(this.stores.indexMeta);
+    const wanted = new Set(changedIds);
+    for (const a of adopted) wanted.add(a.id);
+    for (const entry of await working.list()) {
+      if (wanted.has(entry.id) || prints[entry.id] !== contentFingerprint(entry)) {
+        if (entry.hash !== undefined && prints[entry.id] !== undefined && !wanted.has(entry.id)) {
+          continue; // respelled, not edited: its stored form is known
+        }
+        await this.loadStored(entry.id);
+      }
+    }
+    return { unknown, missing, adopted };
+  }
+
+  // --- The index pass and change records
+
+  /** Runs the working-folder step and an index pass at the current names. */
+  async pass(
+    opts: IndexOptions & { readonly record?: boolean; readonly force?: readonly string[] } = {},
+  ): Promise<IndexSummary> {
+    const step = await this.prepareWorking(opts.force ?? [], opts.ids ?? []);
+    const { table, head } = await this.names();
+    const summary = await runIndexPass({
+      stores: this.stores,
+      text: this.text,
+      config: this.config,
+      classifier: this.classifier,
+      now: this.now,
+      names: table,
+      namesRevision: head,
+      namesAt: (rev) => this.viewAt(rev),
+      load: (id) => this.loadStored(id),
+      keep: step.missing.map((m) => m.id),
+      ...(opts.rebuild ? { rebuild: true } : {}),
+      ...(opts.ids && opts.ids.length > 0 ? { ids: opts.ids } : {}),
+      ...(opts.renamed && opts.renamed.length > 0 ? { renamed: opts.renamed } : {}),
+      ...(opts.record === false ? { record: false } : {}),
+    });
+    return { ...summary, unknown: step.unknown, missing: step.missing, adopted: step.adopted };
+  }
+
+  /** Appends one change record for `notes` and drops them from the uncommitted list. */
+  async recordChange(
+    notes: readonly NoteId[],
+    message: string | null | undefined,
+    conflictOf: NoteId | null = null,
+  ): Promise<ChangeRecord> {
+    const msg = message?.trim() ? message.trim() : null;
+    const input: ChangeInput = {
+      id: newId(),
+      time: this.now(),
+      client: this.config.clientId,
+      message: msg,
+      op: changeOp(msg, this.config.changeOps),
+      notes: normalizeChangeNotes(notes),
+      conflictOf,
+    };
+    await this.stores.events.appendChanges([input]);
+    const covered = new Set(input.notes);
+    await writeUncommitted(
+      this.stores.meta,
+      (await readUncommitted(this.stores.meta)).filter((p) => !covered.has(p)),
+    );
+    const stored = (await this.stores.events.changes({ since: input.time, limit: 50 })).find(
+      (c) => c.id === input.id,
+    );
+    return stored ?? { ...input, conflictOf, seq: 0 };
+  }
+}
+
+/** Whether `path` is `filter` or lies inside the folder `filter` (`''` is the whole brain). */
+export function pathCovers(filter: string, path: string): boolean {
+  const f = filter.replace(/\/+$/, '');
+  return f === '' || path === f || path.startsWith(`${f}/`);
+}

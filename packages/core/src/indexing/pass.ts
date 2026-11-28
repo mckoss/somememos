@@ -1,143 +1,158 @@
-// The incremental index pass (IMPLEMENTATION.md tasks 1.7 to 1.10 and 2.0;
-// PLAN.md section 4): bring the derived stores up to date with a
-// `ContentStore`, and log the `edit`, `mention` and rename records the changes
-// imply. Isomorphic: the CLI runs it over the file system, the web app over a
-// table in the browser.
+// The incremental index pass (IMPLEMENTATION.md tasks 1.7 to 1.10, 2.0 and
+// I.2; PLAN.md section 4, "Identity"): bring the derived stores up to date
+// with a `NoteTextStore` (stored form, by note id) and the name table, and log
+// the `edit` and `mention` events text changes imply. Isomorphic: the CLI
+// runs it over a working folder, the web app over a table in the browser, the
+// server over its git repository.
 //
-// Change detection is cheap first: a file whose fingerprint
-// (`storage.contentFingerprint`: size and nanosecond mtime on the file system,
-// size, mtime and hash in a table) equals the last pass's is not read.
-// Otherwise its content is hashed (SHA-256 of the UTF-8 text, unless the store
-// already knows the hash), and only a different hash re-indexes it. Paths
-// given in `paths` are always compared, whatever their fingerprint.
+// Notes are keyed by id; a path is the note's current name in the table. The
+// pass never infers a rename (it has nothing to infer: the text store has no
+// paths) and never resolves a link: links are ids in the stored form, put
+// there when the text was saved (`names.readBack`). The keyword index and
+// titles are built from the **visible** text, the stored form rendered at the
+// current names (`names.render`).
+//
+// Change detection is cheap first: a note whose fingerprint
+// (`storage.contentFingerprint`) equals the last pass's, and whose path, role
+// and date are unchanged, is not read. Otherwise its stored form is hashed
+// (unless the store knows the hash), and only a different hash counts as a
+// change. Ids given in `ids` are always compared.
+//
+// Names. The index records the names revision it was rendered at. When the
+// names have moved on, the pass compares the two tables: a note whose path
+// changed is re-read (its role, date and title may change), and every note
+// that links to an object whose spelling changed (`names.linkSpelling`:
+// renamed, moved, created, deleted, or now sharing a bare name with another
+// object; PLAN.md section 4, "Names change includes creates and deletes") is
+// rendered again, so its sections and the `dangling` flags of its links stay
+// current. None of that logs anything.
 //
 // Events, only after the baseline (the first pass over an empty index logs
 // nothing, since nothing is known to have changed):
 // - `edit`, for a scored note (a memo or a blog post; `markdown.isScoredRole`)
-//   whose content changed, or a new one, at the file's mtime (at most now).
-//   Below, "memo" means any scored note.
-// - `mention`, for each link item (memo path or dangling key) that a changed
-//   or new memo or dated note's new version links and its old version did not
-//   (`markdown.addedLinkItems` semantics, both versions resolved against the
-//   brain as it is now), at the same time as the note's edit.
-// - Source-role files log nothing; a changed one is reported as a warning.
-// - Links into excluded territory and links to attachments (a target with a
-//   non-`.md` extension that resolves to no note, such as `![[photo.png]]`)
-//   are dropped (./links.ts).
-// - Rename records, dated at the pass's time: a path that disappeared plus a
-//   new path with the same content is a move. Between two memos it logs a
-//   rename record and no edit. A move that also changed the content is, by
-//   construction, a delete plus a new note (nothing matches its hash). A move
-//   between a memo and another role is a delete plus a new note too. And when
-//   a new memo resolves a link that used to dangle, a rename record from the
-//   dangling key to the memo carries the key's history over.
-// - A deleted note's sections, links and stored link targets are removed; its
-//   scores stay with its path (history is history).
+//   whose stored form changed, or a new one, at the text's mtime (at most now).
+// - `mention`, for each note id that a changed or new scored or dated note's
+//   new version links and its old version did not, at the same time as the
+//   note's edit: placed targets only when they are scored, unplaced targets
+//   (dangling links, deleted notes) always. A note linking to itself
+//   mentions nothing.
+// - Source notes log nothing; a changed one is reported as a warning.
+// - A note whose text is gone leaves the index (its scores stay with its id:
+//   history is history), unless the caller keeps it (`keep`: a working
+//   folder's missing file, which is reported and changes nothing).
 //
 // Concurrency. Every pass that writes holds the index database's write lock
-// (`indexTransaction`; `BEGIN IMMEDIATE` in SQLite) from before it re-lists
-// the content and the stored notes until it commits. A second process's
-// pass waits for the lock, then sees the first pass's results, finds nothing
-// left to do, and logs nothing. As a second guarantee, which also covers a
-// crash between appending to the event log and committing the index, every
-// id the pass logs is derived from what it describes (kind, path, old and new
-// content hash, time), so logging the same change twice stores it once.
+// (`indexTransaction`) from before it re-lists the text and the stored notes
+// until it commits. Every id the pass logs is derived from what it describes
+// (kind, note id, old and new hash, time), so logging the same change twice
+// stores it once.
 //
 // Changes from elsewhere. Sync records the notes it is about to write
 // (`indexer.pendingRemote`, ./state.ts) before writing them. A pass treats a
-// note whose content hash equals its pending hash as such a change and logs
-// nothing for it (no edit, mention or rename, and it is not uncommitted),
-// even when a crash came between the write and sync's own no-logging pass.
-// A note edited locally since then has another hash and is logged as usual.
+// note whose hash equals its pending hash as such a change and logs nothing
+// for it, even when a crash came between the write and sync's own no-logging
+// pass.
 
 import * as markdown from '../markdown/index.js';
+import { normalizeDanglingKey } from '../markdown/resolve.js';
+import type { NameView } from '../names/table.js';
+import { linkSpelling, linkedIds, render } from '../names/text.js';
+import { foldOptions, type BrainConfig } from '../storage/config.js';
 import {
   contentFingerprint,
   contentHash,
   sha256Hex,
-  type ContentEntry,
-  type ContentStore,
+  type NoteTextStore,
+  type TextEntry,
 } from '../storage/content.js';
-import { foldOptions, type BrainConfig } from '../storage/config.js';
 import { foldPending, rebuildScores } from '../storage/fold.js';
-import type { LogInput, NoteLink, NoteRecord, NoteRole, Stores } from '../storage/types.js';
+import type { LogInput, NoteId, NoteLink, NoteRecord, NoteRole, Stores } from '../storage/types.js';
 import { unixNow } from '../storage/validate.js';
-import { ExcludedLinks, linkItemsOf } from './links.js';
 import {
   META_BASELINE,
   META_FIRST_INDEXED,
   clearPendingRemote,
-  deleteLinkTargets,
-  readPendingRemote,
   readFingerprints,
-  readLinkTargets,
+  readIndexNamesRevision,
+  readPendingRemote,
   readUncommitted,
   type PendingRemote,
   writeFingerprints,
-  writeLinkTargets,
+  writeIndexNamesRevision,
   writeUncommitted,
 } from './state.js';
 
 export interface IndexPassOptions {
   readonly stores: Stores;
-  /** Where the notes' text lives. */
-  readonly content: ContentStore;
+  /** Where the notes' stored form lives. */
+  readonly text: NoteTextStore;
   readonly config: BrainConfig;
+  /** The current names (the effective table at its head). */
+  readonly names: NameView;
+  /** The revision of `names`; recorded with the index. */
+  readonly namesRevision: number;
+  /**
+   * The names at an earlier revision (the one the index was rendered at), to
+   * find the notes that render differently now. Without it, a names change
+   * re-renders every note.
+   */
+  readonly namesAt?: (revision: number) => Promise<NameView>;
+  /** Reads a note's stored form. Default `text.read`. */
+  readonly load?: (id: NoteId) => Promise<string | undefined>;
+  /** Notes whose text is missing but which stay indexed as they are (a working folder's missing files). */
+  readonly keep?: readonly NoteId[];
   /** `markdown.createRoleClassifier(config.roles)`. Default: built from `config`. */
   readonly classifier?: markdown.RoleClassifier;
   /** The clock, whole Unix seconds. Default: the system clock. */
   readonly now?: () => number;
   /**
-   * Delete all derived data and rebuild it from the content and the event
-   * log. Events are still logged for files that changed since the last pass.
+   * Delete all derived data and rebuild it from the text, the names and the
+   * event log. Events are still logged for notes that changed since the last pass.
    */
   readonly rebuild?: boolean;
   /**
-   * Paths the caller knows changed (written, created, removed or renamed,
-   * both sides): each is re-read and compared even when its fingerprint looks
-   * unchanged, and the pass never takes the read-only shortcut. Other files
-   * are still listed, so new and vanished files are found too; an unchanged
-   * one is not read. Use it after a save, so a coarse mtime can't hide it.
+   * Notes the caller knows changed: each is re-read and compared even when
+   * its fingerprint looks unchanged, and the pass never takes the read-only
+   * shortcut.
    */
-  readonly paths?: readonly string[];
+  readonly ids?: readonly NoteId[];
+  /** Objects whose names the caller changed; with the names revision, every note that renders differently is found anyway. */
+  readonly renamed?: readonly string[];
   /**
-   * Log the events the changes imply, and mark changed paths as uncommitted.
+   * Log the events the changes imply, and mark changed notes as uncommitted.
    * Default true. False is for changes that arrived from elsewhere (sync,
-   * PLAN.md section 4, "What does not count"): the client that made them
-   * already logged their edits, mentions, renames and dangling carry-overs,
-   * and those records arrive through the event log. The derived data
-   * (notes, links, sections, relinking) is updated exactly as usual.
+   * PLAN.md section 4, "What does not count").
    */
   readonly record?: boolean;
 }
 
 export interface IndexSummary {
-  /** Indexable markdown files found (excluded files are not counted). */
+  /** Indexable notes found (placed, with text, with a role, not excluded). */
   scanned: number;
-  /** Notes parsed and written: new, changed, moved, or all of them on a rebuild. */
+  /** Notes whose text was parsed and written: new, changed, or all of them on a rebuild. */
   indexed: number;
-  /** Notes removed because their file is gone (moves not counted). */
+  /** Notes removed from the index (text gone, unplaced, excluded or without a role). */
   removed: number;
-  /** Moves detected (same content at a new path). */
-  renamed: number;
-  /** Unchanged notes whose links were re-resolved because the set of notes changed. */
-  relinked: number;
-  /**
-   * Log entries this pass recorded. `rename` counts moves and dangling
-   * carry-overs. An entry the log already held (from a pass that crashed
-   * before committing) is counted but not stored twice.
-   */
-  events: { edit: number; mention: number; rename: number };
+  /** Notes rendered again only because names changed (a rename, move, create or delete elsewhere). */
+  rerendered: number;
+  /** Events this pass logged. An entry the log already held is counted but not stored twice. */
+  events: { edit: number; mention: number };
   /** One line each, safe to print. */
   warnings: string[];
-  /** Paths this pass marked as changed and not yet committed. */
-  changed: string[];
+  /** Notes this pass marked as changed and not yet committed. */
+  changed: NoteId[];
   /** True when this was a baseline pass (an empty index), which logs no events. */
   baseline: boolean;
   /** True when derived data was deleted and rebuilt. */
   rebuilt: boolean;
   /** What folding the event log into scores did afterwards. */
-  folded: { events: number; renames: number };
+  folded: { events: number };
+  /** A working folder's files that no note names, left alone (never excluded ones). */
+  unknown: string[];
+  /** A working folder's notes whose file is missing, left alone. */
+  missing: { id: NoteId; path: string }[];
+  /** A working folder's unknown files adopted as new notes before this pass. */
+  adopted: { id: NoteId; path: string }[];
   /** Wall time of the pass, in milliseconds. */
   ms: number;
 }
@@ -147,36 +162,59 @@ export async function derivedId(...parts: readonly (string | number)[]): Promise
   return `ix-${await sha256Hex(parts.join('\0'))}`;
 }
 
-/** An indexable file in a content listing, classified. */
-export interface ListedFile {
+/** An indexable note in a text listing, classified. */
+export interface ListedNote {
+  readonly id: NoteId;
   readonly path: string;
   readonly role: NoteRole;
-  /** For a `dated` file or a dated `blog` post, its date (`YYYY-MM-DD`); otherwise null. */
+  /** For a `dated` note or a dated `blog` post, its date (`YYYY-MM-DD`); otherwise null. */
   readonly date: string | null;
   readonly size: number;
   /** Whole Unix seconds (what notes and events record). */
   readonly mtime: number;
   /** `storage.contentFingerprint(entry)`. */
   readonly fingerprint: string;
-  /** The hash, when the store knows it without reading. */
+  /** The stored form's hash, when the store knows it without reading. */
   readonly hash: string | undefined;
 }
 
-export interface ContentListing {
-  /** Indexable files (role memo, dated, source or blog), by path, in sorted path order. */
-  readonly files: ReadonlyMap<string, ListedFile>;
-  /**
-   * Paths of `excluded` files. Kept in memory only, so links to them can be
-   * dropped; never stored, logged or printed.
-   */
-  readonly excluded: ReadonlySet<string>;
+/**
+ * Lists `text` and classifies each note by its current path in `names`.
+ * Notes that are not placed, have no role, or are `excluded` are left out.
+ * Sorted by path.
+ */
+export async function listNotes(
+  text: NoteTextStore,
+  names: NameView,
+  classifier: markdown.RoleClassifier,
+): Promise<Map<NoteId, ListedNote>> {
+  const found: ListedNote[] = [];
+  for (const entry of await text.list()) {
+    const listed = classifyEntry(entry, names, classifier);
+    if (listed) found.push(listed);
+  }
+  found.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.id < b.id ? -1 : 1));
+  return new Map(found.map((f) => [f.id, f]));
 }
 
-function listedFile(entry: ContentEntry, role: NoteRole, date: string | null): ListedFile {
+function classifyEntry(
+  entry: TextEntry,
+  names: NameView,
+  classifier: markdown.RoleClassifier,
+): ListedNote | null {
+  const named = names.get(entry.id);
+  if (!named || named.object !== 'note' || named.id !== entry.id || named.parent === null) {
+    return null;
+  }
+  const path = names.path(entry.id);
+  if (path === null) return null;
+  const match = classifier.classify(path);
+  if (!match || match.role === 'excluded') return null;
   return {
-    path: entry.path,
-    role,
-    date,
+    id: entry.id,
+    path,
+    role: match.role,
+    date: match.date ?? null,
     size: entry.size,
     mtime: entry.mtime,
     fingerprint: contentFingerprint(entry),
@@ -184,114 +222,181 @@ function listedFile(entry: ContentEntry, role: NoteRole, date: string | null): L
   };
 }
 
+const placed = (names: NameView, id: NoteId): boolean => {
+  const e = names.get(id);
+  return e !== undefined && e.object === 'note' && e.parent !== null;
+};
+
+/** The comparable key of an object's name (notes and links as their bare name). */
+const keyOf = (name: string | null): string | null =>
+  name === null ? null : normalizeDanglingKey(name);
+
 /**
- * Lists `content` and classifies each markdown file with `classifier`. Files
- * whose role is `excluded` go to `excluded`; files with no role (roles are
- * declared and none matched) and paths that are not markdown are ignored.
+ * The notes whose visible text may differ between `before` and `after`,
+ * given the notes each object is linked from (`backlinks`): every note
+ * linking to an id whose spelling changed, or whose placement changed.
  */
-export async function listContent(
-  content: ContentStore,
-  classifier: markdown.RoleClassifier,
-): Promise<ContentListing> {
-  const found: ListedFile[] = [];
-  const excluded = new Set<string>();
-  for (const entry of await content.list()) {
-    if (!markdown.isMarkdownPath(entry.path)) continue;
-    const match = classifier.classify(entry.path);
-    if (!match) continue;
-    if (match.role === 'excluded') excluded.add(entry.path);
-    else found.push(listedFile(entry, match.role, match.date ?? null));
+async function renderedDifferently(
+  before: NameView,
+  after: NameView,
+  backlinks: (id: NoteId) => Promise<readonly NoteId[]>,
+): Promise<Set<NoteId>> {
+  // Objects whose name, folder, target or path changed.
+  const keys = new Set<string>();
+  const candidates = new Set<NoteId>();
+  const seen = new Set<string>();
+  const consider = (id: string) => {
+    if (seen.has(id)) return;
+    seen.add(id);
+    const a = before.get(id);
+    const b = after.get(id);
+    const same =
+      a !== undefined &&
+      b !== undefined &&
+      a.id === b.id &&
+      a.parent === b.parent &&
+      a.name === b.name &&
+      a.target === b.target &&
+      before.path(id) === after.path(id);
+    if (same) return;
+    for (const e of [a, b]) {
+      if (!e) continue;
+      const key = keyOf(e.name);
+      if (key !== null) keys.add(key);
+      if (e.object === 'note') candidates.add(e.id);
+      if (e.object === 'link' && e.target !== undefined) candidates.add(e.target);
+    }
+    candidates.add(id);
+  };
+  for (const e of after.entries()) consider(e.id);
+  for (const e of before.entries()) consider(e.id);
+  for (const e of [...after.aliases(), ...before.aliases()]) consider(e.id);
+  // Everything sharing a changed name may now be spelled differently.
+  if (keys.size > 0) {
+    for (const view of [before, after]) {
+      for (const e of view.entries()) {
+        const key = keyOf(e.name);
+        if (key === null || !keys.has(key)) continue;
+        if (e.object === 'note') candidates.add(e.id);
+        else if (e.object === 'link' && e.target !== undefined) candidates.add(e.target);
+      }
+    }
   }
-  found.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  return { files: new Map(found.map((f) => [f.path, f])), excluded };
-}
-
-/** The comparable last segment of a link target or path: no `.md`, case-folded, spaces collapsed. */
-function nameKey(target: string): string {
-  const trimmed = target.trim().replace(/\/+$/, '');
-  return markdown
-    .stripMd(markdown.baseName(trimmed))
-    .normalize('NFC')
-    .toLowerCase()
-    .trim()
-    .replace(/\s+/g, ' ');
-}
-
-function distinct(values: Iterable<string>): string[] {
-  return [...new Set(values)];
+  const out = new Set<NoteId>();
+  for (const id of candidates) {
+    if (
+      linkSpelling(before, id) === linkSpelling(after, id) &&
+      placed(before, id) === placed(after, id)
+    ) {
+      continue;
+    }
+    for (const b of await backlinks(id)) out.add(b);
+    // A link to an alias is stored under the alias.
+    for (const alias of after.aliases()) {
+      if (after.resolveAlias(alias.id) === id)
+        for (const b of await backlinks(alias.id)) out.add(b);
+    }
+  }
+  return out;
 }
 
 /**
  * True when the stored index matches the listing exactly: a baseline exists,
- * the same paths, and each with the same fingerprint, role and date.
- * Reads only; this is how a pass with nothing to do stays write-free.
+ * the names revision is the same, the same notes, each with the same
+ * fingerprint, path, role and date. Reads only.
  */
-async function upToDate(stores: Stores, listing: ContentListing): Promise<boolean> {
+async function upToDate(
+  stores: Stores,
+  listing: ReadonlyMap<NoteId, ListedNote>,
+  namesRevision: number,
+  keep: ReadonlySet<NoteId>,
+): Promise<boolean> {
   if ((await stores.indexMeta.get(META_BASELINE)) === undefined) return false;
+  if ((await readIndexNamesRevision(stores.indexMeta)) !== namesRevision) return false;
   const notes = await stores.notes.listNotes();
-  if (notes.length !== listing.files.size) return false;
+  let kept = 0;
   const prints = await readFingerprints(stores.indexMeta);
   for (const note of notes) {
-    const file = listing.files.get(note.path);
-    if (!file || prints[note.path] !== file.fingerprint) return false;
-    if (file.role !== note.role || file.date !== note.date) return false;
+    const file = listing.get(note.id);
+    if (!file) {
+      if (keep.has(note.id)) {
+        kept++;
+        continue;
+      }
+      return false;
+    }
+    if (prints[note.id] !== file.fingerprint) return false;
+    if (file.path !== note.path || file.role !== note.role || file.date !== note.date) return false;
   }
-  return true;
+  return notes.length - kept === listing.size;
 }
 
-/** Counts and lists the pass fills in. */
-interface PassResult {
-  scanned: number;
-  indexed: number;
-  removed: number;
-  renamed: number;
-  relinked: number;
-  events: { edit: number; mention: number; rename: number };
-  warnings: string[];
-  changed: string[];
-  baseline: boolean;
-  rebuilt: boolean;
-  folded: { events: number; renames: number };
-}
+type PassResult = Omit<IndexSummary, 'ms' | 'unknown' | 'missing' | 'adopted'>;
+
+const emptyResult = (scanned: number): PassResult => ({
+  scanned,
+  indexed: 0,
+  removed: 0,
+  rerendered: 0,
+  events: { edit: 0, mention: 0 },
+  warnings: [],
+  changed: [],
+  baseline: false,
+  rebuilt: false,
+  folded: { events: 0 },
+});
 
 /** Index everything that changed. Runs inside `indexTransaction`. */
 async function indexChanges(
   opts: IndexPassOptions,
+  classifier: markdown.RoleClassifier,
   rebuild: boolean,
   pendingRemote: PendingRemote,
 ): Promise<PassResult> {
-  const { stores, content, config } = opts;
-  const classifier = opts.classifier ?? markdown.createRoleClassifier(config.roles);
+  const { stores, text, config, names } = opts;
   const nowFn = opts.now ?? unixNow;
   const now = nowFn();
+  const load = opts.load ?? ((id: NoteId) => Promise.resolve(text.read(id)));
   const { indexMeta, meta, notes: noteStore, terms } = stores;
   const warnings: string[] = [];
-  const forced = new Set([...(opts.paths ?? []), ...Object.keys(pendingRemote)]);
-  /**
-   * True when sync recorded that it writes `path` with `hash` (null: removes
-   * it) from elsewhere: nothing is logged for it, as with `record: false`.
-   */
-  const fromElsewhere = (path: string, hash: string | null): boolean =>
-    Object.hasOwn(pendingRemote, path) && pendingRemote[path] === hash;
+  const keep = new Set(opts.keep ?? []);
+  const forced = new Set([...(opts.ids ?? []), ...Object.keys(pendingRemote)]);
+  const fromElsewhere = (id: NoteId, hash: string | null): boolean =>
+    Object.hasOwn(pendingRemote, id) && pendingRemote[id] === hash;
 
   // Re-list under the lock: another process may have changed things.
-  const listing = await listContent(content, classifier);
-  const files = new Map(listing.files);
+  const files = await listNotes(text, names, classifier);
 
   // --- Prior state: what the last pass stored.
   const baseline = (await indexMeta.get(META_BASELINE)) === undefined;
-  const prior = new Map((await noteStore.listNotes()).map((n) => [n.path, n]));
-  const priorTargetsCache = new Map<string, string[]>();
-  const priorTargets = async (path: string): Promise<string[]> => {
-    let t = priorTargetsCache.get(path);
-    if (!t) priorTargetsCache.set(path, (t = await readLinkTargets(indexMeta, path)));
-    return t;
+  const prior = new Map((await noteStore.listNotes()).map((n) => [n.id, n]));
+  const priorLinks = new Map<NoteId, NoteLink[]>();
+  const linksBefore = async (id: NoteId): Promise<NoteLink[]> => {
+    let l = priorLinks.get(id);
+    if (!l) priorLinks.set(id, (l = await noteStore.linksFrom(id)));
+    return l;
   };
-  let prints: Record<string, string> = await readFingerprints(indexMeta);
+  let prints: Record<NoteId, string> = await readFingerprints(indexMeta);
+  const indexRevision = await readIndexNamesRevision(indexMeta);
+
+  // Notes that render differently because names changed.
+  let rerender = new Set<NoteId>();
+  let renderAll = false;
+  if (!rebuild && !baseline && indexRevision !== opts.namesRevision) {
+    if (indexRevision === null || !opts.namesAt) {
+      renderAll = true;
+    } else {
+      const before: NameView | null = await opts.namesAt(indexRevision).catch(() => null);
+      if (before === null) renderAll = true;
+      else
+        rerender = await renderedDifferently(before, names, async (id) => noteStore.backlinks(id));
+    }
+  }
+  for (const id of opts.renamed ?? []) forced.add(id);
 
   if (rebuild) {
     // Snapshot what the rebuild needs from the old index, then delete it.
-    for (const path of prior.keys()) await priorTargets(path);
+    for (const id of prior.keys()) await linksBefore(id);
     await stores.resetIndex({ analyzer: config.analyzer });
     prints = {};
   }
@@ -304,107 +409,86 @@ async function indexChanges(
   }
   const logEvents = !baseline && (opts.record ?? true);
 
-  // --- Classify each listed file.
+  // --- Classify each listed note.
   interface Loaded {
-    file: ListedFile;
-    text: string;
+    file: ListedNote;
+    stored: string;
     hash: string;
   }
-  const changedContent = new Map<string, Loaded>(); // existed before, content differs
-  const added = new Map<string, Loaded>(); // no note at this path before
-  const sameContent = new Map<string, Loaded>(); // re-read, same hash (touched, role change, or rebuild)
+  const changedText = new Map<NoteId, Loaded>(); // indexed before, stored form differs
+  const added = new Map<NoteId, Loaded>(); // not indexed before
+  const sameText = new Map<NoteId, Loaded>(); // re-read, same hash (moved, renamed elsewhere, role change, rebuild)
+  let rerendered = 0;
 
   for (const file of [...files.values()]) {
-    const before = prior.get(file.path);
+    const before = rebuild ? undefined : prior.get(file.id);
+    const metaSame =
+      before !== undefined &&
+      before.path === file.path &&
+      before.role === file.role &&
+      before.date === file.date;
+    const mustRender = renderAll || rerender.has(file.id);
     if (
       before &&
-      !rebuild &&
-      !forced.has(file.path) &&
-      prints[file.path] === file.fingerprint &&
-      before.role === file.role &&
-      before.date === file.date
+      !forced.has(file.id) &&
+      metaSame &&
+      !mustRender &&
+      (prints[file.id] === file.fingerprint || file.hash === before.contentHash)
     ) {
       continue;
     }
-    const text = await content.read(file.path);
-    if (text === undefined) {
-      // Vanished since the listing.
-      files.delete(file.path);
+    const stored = await load(file.id);
+    if (stored === undefined) {
+      files.delete(file.id); // vanished since the listing
       continue;
     }
-    const loaded: Loaded = { file, text, hash: file.hash ?? (await contentHash(text)) };
-    if (!before) added.set(file.path, loaded);
-    else if (before.contentHash !== loaded.hash) changedContent.set(file.path, loaded);
-    else sameContent.set(file.path, loaded);
+    const loaded: Loaded = { file, stored, hash: file.hash ?? (await contentHash(stored)) };
+    if (rebuild) {
+      const was = prior.get(file.id);
+      if (!was) added.set(file.id, loaded);
+      else if (was.contentHash !== loaded.hash) changedText.set(file.id, loaded);
+      else sameText.set(file.id, loaded);
+    } else if (!before) added.set(file.id, loaded);
+    else if (before.contentHash !== loaded.hash) changedText.set(file.id, loaded);
+    else {
+      sameText.set(file.id, loaded);
+      if (metaSame && mustRender) rerendered++;
+    }
   }
 
-  const missing = [...prior.keys()].filter((p) => !files.has(p)).sort();
-  const pathSetChanged = added.size > 0 || missing.length > 0;
-
-  // --- Moves: a missing path and a new path with the same content.
-  const byHash = new Map<string, string[]>();
-  for (const path of missing) {
-    const hash = (prior.get(path) as NoteRecord).contentHash;
-    const list = byHash.get(hash);
-    if (list) list.push(path);
-    else byHash.set(hash, [path]);
-  }
-  const moves: { from: string; to: string }[] = [];
-  const movedFrom = new Set<string>();
-  for (const [path, loaded] of [...added].sort(([a], [b]) => (a < b ? -1 : 1))) {
-    const candidates = byHash.get(loaded.hash);
-    if (!candidates) continue;
-    const isMemo = markdown.isScoredRole(loaded.file.role);
-    const i = candidates.findIndex(
-      (m) => markdown.isScoredRole((prior.get(m) as NoteRecord).role) === isMemo,
-    );
-    if (i < 0) continue;
-    const from = candidates.splice(i, 1)[0] as string;
-    moves.push({ from, to: path });
-    movedFrom.add(from);
-  }
-  const movedTo = new Map(moves.map((m) => [m.to, m.from]));
-  const movedToOf = new Map(moves.map((m) => [m.from, m.to]));
-  const deleted = missing.filter((p) => !movedFrom.has(p));
-  const deletedSet = new Set(deleted);
-
-  // --- Resolvers.
-  const resolver = markdown.createLinkResolver(files.keys());
-  const oldResolver = pathSetChanged ? markdown.createLinkResolver(prior.keys()) : resolver;
-  const excludedLinks = new ExcludedLinks(
-    (path) => classifier.classify(path)?.role,
-    listing.excluded,
-  );
-  const isExcludedLink = (target: string, source: string): boolean =>
-    excludedLinks.has(target, source);
-
-  /** Distinct link items of `targets` from `source` (self, excluded and attachment links dropped). */
-  const resolveLinks = (targets: readonly string[], source: string): NoteLink[] =>
-    linkItemsOf(targets, source, resolver, excludedLinks);
-
-  // Load every prior link list the steps below need before anything is
-  // overwritten or deleted.
-  for (const path of pathSetChanged ? prior.keys() : changedContent.keys()) {
-    await priorTargets(path);
-  }
+  // Notes to drop from the index: gone, unplaced, excluded or without a role.
+  const gone = [...prior.keys()].filter((id) => !files.has(id) && !keep.has(id)).sort();
+  for (const id of changedText.keys()) await linksBefore(id);
 
   // --- Writes.
   const logEntries: LogInput[] = [];
-  const events = { edit: 0, mention: 0, rename: 0 };
+  const events = { edit: 0, mention: 0 };
   const client = config.clientId;
-  const changed = new Set<string>();
+  const changed = new Set<NoteId>();
 
-  for (const path of missing) {
-    await noteStore.removeNote(path);
-    await terms.removeSections(path);
-    await deleteLinkTargets(indexMeta, path);
+  for (const id of gone) {
+    await noteStore.removeNote(id);
+    await terms.removeSections(id);
+    await noteStore.replaceLinks(id, []);
   }
 
-  const writeNote = async (loaded: Loaded): Promise<string[]> => {
-    const { file, text, hash } = loaded;
-    const parsed = markdown.parseNote(file.path, text);
-    const targets = distinct(parsed.links.map((l) => l.target));
+  const isExcludedTarget = (id: NoteId): boolean => {
+    const path = names.path(id);
+    return path !== null && classifier.classify(path)?.role === 'excluded';
+  };
+
+  const isScoredTarget = (id: NoteId): boolean => {
+    const path = names.path(id);
+    if (path === null) return true; // unplaced: a dangling target or a deleted note
+    return markdown.isScoredRole(classifier.classify(path)?.role);
+  };
+
+  const writeNote = async (loaded: Loaded): Promise<NoteLink[]> => {
+    const { file, stored, hash } = loaded;
+    const visible = render(stored, names);
+    const parsed = markdown.parseNote(file.path, visible);
     await noteStore.upsertNote({
+      id: file.id,
       path: file.path,
       title: parsed.title,
       contentHash: hash,
@@ -412,19 +496,23 @@ async function indexChanges(
       role: file.role,
       date: file.date,
     });
-    await terms.replaceSections(file.path, parsed.title, parsed.sections);
-    await noteStore.replaceLinks(file.path, resolveLinks(targets, file.path));
-    await writeLinkTargets(indexMeta, file.path, targets);
-    return targets;
+    await terms.replaceSections(file.id, parsed.title, parsed.sections);
+    // Links into excluded territory are not indexed (no backlink, no
+    // dangling target, no mention can name an excluded note).
+    const links: NoteLink[] = linkedIds(stored, names)
+      .filter((t) => t !== file.id && !isExcludedTarget(t))
+      .map((target) => ({ target, dangling: !placed(names, target) }));
+    await noteStore.replaceLinks(file.id, links);
+    return links;
   };
 
-  const eventTime = (file: ListedFile): number => Math.max(0, Math.min(file.mtime, now));
+  const eventTime = (file: ListedNote): number => Math.max(0, Math.min(file.mtime, now));
 
-  /** Edit and mention events for a note whose content is new or changed. */
-  const logContentChange = async (
+  /** Edit and mention events for a note whose stored form is new or changed. */
+  const logTextChange = async (
     loaded: Loaded,
-    newTargets: readonly string[],
-    oldTargets: readonly string[],
+    newLinks: readonly NoteLink[],
+    oldLinks: readonly NoteLink[],
     oldHash: string,
   ): Promise<void> => {
     const { file, hash } = loaded;
@@ -436,26 +524,27 @@ async function indexChanges(
       }
       return;
     }
-    if (!logEvents || fromElsewhere(file.path, hash)) return;
+    if (!logEvents || fromElsewhere(file.id, hash)) return;
     const time = eventTime(file);
     if (markdown.isScoredRole(file.role)) {
       logEntries.push({
-        id: await derivedId('edit', file.path, oldHash, hash, time),
+        id: await derivedId('edit', file.id, oldHash, hash, time),
         kind: 'edit',
-        item: file.path,
+        item: file.id,
         time,
         client,
       });
       events.edit++;
     }
-    const before = new Set(resolveLinks(oldTargets, file.path).map((l) => l.target));
-    for (const link of resolveLinks(newTargets, file.path)) {
-      if (before.has(link.target)) continue;
-      if (!link.dangling && !markdown.isScoredRole(files.get(link.target)?.role)) continue;
+    const before = new Set(oldLinks.map((l) => names.resolveAlias(l.target)));
+    for (const link of newLinks) {
+      const target = names.resolveAlias(link.target);
+      if (before.has(target) || target === file.id) continue;
+      if (!isScoredTarget(target)) continue;
       logEntries.push({
-        id: await derivedId('mention', file.path, link.target, oldHash, hash, time),
+        id: await derivedId('mention', file.id, target, oldHash, hash, time),
         kind: 'mention',
-        item: link.target,
+        item: target,
         time,
         client,
       });
@@ -464,140 +553,76 @@ async function indexChanges(
   };
 
   let indexed = 0;
-  for (const [path, loaded] of changedContent) {
-    const oldTargets = await priorTargets(path);
-    const oldHash = (prior.get(path) as NoteRecord).contentHash;
-    const targets = await writeNote(loaded);
+  for (const [id, loaded] of changedText) {
+    const oldLinks = await linksBefore(id);
+    const oldHash = (prior.get(id) as NoteRecord).contentHash;
+    const links = await writeNote(loaded);
     indexed++;
-    if (!fromElsewhere(path, loaded.hash)) changed.add(path);
-    await logContentChange(loaded, targets, oldTargets, oldHash);
+    if (!fromElsewhere(id, loaded.hash)) changed.add(id);
+    await logTextChange(loaded, links, oldLinks, oldHash);
   }
-  for (const [path, loaded] of added) {
-    const targets = await writeNote(loaded);
+  for (const [id, loaded] of added) {
+    const links = await writeNote(loaded);
     indexed++;
-    const remote = fromElsewhere(path, loaded.hash);
-    if (!remote) changed.add(path);
-    const from = movedTo.get(path);
-    if (from !== undefined) {
-      if (!remote) changed.add(from);
-      if (markdown.isScoredRole(loaded.file.role) && logEvents && !remote) {
-        logEntries.push({
-          id: await derivedId('rename', from, path, loaded.hash),
-          kind: 'rename',
-          item: from,
-          to: path,
-          time: now,
-          client,
-        });
-        events.rename++;
-      }
-      continue;
-    }
-    await logContentChange(loaded, targets, [], '');
+    if (!fromElsewhere(id, loaded.hash)) changed.add(id);
+    await logTextChange(loaded, links, [], '');
   }
-  for (const [path, loaded] of sameContent) {
-    if (rebuild) {
-      await writeNote(loaded);
-      indexed++;
-    } else {
-      // Touched, or its role changed: the content (and so sections and links) is the same.
-      const before = prior.get(path) as NoteRecord;
-      await noteStore.upsertNote({
-        ...before,
-        mtime: loaded.file.mtime,
-        role: loaded.file.role,
-        date: loaded.file.date,
-      });
+  for (const loaded of sameText.values()) {
+    await writeNote(loaded);
+    if (rebuild) indexed++;
+  }
+  // A note whose text is gone (deleted from a text store) is a change; one
+  // that only left the index (unplaced, excluded) was recorded where that happened.
+  for (const id of gone) {
+    if ((await text.stat(id)) === undefined && !fromElsewhere(id, null) && placed(names, id)) {
+      changed.add(id);
     }
   }
-  for (const path of deleted) if (!fromElsewhere(path, null)) changed.add(path);
 
-  // --- Notes whose links may resolve differently now that the set of notes
-  // changed: those with a link whose name matches an added or removed path.
-  let relinked = 0;
-  if (pathSetChanged) {
-    const touchedNames = new Set([...added.keys(), ...missing].map(nameKey));
-    const addedNames = new Set([...added.keys()].map(nameKey));
-    const carried = new Map<string, string>(); // dangling key -> new memo
-    for (const [oldPath] of prior) {
-      if (deletedSet.has(oldPath)) continue;
-      const newPath = movedToOf.get(oldPath) ?? oldPath;
-      const targets = await priorTargets(oldPath);
-      if (!targets.some((t) => touchedNames.has(nameKey(t)))) continue;
-
-      // Dangling carry-over: a link that dangled and now resolves to a new memo.
-      if (logEvents) {
-        for (const target of targets) {
-          if (!addedNames.has(nameKey(target)) || isExcludedLink(target, oldPath)) continue;
-          const was = oldResolver.resolve(target, oldPath);
-          if (was.kind !== 'dangling' || carried.has(was.key)) continue;
-          // An attachment link that dangled was ignored: it has no history to carry.
-          if (markdown.hasNonMarkdownExtension(target)) continue;
-          const is = resolver.resolve(target, newPath);
-          if (is.kind !== 'resolved' || !added.has(is.path)) continue;
-          if (!markdown.isScoredRole(files.get(is.path)?.role)) continue;
-          if (fromElsewhere(is.path, (added.get(is.path) as Loaded).hash)) continue;
-          carried.set(was.key, is.path);
-        }
+  // Notes not re-read whose links' `dangling` flags may be stale (a target
+  // placed or unplaced since): rewrite their links from the stored list.
+  if (!rebuild && (rerender.size > 0 || renderAll)) {
+    for (const id of files.keys()) {
+      if (changedText.has(id) || added.has(id) || sameText.has(id)) continue;
+      const links = await noteStore.linksFrom(id);
+      const next = links.map((l) => ({ target: l.target, dangling: !placed(names, l.target) }));
+      if (next.some((l, i) => l.dangling !== (links[i] as NoteLink).dangling)) {
+        await noteStore.replaceLinks(id, next);
       }
-
-      // Re-resolve the stored links of notes this pass did not rewrite.
-      if (
-        !changedContent.has(oldPath) &&
-        !added.has(newPath) &&
-        !(rebuild && sameContent.has(oldPath))
-      ) {
-        await noteStore.replaceLinks(oldPath, resolveLinks(targets, oldPath));
-        relinked++;
-      }
-    }
-    for (const [key, path] of [...carried].sort(([a], [b]) => (a < b ? -1 : 1))) {
-      const hash = (added.get(path) as Loaded).hash;
-      logEntries.push({
-        id: await derivedId('rename', key, path, hash),
-        kind: 'rename',
-        item: key,
-        to: path,
-        time: now,
-        client,
-      });
-      events.rename++;
     }
   }
 
   // --- Bookkeeping.
-  const nextPrints: Record<string, string> = {};
-  for (const file of files.values()) nextPrints[file.path] = file.fingerprint;
+  const nextPrints: Record<NoteId, string> = {};
+  for (const file of files.values()) nextPrints[file.id] = file.fingerprint;
+  for (const id of keep) if (prints[id] !== undefined) nextPrints[id] = prints[id] as string;
   await writeFingerprints(indexMeta, nextPrints);
+  await writeIndexNamesRevision(indexMeta, opts.namesRevision);
   // `resetIndex` deleted the marker on a rebuild; the rebuilt index has a baseline again.
   if (baseline || rebuild) await indexMeta.set(META_BASELINE, String(now));
   if ((await meta.get(META_FIRST_INDEXED)) === undefined) {
     await meta.set(META_FIRST_INDEXED, String(now));
   }
 
-  // Renames first, so the log reads in the order things happened in this pass.
-  logEntries.sort((a, b) => Number(b.kind === 'rename') - Number(a.kind === 'rename'));
   if (logEntries.length > 0) await stores.events.append(logEntries, { now });
 
   const changedList = logEvents ? [...changed].sort() : [];
-  // With `record: false`, `changed` is not reported either: nothing is uncommitted.
   if (changedList.length > 0) {
     await writeUncommitted(meta, [...(await readUncommitted(meta)), ...changedList]);
   }
 
-  let folded = { events: 0, renames: 0 };
+  let folded = { events: 0 };
   if (rebuild) {
     // Refold inside the transaction, so no reader sees the scores half rebuilt.
     const f = await rebuildScores(stores.events, stores.scores, foldOptions(config));
-    folded = { events: f.events, renames: f.renames };
+    folded = { events: f.events };
   }
 
   return {
     scanned: files.size,
     indexed,
-    removed: deleted.length,
-    renamed: moves.length,
-    relinked,
+    removed: gone.length,
+    rerendered,
     events,
     warnings,
     changed: changedList,
@@ -620,36 +645,29 @@ export async function runIndexPass(opts: IndexPassOptions): Promise<IndexSummary
     rebuild = true;
     notes.push('the keyword index was built with other analyzer options, so it was rebuilt');
   }
+  const classifier = opts.classifier ?? markdown.createRoleClassifier(config.roles);
 
-  // Notes sync recorded as being written from elsewhere (indexing/state.ts).
+  // Notes sync recorded as being written from elsewhere (./state.ts).
   const pendingRemote = await readPendingRemote(stores.meta);
   const hasPending = Object.keys(pendingRemote).length > 0;
 
   let result: PassResult;
   if (rebuild) {
-    result = await stores.indexTransaction(() => indexChanges(opts, true, pendingRemote));
+    result = await stores.indexTransaction(() =>
+      indexChanges(opts, classifier, true, pendingRemote),
+    );
   } else {
-    const classifier = opts.classifier ?? markdown.createRoleClassifier(config.roles);
-    const listing = await listContent(opts.content, classifier);
-    const forced = (opts.paths?.length ?? 0) > 0 || hasPending;
-    if (forced || !(await upToDate(stores, listing))) {
+    const listing = await listNotes(opts.text, opts.names, classifier);
+    const forced = (opts.ids?.length ?? 0) > 0 || (opts.renamed?.length ?? 0) > 0 || hasPending;
+    if (
+      forced ||
+      !(await upToDate(stores, listing, opts.namesRevision, new Set(opts.keep ?? [])))
+    ) {
       result = await stores.indexTransaction(() =>
-        indexChanges({ ...opts, classifier }, false, pendingRemote),
+        indexChanges(opts, classifier, false, pendingRemote),
       );
     } else {
-      result = {
-        scanned: listing.files.size,
-        indexed: 0,
-        removed: 0,
-        renamed: 0,
-        relinked: 0,
-        events: { edit: 0, mention: 0, rename: 0 },
-        warnings: [],
-        changed: [],
-        baseline: false,
-        rebuilt: false,
-        folded: { events: 0, renames: 0 },
-      };
+      result = emptyResult(listing.size);
     }
   }
 
@@ -660,11 +678,11 @@ export async function runIndexPass(opts: IndexPassOptions): Promise<IndexSummary
   return {
     ...result,
     warnings: [...notes, ...result.warnings],
-    folded: {
-      events: result.folded.events + fold.events,
-      renames: result.folded.renames + fold.renames,
-    },
+    folded: { events: result.folded.events + fold.events },
     rebuilt: result.rebuilt || fold.rebuilt,
+    unknown: [],
+    missing: [],
+    adopted: [],
     ms: Math.round((performance.now() - started) * 10) / 10,
   };
 }

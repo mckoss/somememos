@@ -1,49 +1,46 @@
-// An offline copy's sync state (PLAN.md section 7): what it has pulled from
-// and pushed to its server. Durable meta (beside the event log, never deleted
-// by `resetIndex`), one JSON value under `sync.state`:
+// An offline copy's sync state (PLAN.md section 7, "Sync protocol, version
+// 2"): what it has pulled from and pushed to its server. Durable meta (beside
+// the event log, never deleted by `resetIndex`), one JSON value under
+// `sync.state`, with `version: 2`:
 //
-// - `since`: the last server mutation number this copy applied. The next
-//   request asks for everything after it.
+// - `since`: the copy's base, the last server mutation number it applied.
+//   The next request asks for everything after it.
 // - `pushedEventSeq` / `pushedChangeSeq`: the local `seq` of the last event
 //   and change record the server acknowledged. The next request pushes the
-//   entries after them. Entries that arrived from the server are skipped over
-//   when nothing local is waiting before them (see `applySync`), so they are
-//   not pushed back; when they are, the server ignores them as duplicates.
-// - `bases`: for each note, the content hash it had at the last sync (the
-//   server's version). A note whose hash differs is a local edit to push with
-//   that base; a base with no note is a local delete (or, with the same hash
-//   at a new path, a rename); a note with no base is a local create.
+//   events and change records after them. Name entries are not pushed by
+//   cursor: every pending one is sent as a `name` op until the server settles
+//   it (`EventLog.settleNames`).
+// - `bases`: for each note id, the hash of its stored form at the last sync
+//   (the server's version). A note whose hash differs is a local edit to push
+//   with that base (`write`); a base whose note has no text any more is a
+//   local delete; a note with text and no base is new to the server.
 // - `lastSyncAt`: when a sync last completed, Unix seconds.
 // - `configRevision` / `configKey`: the server's shared-config revision this
-//   copy last agreed with, and `sharedConfigKey` of that config. A copy whose
-//   config no longer has that key changed it locally (and pushes it before
-//   the next sync). 0 / null: not known yet (the first sync compares).
+//   copy last agreed with, and `sharedConfigKey` of that config. 0 / null:
+//   not known yet (the first sync compares).
+// - `conflictCopies`: the conflict copies this copy made, each with the note
+//   it belongs to (copy id → original id). Forgotten once the copy has no text.
+//
+// A state written by version 1 (keyed by path, no `version`) cannot be
+// mapped to ids; it reads as the empty state, so the copy starts again from
+// the server (PLAN.md section 4, "Upgrading").
 
-import type { MetaStore } from '../storage/types.js';
+import type { MetaStore, NoteId } from '../storage/types.js';
 
 export const META_SYNC_STATE = 'sync.state';
+
+/** The format of the stored state. */
+export const SYNC_STATE_VERSION = 2;
 
 export interface SyncState {
   readonly since: number;
   readonly pushedEventSeq: number;
   readonly pushedChangeSeq: number;
-  readonly bases: Readonly<Record<string, string>>;
+  readonly bases: Readonly<Record<NoteId, string>>;
   readonly lastSyncAt: number | null;
   readonly configRevision: number;
   readonly configKey: string | null;
-  /**
-   * Notes the server refused with `NAME_CLASH` (a note and a folder would
-   * share a name), sorted. They stay on this copy and are not sent again
-   * while a note is at that path; a note that moves away is forgotten here.
-   */
-  readonly nameClash: readonly string[];
-  /**
-   * The conflict copies this copy made, each with the note it belongs to
-   * (copy path → original path). A copy is not always beside its note
-   * (`conflictCopyPath` may put it in a memo folder), so its name alone
-   * cannot say. Forgotten once the copy is gone.
-   */
-  readonly conflictCopies: Readonly<Record<string, string>>;
+  readonly conflictCopies: Readonly<Record<NoteId, NoteId>>;
 }
 
 export const EMPTY_SYNC_STATE: SyncState = Object.freeze({
@@ -54,14 +51,23 @@ export const EMPTY_SYNC_STATE: SyncState = Object.freeze({
   lastSyncAt: null,
   configRevision: 0,
   configKey: null,
-  nameClash: Object.freeze([]),
   conflictCopies: Object.freeze({}),
 });
 
 const nonNegativeInteger = (value: unknown): number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 
-/** The stored sync state, or the empty state when there is none (or it is unreadable). */
+function stringMap(value: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (typeof v === 'string') out[k] = v;
+    }
+  }
+  return out;
+}
+
+/** The stored sync state, or the empty state when there is none (or it is unreadable, or version 1). */
 export async function readSyncState(meta: MetaStore): Promise<SyncState> {
   const text = await meta.get(META_SYNC_STATE);
   if (text === undefined) return EMPTY_SYNC_STATE;
@@ -71,43 +77,42 @@ export async function readSyncState(meta: MetaStore): Promise<SyncState> {
   } catch {
     return EMPTY_SYNC_STATE;
   }
-  const bases: Record<string, string> = {};
-  if (value.bases && typeof value.bases === 'object') {
-    for (const [path, hash] of Object.entries(value.bases as Record<string, unknown>)) {
-      if (typeof hash === 'string') bases[path] = hash;
-    }
-  }
-  const conflictCopies: Record<string, string> = {};
-  if (value.conflictCopies && typeof value.conflictCopies === 'object') {
-    for (const [copy, original] of Object.entries(
-      value.conflictCopies as Record<string, unknown>,
-    )) {
-      if (typeof original === 'string') conflictCopies[copy] = original;
-    }
+  if (value === null || typeof value !== 'object' || value.version !== SYNC_STATE_VERSION) {
+    return EMPTY_SYNC_STATE;
   }
   return {
     since: nonNegativeInteger(value.since),
     pushedEventSeq: nonNegativeInteger(value.pushedEventSeq),
     pushedChangeSeq: nonNegativeInteger(value.pushedChangeSeq),
-    bases,
+    bases: stringMap(value.bases),
     lastSyncAt: typeof value.lastSyncAt === 'number' ? value.lastSyncAt : null,
     configRevision: nonNegativeInteger(value.configRevision),
     configKey: typeof value.configKey === 'string' ? value.configKey : null,
-    nameClash: Array.isArray(value.nameClash)
-      ? [...new Set(value.nameClash.filter((p): p is string => typeof p === 'string'))].sort()
-      : [],
-    conflictCopies,
+    conflictCopies: stringMap(value.conflictCopies),
   };
 }
 
+const sorted = (map: Readonly<Record<string, string>>): Record<string, string> => {
+  const out: Record<string, string> = {};
+  for (const k of Object.keys(map).sort()) out[k] = map[k] as string;
+  return out;
+};
+
 export async function writeSyncState(meta: MetaStore, state: SyncState): Promise<void> {
-  const bases: Record<string, string> = {};
-  for (const path of Object.keys(state.bases).sort()) bases[path] = state.bases[path] as string;
-  const nameClash = [...new Set(state.nameClash ?? [])].sort();
-  const conflictCopies: Record<string, string> = {};
-  const copies = state.conflictCopies ?? {};
-  for (const copy of Object.keys(copies).sort()) conflictCopies[copy] = copies[copy] as string;
-  await meta.set(META_SYNC_STATE, JSON.stringify({ ...state, bases, nameClash, conflictCopies }));
+  await meta.set(
+    META_SYNC_STATE,
+    JSON.stringify({
+      version: SYNC_STATE_VERSION,
+      since: state.since,
+      pushedEventSeq: state.pushedEventSeq,
+      pushedChangeSeq: state.pushedChangeSeq,
+      bases: sorted(state.bases),
+      lastSyncAt: state.lastSyncAt,
+      configRevision: state.configRevision,
+      configKey: state.configKey,
+      conflictCopies: sorted(state.conflictCopies ?? {}),
+    }),
+  );
 }
 
 /** Records the shared-config revision (and its config's key) this copy now agrees with. */

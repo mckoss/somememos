@@ -1,4 +1,4 @@
-// The sync protocol (PLAN.md section 7, "Sync protocol (first version)"): its
+// The sync protocol (PLAN.md section 7, "Sync protocol, version 2"): its
 // request and response shapes, limits and path rule, and an offline copy's
 // sync state. The engine implements a copy's side (`Engine.prepareSync`,
 // `Engine.applySync`, `engine.runSync`) and the store-as-is step both sides
@@ -66,6 +66,7 @@ export {
 export {
   EMPTY_SYNC_STATE,
   META_SYNC_STATE,
+  SYNC_STATE_VERSION,
   type SyncState,
   clearSyncState,
   recordConfigRevision,

@@ -143,6 +143,12 @@ export {
   utf8Length,
 } from './content.js';
 export {
+  META_WORKING_HASHES,
+  type WorkingFolderOptions,
+  createWorkingFolder,
+  isWorkingFolder,
+} from './working.js';
+export {
   V1_CONFLICT_COPY_MESSAGE,
   V1_CONVERSION_CLIENT,
   type ConvertV1Input,
