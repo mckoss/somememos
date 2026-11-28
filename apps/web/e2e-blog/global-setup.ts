@@ -79,6 +79,8 @@ async function api(base: string, method: string, path: string, body?: unknown) {
     method,
     headers: {
       authorization: `Bearer ${E2E_TOKEN}`,
+      // Every API request names sync protocol 2 (PLAN.md section 7).
+      'x-somememos-protocol': '2',
       ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
     },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),

@@ -4,7 +4,7 @@
   // line endings included (see editor-text.ts).
   import { onMount } from 'svelte';
   import { EditorView, keymap, highlightSpecialChars, tooltips } from '@codemirror/view';
-  import { EditorState, type Extension } from '@codemirror/state';
+  import { EditorState, Transaction, type Extension } from '@codemirror/state';
   import { defaultKeymap, history, historyKeymap, redo, undo } from '@codemirror/commands';
   import { markdown } from '@codemirror/lang-markdown';
   import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
@@ -17,12 +17,18 @@
   } from '@codemirror/autocomplete';
   import { tags } from '@lezer/highlight';
   import type { engine } from '@somememos/core';
-  import { lineSeparatorExtension, lineSeparatorFor, stateText } from '#lib/ui/editor-text.ts';
-  import { linkCompletions, openLinkBefore } from '#lib/ui/links.ts';
+  import {
+    lineSeparatorExtension,
+    lineSeparatorFor,
+    respellChanges,
+    stateText,
+  } from '#lib/ui/editor-text.ts';
+  import { linkCompletions, openLinkBefore, type OtherName } from '#lib/ui/links.ts';
 
   let {
     text,
     titles,
+    others = () => [],
     onchange,
     onsave,
     label = 'Note text',
@@ -31,6 +37,8 @@
     text: string;
     /** Notes for `[[` completion; read when completing, so it may change. */
     titles: () => readonly engine.NoteTitle[];
+    /** Other names of notes, for `[[` completion (they complete to the note's own name). */
+    others?: () => readonly OtherName[];
     onchange: (text: string) => void;
     onsave?: () => void;
     label?: string;
@@ -114,7 +122,7 @@
     const open = openLinkBefore(line.text.slice(0, ctx.pos - line.from));
     if (!open) return null;
     const from = line.from + open.from;
-    const options: Completion[] = linkCompletions(open.typed, titles()).map((c) => ({
+    const options: Completion[] = linkCompletions(open.typed, titles(), 30, others()).map((c) => ({
       label: c.label,
       detail: c.detail,
       type: 'text',
@@ -197,6 +205,30 @@
     view.dispatch({
       changes: { from: 0, to: view.state.doc.length, insert: next },
       userEvent: 'input.replace',
+    });
+  }
+
+  /**
+   * Takes the text a save read back (links respelled as the notes' current
+   * names), changing only the links that differ, outside the undo history,
+   * so the cursor stays where it was and nothing looks lost. Text typed
+   * since the save is kept: then nothing is changed.
+   */
+  export function respell(saved: string, next: string): void {
+    if (!view) return;
+    const current = stateText(view.state);
+    if (current !== saved || current === next) return;
+    if (view.state.lineBreak !== '\n' || lineSeparatorFor(next) !== '\n') {
+      // Positions count a CRLF as one character: replace the whole text instead.
+      setText(next);
+      return;
+    }
+    const changes = respellChanges(current, next);
+    if (changes.length === 0) return;
+    view.dispatch({
+      changes,
+      userEvent: 'input.respell',
+      annotations: Transaction.addToHistory.of(false),
     });
   }
 

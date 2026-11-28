@@ -6,7 +6,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { engine as coreEngine, storage, sync } from '@somememos/core';
+import { engine as coreEngine, names, storage, sync } from '@somememos/core';
 import { expect, it } from 'vitest';
 import {
   type TestServer,
@@ -23,7 +23,7 @@ interface ConfigClient {
   engine: coreEngine.Engine;
   config: storage.BrainConfig;
   readonly stores: storage.MemoryStores;
-  readonly content: storage.MemoryContentStore;
+  readonly text: storage.MemoryTextStore;
   readonly io: coreEngine.SharedConfigSync;
   /** The person changes the config on this copy (re-indexed, not yet pushed). */
   setRoles(roles: storage.BrainConfig['roles']): Promise<void>;
@@ -35,7 +35,7 @@ interface ConfigClient {
 function configClient(server: TestServer, brainId: string, id: string): ConfigClient {
   const now = server.now;
   const stores = storage.createMemoryStores({ now });
-  const content = storage.createMemoryContentStore({ now });
+  const text = storage.createMemoryTextStore({ now });
   const base = `/api/brains/${brainId}`;
   const viewOf = (body: { error: { config: sync.SharedConfig; revision: number } }) => ({
     revision: body.error.revision,
@@ -44,7 +44,7 @@ function configClient(server: TestServer, brainId: string, id: string): ConfigCl
   const client: ConfigClient = {
     id,
     stores,
-    content,
+    text,
     config: storage.parseBrainConfig({ clientId: id, roles: TEST_ROLES }),
     engine: undefined as unknown as coreEngine.Engine,
     io: {
@@ -76,9 +76,9 @@ function configClient(server: TestServer, brainId: string, id: string): ConfigCl
       ),
   };
   async function replace(next: storage.BrainConfig): Promise<void> {
-    await coreEngine.applyConfigChange({ stores, content, from: client.config, to: next, now });
+    await coreEngine.applyConfigChange({ stores, text, from: client.config, to: next, now });
     client.config = next;
-    client.engine = coreEngine.createEngine({ stores, content, config: next, now });
+    client.engine = coreEngine.createEngine({ stores, text, config: next, now });
   }
   async function send(request: sync.SyncRequest): Promise<sync.SyncResponse> {
     const r = await server.request('POST', `${base}/sync`, request);
@@ -88,8 +88,29 @@ function configClient(server: TestServer, brainId: string, id: string): ConfigCl
     if (r.status !== 200) throw new Error(`sync failed: ${r.status} ${JSON.stringify(r.body)}`);
     return r.body as sync.SyncResponse;
   }
-  client.engine = coreEngine.createEngine({ stores, content, config: client.config, now });
+  client.engine = coreEngine.createEngine({ stores, text, config: client.config, now });
   return client;
+}
+
+/** A copy's name table (its effective names, excluded objects included). */
+async function tableOf(c: ConfigClient): Promise<names.NameTable> {
+  await c.engine.names(); // brings the stored history in step
+  return storage.namesAt(c.stores.names);
+}
+
+/** The stored text a copy holds at `path`, excluded or not. */
+async function textAt(c: ConfigClient, path: string): Promise<string | undefined> {
+  const id = (await tableOf(c)).lookupNote(path);
+  return id === undefined ? undefined : c.text.snapshot()[id];
+}
+
+/** The paths of the notes a copy holds text for (unplaced ones left out). */
+async function pathsOf(c: ConfigClient): Promise<string[]> {
+  const t = await tableOf(c);
+  return Object.keys(c.text.snapshot())
+    .map((id) => t.path(id))
+    .filter((p): p is string => p !== null)
+    .sort();
 }
 
 const HIDDEN_ROLES = { ...TEST_ROLES, excluded: ['private/', 'memos/hidden/'] };
@@ -164,7 +185,8 @@ describePg('shared config', () => {
       await a.engine.readNote('memos/hidden/quiet.md');
       expect((await a.sync()).config).toBe('in-step');
       await b.sync();
-      expect(b.content.snapshot()['memos/hidden/quiet.md']).toContain('heron marsh');
+      expect(await textAt(b, 'memos/hidden/quiet.md')).toContain('heron marsh');
+      const quiet = (await tableOf(a)).lookupNote('memos/hidden/quiet.md') as string;
 
       // An event about the hidden note that the phone never pulled before the change.
       await a.engine.readNote('memos/hidden/quiet.md');
@@ -182,10 +204,10 @@ describePg('shared config', () => {
       expect((await server.request('GET', '/api/brains/garden/config')).body.revision).toBe(2);
       expect(await serverSearch(server, 'garden', 'heron')).toEqual(['memos/open.md']);
       // The server keeps the note in its repository; the laptop keeps its copy.
-      const file = join(server.dataDir, 'brains', 'garden', 'memos/hidden/quiet.md');
+      const file = join(server.dataDir, 'brains', 'garden', `${quiet}.md`);
       expect(existsSync(file)).toBe(true);
       expect(readFileSync(file, 'utf8')).toContain('heron marsh');
-      expect(a.content.snapshot()['memos/hidden/quiet.md']).toContain('heron marsh');
+      expect(await textAt(a, 'memos/hidden/quiet.md')).toContain('heron marsh');
       expect((await a.engine.syncStatus()).pending.notes).toBe(0);
 
       // The phone takes the new config on its next sync and keeps its copy too.
@@ -194,7 +216,7 @@ describePg('shared config', () => {
       expect((await b.engine.search('heron')).results.map((r) => r.path)).toEqual([
         'memos/open.md',
       ]);
-      expect(b.content.snapshot()['memos/hidden/quiet.md']).toContain('heron marsh');
+      expect(await textAt(b, 'memos/hidden/quiet.md')).toContain('heron marsh');
       // Saving there is refused now.
       await expect(b.engine.saveNote('memos/hidden/new.md', '# New\n')).rejects.toMatchObject({
         code: 'excluded',
@@ -205,15 +227,17 @@ describePg('shared config', () => {
       c.config = storage.parseBrainConfig({ clientId: 'tablet', roles: HIDDEN_ROLES });
       c.engine = coreEngine.createEngine({
         stores: c.stores,
-        content: c.content,
+        text: c.text,
         config: c.config,
         now: server.now,
       });
       await c.sync();
-      expect(Object.keys(c.content.snapshot())).toEqual(['memos/open.md']);
-      expect(
-        (await c.stores.events.readAfter(0)).some((e) => e.item.startsWith('memos/hidden/')),
-      ).toBe(false);
+      expect(await pathsOf(c)).toEqual(['memos/open.md']);
+      expect(Object.keys(c.text.snapshot())).toHaveLength(1);
+      // Nothing names the hidden note or its folder: no event, no name entry.
+      const log = await c.stores.events.readAfter(0);
+      expect(log.some((e) => (e.kind === 'name' ? e.record.id : e.item) === quiet)).toBe(false);
+      expect(log.some((e) => e.kind === 'name' && e.record.name === 'hidden')).toBe(false);
 
       // The phone accepts the folder again: it comes back everywhere, with its
       // history, and nothing counts as a new edit.
@@ -227,15 +251,21 @@ describePg('shared config', () => {
         editsBefore,
       );
       await a.sync();
-      await c.sync();
-      expect(c.content.snapshot()['memos/hidden/quiet.md']).toContain('heron marsh');
-      expect((await c.engine.search('marsh')).results.map((r) => r.path)).toEqual([
+      // A copy that synced while the folder was excluded never had its names
+      // (name entries keep their numbers; config-sync.ts): it takes them by
+      // syncing from the start. A copy made now receives everything.
+      const d = configClient(server, 'garden', 'desktop');
+      await d.sync();
+      expect(await textAt(d, 'memos/hidden/quiet.md')).toContain('heron marsh');
+      expect((await d.engine.search('marsh')).results.map((r) => r.path)).toEqual([
         'memos/hidden/quiet.md',
       ]);
+      await c.sync();
       await a.sync();
       await b.sync();
       const ids = await idsOf(b);
-      expect(await idsOf(c)).toEqual(ids);
+      expect(await idsOf(d)).toEqual(ids);
+      expect((await idsOf(c)).changes).toEqual(ids.changes);
       // The laptop also has the read it logged just before excluding the
       // folder: it was never sent, and stays on the laptop only.
       const laptop = await idsOf(a);
@@ -325,21 +355,22 @@ describePg('shared config', () => {
     await old.engine.saveNote('memos/two.md', '# Two\n\nfern\n');
     const r = await old.syncLikeAnOldClient();
     expect(r.conflicts).toEqual([]);
-    expect(Object.keys(old.content.snapshot()).sort()).toEqual(['memos/one.md', 'memos/two.md']);
+    expect(await pathsOf(old)).toEqual(['memos/one.md', 'memos/two.md']);
     // A raw request with a stale revision is refused and applies nothing.
     const stale = await server.request('POST', '/api/brains/garden/sync', {
       since: 0,
       configRevision: 1,
       events: [],
       changes: [],
-      edits: [
+      ops: [
         {
-          id: 'e1',
-          op: 'write',
-          path: 'memos/three.md',
-          baseHash: null,
-          text: '# Three\n',
+          seq: 1,
+          op: 'name',
+          id: 'entry-three',
+          time: server.now(),
+          record: names.createNoteRecord('n_0000000000000003', names.ROOT_FOLDER_ID, 'three'),
         },
+        { seq: 2, op: 'write', id: 'n_0000000000000003', baseHash: null, text: '# Three\n' },
       ],
     });
     expect(stale.status).toBe(409);

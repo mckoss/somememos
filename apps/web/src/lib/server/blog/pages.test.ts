@@ -168,11 +168,15 @@ describePg('the public blog pages', () => {
     // Links: to a published post, a link; to a private memo or a draft, the visible text only.
     expect(pi.body).toContain('<a href="/blog/garden/2026/04/01/spring-garden">my garden</a>');
     expect(pi.body).toMatch(/and recipe-box and draft-idea\./);
-    // No front matter, path, brain id or token anywhere.
-    for (const page of [index, pi]) {
+    // No front matter, path, brain id, stored note id or token anywhere.
+    const spring = await get('/blog/garden/2026/04/01/spring-garden');
+    const about = await get('/blog/garden/p/about');
+    const feed0 = await get('/blog/garden/feed.xml');
+    for (const page of [index, pi, spring, about, feed0]) {
       expect(page.body).not.toMatch(
         /published: true|memos\/|diary\/|sources\/|blog\/2026\/|garden-brain/,
       );
+      expect(page.body).not.toMatch(/id:|post:|[nfl]_[0-9a-z]{16}/);
       expect(page.body).not.toContain(TOKEN);
       expect(JSON.stringify([...page.headers])).not.toMatch(/garden-brain|memos|token/i);
     }

@@ -13,7 +13,7 @@
 import sqlite3InitModule, { type SAHPoolUtil } from '@sqlite.org/sqlite-wasm';
 import { describeEngineConformance } from '@somememos/core/testing/engine';
 import { describeStorageConformance } from '@somememos/core/testing/storage';
-import { createSqliteContentStore, createSqliteStores } from '@somememos/sqlite-store';
+import { createSqliteStores, createSqliteTextStore } from '@somememos/sqlite-store';
 import type { storage } from '@somememos/core';
 import type { RunnerTask, SerializedConfig, VitestTestRunner } from 'vitest';
 import { collectTests, startTests } from 'vitest/internal/browser';
@@ -105,7 +105,7 @@ function register(): void {
     };
   });
 
-  describeEngineConformance('sqlite-wasm on OPFS, content table', async ({ now, analyzer }) => {
+  describeEngineConformance('sqlite-wasm on OPFS, text table', async ({ now, analyzer }) => {
     await roomForTwo();
     const base = `/e${++seq}`;
     const events = db(`${base}/events.sqlite`);
@@ -115,9 +115,11 @@ function register(): void {
       now,
       ...(analyzer ? { analyzer } : {}),
     });
+    // The stores first: they create (or convert) the original-data file the
+    // text table lives in.
     return {
       stores,
-      content: createSqliteContentStore(events, { now }),
+      text: createSqliteTextStore(events, { now }),
       dispose: () => unlinkUnder(base),
     };
   });

@@ -31,15 +31,26 @@ export interface Draft {
   readonly text: string;
   /** The hash the edit started from (null for a new note). */
   readonly baseHash: string | null;
+  /** The names revision the text's links were written against (null for a new note, or an older draft). */
+  readonly namesRevision: number | null;
   readonly message: string;
   /** Unix milliseconds. */
   readonly savedAt: number;
 }
 
-const draftKey = (path: string) => `somememos:draft:${path}`;
+const storageKey = (key: string) => `somememos:draft:${key}`;
 
-export function loadDraft(path: string): Draft | null {
-  const raw = readStorage('local', draftKey(path));
+/**
+ * Which draft: a note's id (so a draft survives a rename), or the path for a
+ * note that doesn't exist yet. Drafts written before notes had ids are under
+ * their path, which is still read.
+ */
+export function draftKey(id: string | null, path: string): string {
+  return id === null ? path : `id:${id}`;
+}
+
+export function loadDraft(key: string): Draft | null {
+  const raw = readStorage('local', storageKey(key));
   if (!raw) return null;
   try {
     const d = JSON.parse(raw) as Partial<Draft>;
@@ -47,6 +58,10 @@ export function loadDraft(path: string): Draft | null {
     return {
       text: d.text,
       baseHash: typeof d.baseHash === 'string' ? d.baseHash : null,
+      namesRevision:
+        typeof d.namesRevision === 'number' && Number.isSafeInteger(d.namesRevision)
+          ? d.namesRevision
+          : null,
       message: typeof d.message === 'string' ? d.message : '',
       savedAt: d.savedAt,
     };
@@ -55,12 +70,12 @@ export function loadDraft(path: string): Draft | null {
   }
 }
 
-export function saveDraft(path: string, draft: Draft): boolean {
-  return writeStorage('local', draftKey(path), JSON.stringify(draft));
+export function saveDraft(key: string, draft: Draft): boolean {
+  return writeStorage('local', storageKey(key), JSON.stringify(draft));
 }
 
-export function clearDraft(path: string): void {
-  writeStorage('local', draftKey(path), null);
+export function clearDraft(key: string): void {
+  writeStorage('local', storageKey(key), null);
 }
 
 /**
@@ -72,7 +87,7 @@ export function clearAllDrafts(): number {
     const keys: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
-      if (key !== null && key.startsWith(draftKey(''))) keys.push(key);
+      if (key !== null && key.startsWith(storageKey(''))) keys.push(key);
     }
     for (const key of keys) localStorage.removeItem(key);
     return keys.length;

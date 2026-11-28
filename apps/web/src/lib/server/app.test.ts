@@ -8,9 +8,13 @@ import { resetServerApp } from './app.ts';
 
 type Handler = (event: unknown) => Promise<Response>;
 
+/** A request event, with the protocol header every API client sends (sync protocol 2). */
 function event(method: string, path: string, headers: Record<string, string> = {}) {
   return {
-    request: new Request(`http://localhost${path}`, { method, headers }),
+    request: new Request(`http://localhost${path}`, {
+      method,
+      headers: { 'x-somememos-protocol': '2', ...headers },
+    }),
     getClientAddress: () => '127.0.0.1',
   };
 }
@@ -60,6 +64,17 @@ describe('the /api endpoint', () => {
       event('GET', '/api/brains', { authorization: 'Bearer whatever-token-0123456789' }),
     );
     expect(api.status).toBe(503);
+  });
+
+  it('refuses a client of another sync protocol plainly, before anything else', async () => {
+    const r = await (endpoint.GET as Handler)({
+      request: new Request('http://localhost/api/brains', { method: 'GET' }),
+      getClientAddress: () => '127.0.0.1',
+    });
+    expect(r.status).toBe(426);
+    const body = await r.json();
+    expect(body.error.code).toBe('protocol-mismatch');
+    expect(r.headers.get('x-somememos-protocol')).toBe('2');
   });
 
   it('refuses cross-origin requests', async () => {

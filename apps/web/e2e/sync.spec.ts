@@ -92,7 +92,12 @@ test('a device uploads, another downloads; an edit with its message reaches the 
   // Automatic sync, a few seconds after the save.
   await expect(a.getByTestId('sync-indicator')).toHaveAttribute('data-state', /waiting|syncing/);
   await expectSynced(a);
-  await expect.poll(async () => (await syncCall(a, 'status')).pending.notes).toBe(0);
+  await expect
+    .poll(async () => {
+      const p = (await syncCall(a, 'status')).pending;
+      return p.notes + p.names;
+    })
+    .toBe(0);
 
   // B picks it up on its next sync ("Sync now").
   await openSyncSettings(b.page);
@@ -245,10 +250,15 @@ test('a rename and a delete reach the other device', async ({ browser, page }, i
   const from = await memo(a, 4);
   const gone = await memo(a, 5);
   const to = from.replace(/\.md$/, '-renamed.md');
-  await engineCall(a, 'renameNote', from, to, { message: 'renamed on device one' });
+  await engineCall(a, 'move', from, to, { message: 'renamed on device one' });
   await engineCall(a, 'deleteNote', gone, { message: 'deleted on device one' });
   await expectSynced(a);
-  await expect.poll(async () => (await syncCall(a, 'status')).pending.notes).toBe(0);
+  await expect
+    .poll(async () => {
+      const p = (await syncCall(a, 'status')).pending;
+      return p.notes + p.names;
+    })
+    .toBe(0);
   await syncCall(b.page, 'syncNow');
   const onB = await titles(b.page);
   expect(onB).toContain(to);

@@ -33,3 +33,57 @@ export function exactState(text: string, extensions: Extension[] = []): EditorSt
 export function stateText(state: EditorState): string {
   return state.sliceDoc();
 }
+
+/** One replacement in the editor's text: `[from, to)` becomes `insert`. */
+export interface TextChange {
+  readonly from: number;
+  readonly to: number;
+  readonly insert: string;
+}
+
+const WIKI_LINK = /!?\[\[([^[\]\n]*)\]\]/g;
+
+/**
+ * The smallest changes that turn `before` into `after`, for text that came
+ * back from a save with its links respelled (a link typed `[[topic]]` reads
+ * back as the note's current name, `[[Topic]]`; PLAN.md section 4). When the
+ * two differ only inside `[[…]]` links, each changed link is its own change,
+ * so the cursor and the selection keep their place everywhere else, and in a
+ * link that did not change. Otherwise one change covers everything between
+ * the common start and end. Empty when they are equal.
+ */
+export function respellChanges(before: string, after: string): TextChange[] {
+  if (before === after) return [];
+  const spans = (text: string) => [...text.matchAll(WIKI_LINK)];
+  const a = spans(before);
+  const b = spans(after);
+  if (a.length === b.length && a.length > 0) {
+    const changes: TextChange[] = [];
+    let ok = true;
+    let lastA = 0;
+    let lastB = 0;
+    for (let i = 0; i < a.length && ok; i++) {
+      const x = a[i] as RegExpMatchArray;
+      const y = b[i] as RegExpMatchArray;
+      const xs = x.index ?? 0;
+      const ys = y.index ?? 0;
+      // The text between links must be the same.
+      if (before.slice(lastA, xs) !== after.slice(lastB, ys)) ok = false;
+      else if (x[0] !== y[0]) changes.push({ from: xs, to: xs + x[0].length, insert: y[0] });
+      lastA = xs + x[0].length;
+      lastB = ys + y[0].length;
+    }
+    if (ok && before.slice(lastA) === after.slice(lastB)) return changes;
+  }
+  let start = 0;
+  const max = Math.min(before.length, after.length);
+  while (start < max && before.charCodeAt(start) === after.charCodeAt(start)) start++;
+  let end = 0;
+  while (
+    end < max - start &&
+    before.charCodeAt(before.length - 1 - end) === after.charCodeAt(after.length - 1 - end)
+  ) {
+    end++;
+  }
+  return [{ from: start, to: before.length - end, insert: after.slice(start, after.length - end) }];
+}

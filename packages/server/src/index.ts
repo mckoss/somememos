@@ -6,6 +6,7 @@
 export {
   type App,
   type AppOptions,
+  MUTATION_HEADER,
   type RequestInfo,
   createApp,
   createAppFromEnv,
@@ -25,6 +26,7 @@ export {
   tokenMatches,
 } from './auth.js';
 export {
+  type AtMutation,
   BRAIN_ID,
   type BrainContext,
   BrainError,
@@ -34,6 +36,7 @@ export {
   type BrainServiceOptions,
   CLIENT_ID,
   type CommittedChanges,
+  NeedsLockError,
   SERVER_CLIENT_ID,
   type StoredConfig,
   parseStoredConfig,
@@ -75,13 +78,32 @@ export {
   isCommitId,
   runGit,
 } from './git.js';
-export { createGitContentStore } from './git-content.js';
+export { createGitTextStore, noteFile, noteOfFile, snapshotTextStore } from './git-text.js';
+export {
+  NAMES_FILE,
+  type NamesFile,
+  type NamesFileObject,
+  namesFileOf,
+  parseNamesFile,
+  serializeNamesFile,
+  tableOfNamesFile,
+} from './names-file.js';
+export {
+  CONVERSION_MESSAGE,
+  type ConversionOutcome,
+  V1_PATHS_FILE,
+  type V1PathsFile,
+  convertBrain,
+} from './convert.js';
 export {
   type NoteHistory,
+  type NoteNameChange,
   type NoteVersion,
   type PastVersion,
   noteHistory,
   pastVersion,
 } from './history.js';
-export { PAGE_TEXT_BYTES, parseSyncRequest, readPage, runSync } from './sync.js';
+export { type ServerNames, isExcludedObject, revisionAt, serverNames } from './server-names.js';
+export { BatchRejected, applyBatch, parseBatch } from './batch.js';
+export { PAGE_TEXT_BYTES, type Page, parseSyncRequest, readPage, runSync } from './sync.js';
 export { TransactionPool } from './tx-pool.js';

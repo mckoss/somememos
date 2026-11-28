@@ -22,6 +22,17 @@
 
   type Phase = 'choose' | 'review' | 'working' | 'done';
 
+  /** True for an `events.jsonl` in export format 2 (it starts with its `format` line). */
+  function isIdExport(log: string): boolean {
+    const first = log.slice(0, Math.max(0, log.indexOf('\n')) || log.length).trim();
+    try {
+      const head = JSON.parse(first) as { type?: unknown; version?: unknown };
+      return head.type === 'format' && typeof head.version === 'number' && head.version >= 2;
+    } catch {
+      return false;
+    }
+  }
+
   let phase = $state<Phase>('choose');
   let picked = $state<PickedFile[]>([]);
   let rolesText = $state<RolesText>(rolesToText(brain.roles));
@@ -147,6 +158,18 @@
           };
         }
       }
+      logAdded = null;
+      // An export in format 2 names every note by its permanent id: its event
+      // log goes in first, so each file lands on the note (and the activity)
+      // it belongs to. A format 1 export (notes by path) goes in after the
+      // files, so its paths can be matched to the notes they name.
+      const idsFirst = zipLog !== null && isIdExport(zipLog);
+      if (idsFirst && zipLog !== null) {
+        progress = { done: 0, total: 0, stage: 'Importing the event log…' };
+        const added = await h.engine.importLog(zipLog);
+        logAdded = added.log.appended + added.changes.appended;
+        zipLog = null;
+      }
       progress = { done: 0, total: wanted.length, stage: 'Importing' };
       const r = await h.importFiles(read(), {
         onProgress: (p) => {
@@ -160,7 +183,6 @@
                 };
         },
       });
-      logAdded = null;
       if (zipLog !== null) {
         progress = { done: 0, total: 0, stage: 'Importing the event log…' };
         const added = await h.engine.importLog(zipLog);
@@ -289,6 +311,29 @@
         {#if result.excluded}{result.excluded} excluded files were never read.{/if}
         {#if logAdded !== null}Added {plural(logAdded, 'record')} from the event log.{/if}
       </p>
+      {#if result.renamed.length > 0}
+        <div class="notice" data-testid="import-renamed">
+          <p>
+            {result.renamed.length === 1
+              ? 'One file was imported under another name:'
+              : `${result.renamed.length} files were imported under other names:`}
+          </p>
+          <ul>
+            {#each result.renamed.slice(0, 50) as r (r.from)}
+              <li>
+                <code>{r.from}</code> is now <code>{r.to}</code>
+                <span class="hint">
+                  {r.reason === 'name-taken'
+                    ? '(another file in that folder has the same name apart from capitals)'
+                    : '(its folder already exists, spelled this way)'}
+                </span>
+              </li>
+            {/each}
+          </ul>
+          {#if result.renamed.length > 50}<p>…and {result.renamed.length - 50} more.</p>{/if}
+          <p>Rename any of them from the note’s page if you prefer another name.</p>
+        </div>
+      {/if}
       <p class="hint">
         A first import is the starting point: it adds no activity. Notes gain activity as you read,
         edit and link them.
