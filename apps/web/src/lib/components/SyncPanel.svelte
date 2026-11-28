@@ -411,7 +411,7 @@
       }}
     >
       <fieldset class="brains">
-        <legend>Which brain should this device sync with?</legend>
+        <legend>Which second brain should this device sync with?</legend>
         {#each brains as b (b.id)}
           <label class="brain">
             <input type="radio" name="brain" value={b.id} bind:group={choice} />
@@ -427,7 +427,7 @@
         {/each}
         <label class="brain">
           <input type="radio" name="brain" value="" bind:group={choice} />
-          <span>A new brain on the server</span>
+          <span>A new second brain on the server</span>
         </label>
         {#if choice === ''}
           <div class="field new-name">
@@ -494,7 +494,7 @@
   {#if view && view.pending.notes + view.pending.changes > 0}
     <p class="notice">
       {pendingText(view)} haven’t reached the server yet. They stay on this device and are sent if you
-      connect to the same brain again.
+      connect to the same second brain again.
     </p>
   {/if}
   {#snippet actions(close)}

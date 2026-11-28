@@ -41,7 +41,7 @@
 >
   <h3 id="config-conflict-h">The folder roles were changed on two devices</h3>
   <p>
-    This device and another one both changed how this brain’s folders are sorted, so sync is
+    This device and another one both changed how this second brain’s folders are sorted, so sync is
     stopped. Choose which to keep; every device then uses it. Notes are never deleted either way.
   </p>
   <div class="table" role="table" aria-label="Folder roles on each side">
@@ -66,8 +66,8 @@
   </div>
   <p class="hint">
     {#if rows.length > 0}The other folder roles are the same on both.{/if}
-    {#if otherSettingsDiffer}Other brain settings (half-lives, weights or search settings) differ
-      too.{/if}
+    {#if otherSettingsDiffer}Other second brain settings (half-lives, weights or search settings)
+      differ too.{/if}
   </p>
   <div class="actions">
     <button type="button" class="primary" disabled={busy} onclick={() => onchoose('mine')}>

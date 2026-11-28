@@ -35,7 +35,7 @@ test('the header shows the app version', async ({ page }) => {
     readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'),
   ) as { version: string };
   await expect(page.locator('header .version')).toHaveText(`v${version}`);
-  await expect(page.getByText('Your brain is empty')).toBeVisible();
+  await expect(page.getByText('Your second brain is empty')).toBeVisible();
 });
 
 test('import a folder, search, and explain a rank', async ({ page }) => {

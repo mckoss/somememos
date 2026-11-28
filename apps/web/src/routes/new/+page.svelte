@@ -54,7 +54,7 @@
       }
       if (!finalPath) {
         error =
-          'This brain has no folder for that kind of note. Set one up in More → Folder roles.';
+          'This second brain has no folder for that kind of note. Set one up in More → Folder roles.';
         return;
       }
       const path = finalPath.endsWith('.md') ? finalPath : `${finalPath}.md`;
@@ -112,7 +112,7 @@
     <details>
       <summary>File name: <code>{finalPath ?? '…'}</code></summary>
       <div class="field">
-        <label for="new-path">Path in the brain</label>
+        <label for="new-path">Path in the second brain</label>
         <input
           id="new-path"
           type="text"

@@ -26,7 +26,7 @@ test('screenshots of the main screens', async ({ page }, info) => {
   await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
 
   await page.goto('/');
-  await expect(page.getByText('Your brain is empty')).toBeVisible();
+  await expect(page.getByText('Your second brain is empty')).toBeVisible();
   await shot('01-empty');
 
   await importBrain(page, { blog: true });
@@ -104,6 +104,6 @@ test('screenshots of the main screens', async ({ page }, info) => {
   await nav(page, 'More');
   await expect(page.getByRole('heading', { level: 1, name: 'More' })).toBeVisible();
   await shot('16-more');
-  await page.getByRole('heading', { name: 'Brain status' }).scrollIntoViewIfNeeded();
+  await page.getByRole('heading', { name: 'Second brain status' }).scrollIntoViewIfNeeded();
   await shot('17-more-status');
 });

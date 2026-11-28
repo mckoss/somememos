@@ -3,7 +3,7 @@
 </script>
 
 <section class="card empty-brain">
-  <h2>Your brain is empty</h2>
+  <h2>Your second brain is empty</h2>
   <p>
     somememos keeps plain markdown notes on this device and learns what matters to you from how you
     use them: every read, edit and link adds to a note’s activity, and activity fades over a day, a

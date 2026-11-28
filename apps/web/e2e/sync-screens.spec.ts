@@ -57,7 +57,7 @@ test('screenshots of sync', async ({ browser, page }, info) => {
 
   await section(page).getByTestId('sync-token').fill(TEST_TOKEN);
   await section(page).getByRole('button', { name: 'Continue' }).click();
-  await section(page).getByRole('radio', { name: 'A new brain on the server' }).check();
+  await section(page).getByRole('radio', { name: 'A new second brain on the server' }).check();
   await section(page).getByTestId('sync-new-name').fill(brainId);
   await shoot(section(page), '02-choose-brain-new');
   await section(page).getByRole('button', { name: 'Next' }).click();

@@ -271,7 +271,7 @@ class BrainConnection {
       } else {
         call.reject(
           new BrainOwnerClosedError(
-            'The tab that was running the brain closed before it finished. Try again.',
+            'The tab that was running the second brain closed before it finished. Try again.',
           ),
         );
       }
@@ -314,7 +314,10 @@ class BrainConnection {
     const reply = (fields: { ok: boolean; value?: unknown; error?: WireError }): void =>
       this.post({ type: 'response', to: message.from, id: message.id, ...fields });
     if (!this.local) {
-      reply({ ok: false, error: toWireError(new Error('this tab is not running the brain')) });
+      reply({
+        ok: false,
+        error: toWireError(new Error('this tab is not running the second brain')),
+      });
       return;
     }
     try {

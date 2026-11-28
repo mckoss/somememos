@@ -89,7 +89,7 @@ export async function installSahPool(
       if (!isBusy(error)) throw error;
       if (Date.now() >= deadline) {
         throw new StorageBusyError(
-          'The brain is open in another tab or window of this app, which holds its files.',
+          'The second brain is open in another tab or window of this app, which holds its files.',
         );
       }
       await sleep(Math.min(100 * 2 ** attempt, 1000));

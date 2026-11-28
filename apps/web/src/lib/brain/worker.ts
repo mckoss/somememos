@@ -53,13 +53,13 @@ async function respond(message: RequestMessage): Promise<void> {
   try {
     let value: unknown;
     if (message.target === 'host' && message.method === 'open') {
-      if (service) throw new Error('the brain is already open in this worker');
+      if (service) throw new Error('the second brain is already open in this worker');
       service = open((message.args[0] ?? {}) as OpenRequest);
       service.catch(() => (service = undefined));
       const s = await service;
       value = { storage: s.storage, config: s.config };
     } else {
-      if (!service) throw new Error('the brain is not open');
+      if (!service) throw new Error('the second brain is not open');
       value = await (await service).handle(message.target, message.method, message.args);
     }
     scope.postMessage({ type: 'response', id, ok: true, value });
