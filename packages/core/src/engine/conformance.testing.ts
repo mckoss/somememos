@@ -757,7 +757,20 @@ export function describeEngineConformance(
         missing: [],
       });
       expect(status.names.pending).toBe(status.events.name);
+      // Activity leaves name records out: a fresh brain with only names has none.
+      expect(status.activity).toEqual({ edit: 2, mention: 1, read: 0, total: 3 });
+      expect(status.names.records).toBe(status.events.name);
+      expect(status.names.records).toBeGreaterThan(0);
       expect(status.fold.cursor).toBe(status.fold.lastSeq);
+      const named = await brain();
+      await named.engine.index();
+      await named.engine.move(
+        (await named.engine.saveNote('memos/x.md', '# X\n')).id as string,
+        'memos/y.md',
+      );
+      const before = await named.engine.status();
+      expect(before.names.records).toBeGreaterThan(0);
+      expect(before.activity.total).toBe(before.events.edit);
       const flat = await brain(configWith({}));
       expect(await code(flat.engine.diaryPath())).toBe('no-dated-pattern');
       expect(await code(flat.engine.ensureDiary())).toBe('no-dated-pattern');

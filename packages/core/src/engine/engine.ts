@@ -1067,12 +1067,15 @@ export function createEngine(options: EngineOptions): Engine {
           missing = scan.missing.filter((m) => ctx.roleAt(m.path) !== 'excluded');
         }
         const pending = (await stores.events.names()).filter((e) => e.state === 'pending').length;
+        const events = await stores.events.countByKind();
+        const activity = { read: events.read, edit: events.edit, mention: events.mention };
         return {
           clientId: ctx.config.clientId,
           notes: { total: notes.length, ...byRole },
           sections: (await stores.terms.statistics()).sectionCount,
           dangling: (await stores.notes.danglingTargets()).length,
-          events: await stores.events.countByKind(),
+          events,
+          activity: { ...activity, total: activity.read + activity.edit + activity.mention },
           changes: (await stores.events.changes()).length,
           uncommitted,
           unknown,
@@ -1081,6 +1084,7 @@ export function createEngine(options: EngineOptions): Engine {
             revision: head,
             working: ctx.working ? await ctx.working.revision() : null,
             pending,
+            records: events.name,
           },
           fold: {
             cursor: (await stores.scores.foldState()).cursor,

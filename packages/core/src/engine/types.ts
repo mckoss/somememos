@@ -16,6 +16,7 @@
 
 import type { IndexSummary } from '../indexing/pass.js';
 import type { Snippet } from '../keyword/snippet.js';
+import type { EventKind } from '../timescore/kinds.js';
 import type { FolderRolesConfig } from '../markdown/roles.js';
 import type { NameRecord } from '../names/records.js';
 import type { ObjectKind } from '../names/ids.js';
@@ -500,7 +501,15 @@ export interface EngineStatus {
   readonly sections: number;
   /** Distinct dangling link targets. */
   readonly dangling: number;
+  /**
+   * Every log entry by kind, name records included (`EventLog.countByKind`).
+   * Replicas that hold the same activity can still differ in `name` (a
+   * server's merges, a client's pending or rejected entries): to ask "is
+   * there any activity", or to compare replicas, read `activity`.
+   */
   readonly events: Readonly<Record<LogKind, number>>;
+  /** Activity events only (reads, edits, mentions), by kind: what scores are folded from. */
+  readonly activity: Readonly<Record<EventKind, number>> & { readonly total: number };
   /** Change records. */
   readonly changes: number;
   /** Notes changed since the last change record, sorted by path. */
@@ -515,6 +524,8 @@ export interface EngineStatus {
     readonly working: number | null;
     /** Name entries not yet accepted by a server. */
     readonly pending: number;
+    /** Name entries in the log, whatever their state (`events.name`). */
+    readonly records: number;
   };
   readonly fold: { readonly cursor: number; readonly lastSeq: number };
   /** When the brain was first indexed, Unix seconds; null if never. */
