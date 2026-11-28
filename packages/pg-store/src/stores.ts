@@ -1,12 +1,12 @@
-// `storage.Stores` and `storage.ContentStore` for one brain in the server's
+// `storage.Stores` and `storage.NoteTextStore` for one brain in the server's
 // Postgres database.
 
 import { keyword, storage } from '@somememos/core';
 import type pg from 'pg';
-import { ensureBrain } from './brains.js';
-import { PgContentStore } from './content-store.js';
+import { ensureBrain, logFormat } from './brains.js';
+import { PgTextStore } from './content-store.js';
 import { BrainDb, query } from './db.js';
-import { PgEventLog, PgMeta } from './event-log.js';
+import { PgEventLog, PgMeta, PgNameStore } from './event-log.js';
 import { PgNoteStore, PgScoreStore, PgTermIndex } from './index-stores.js';
 import { ensureMigrated } from './migrate.js';
 import { DERIVED_TABLES } from './schema.js';
@@ -77,6 +77,8 @@ async function readAnalyzer(
  * index's analyzer exactly as the SQLite store does (a brain whose index holds
  * sections keeps the analyzer it was built with; `terms.analyzerMismatch`
  * reports a difference, and `resetIndex({ analyzer })` changes it).
+ * Throws `storage.MigrationRequiredError` for a brain still in log format 1
+ * (`logFormat`): convert it with `convertBrainV1` first.
  *
  * Original data (events, change records, meta) is written in transactions of
  * its own; derived data joins a pending `indexTransaction`. `close()` only
@@ -89,10 +91,12 @@ export async function createPgStores(options: PgStoresOptions): Promise<PgStores
   const db = new BrainDb(pool, brainId);
   let analyzer: keyword.AnalyzerOptions;
   if (options.readOnly) {
+    await refuseFormat1(pool, brainId);
     analyzer = await readAnalyzer(db, requested);
   } else {
     await ensureMigrated(pool);
     await ensureBrain(pool, brainId, clock());
+    await refuseFormat1(pool, brainId);
     analyzer = await settleAnalyzer(db, requested);
   }
   const terms = new PgTermIndex(db, analyzer);
@@ -100,6 +104,7 @@ export async function createPgStores(options: PgStoresOptions): Promise<PgStores
   return {
     brainId,
     events: new PgEventLog(db, clock),
+    names: new PgNameStore(db),
     meta: new PgMeta(db, 'brain_meta'),
     scores: new PgScoreStore(db),
     notes: new PgNoteStore(db),
@@ -134,19 +139,32 @@ export async function createPgStores(options: PgStoresOptions): Promise<PgStores
   };
 }
 
-export interface PgContentStoreOptions {
+/** Throws `MigrationRequiredError` for a brain still in log format 1. */
+async function refuseFormat1(pool: pg.Pool, brainId: string): Promise<void> {
+  if ((await logFormat(pool, brainId)) === 1) {
+    throw new storage.MigrationRequiredError(
+      `brain ${brainId} is stored in log format 1; convert it with convertBrainV1 first`,
+    );
+  }
+}
+
+export interface PgTextStoreOptions {
   readonly pool: pg.Pool;
   readonly brainId: string;
   /** The clock for writes without an mtime, whole Unix seconds. Default: the system clock. */
   readonly now?: () => number;
 }
 
-/** A brain's note text in the `content` table (migrating and creating the brain as needed). */
-export async function createPgContentStore(
-  options: PgContentStoreOptions,
-): Promise<storage.ContentStore> {
+/**
+ * A brain's note text (stored form, by note id) in the `content` table,
+ * migrating and creating the brain as needed.
+ */
+export async function createPgTextStore(
+  options: PgTextStoreOptions,
+): Promise<storage.NoteTextStore> {
   const clock = options.now ?? storage.unixNow;
   await ensureMigrated(options.pool);
   await ensureBrain(options.pool, options.brainId, clock());
-  return new PgContentStore(new BrainDb(options.pool, options.brainId), clock);
+  await refuseFormat1(options.pool, options.brainId);
+  return new PgTextStore(new BrainDb(options.pool, options.brainId), clock);
 }

@@ -3,7 +3,7 @@
 // so inside `Stores.indexTransaction` it runs on that transaction's
 // connection.
 
-import { keyword, storage, timescore } from '@somememos/core';
+import { keyword, names, storage, timescore } from '@somememos/core';
 import { type BrainDb, type Queryable, query } from './db.js';
 
 const { compareStrings } = storage;
@@ -54,9 +54,9 @@ async function lockIndexState(q: Queryable, brainId: string): Promise<IndexState
 const SCORE_KEY_SEPARATOR = '\0';
 
 /**
- * Applies a batch's `last` ops and the burst state half of its `move` ops,
- * in op order, to the current state of the items they touch, and writes
- * those items' state back. Runs inside `applyFold`'s transaction.
+ * Applies a batch's `last` ops, in op order, to the current burst state of
+ * the items they touch, and writes those items' state back. Runs inside
+ * `applyFold`'s transaction.
  */
 async function applyBurstOps(
   q: Queryable,
@@ -77,14 +77,7 @@ async function applyBurstOps(
     const state = current.get(item) as Map<string, number>;
     state.set(kind, Math.max(state.get(kind) ?? -Infinity, time));
   };
-  for (const op of ops) {
-    if (op.type === 'last') put(op.item, op.kind, op.time);
-    else if (op.type === 'move' && op.from !== op.to) {
-      const from = current.get(op.from) as Map<string, number>;
-      for (const [kind, time] of from) put(op.to, kind, time);
-      from.clear();
-    }
-  }
+  for (const op of ops) if (op.type === 'last') put(op.item, op.kind, op.time);
   const outItems: string[] = [];
   const outKinds: string[] = [];
   const outTimes: number[] = [];
@@ -226,11 +219,7 @@ export class PgScoreStore implements storage.ScoreStore {
       for (const op of batch.ops) {
         storage.assertValidScoreOp(op, batch.halfLives);
         if (op.type === 'add') touched.add(op.item);
-        else if (op.type === 'last') burstTouched.add(op.item);
-        else if (op.from !== op.to) {
-          touched.add(op.from).add(op.to);
-          burstTouched.add(op.from).add(op.to);
-        }
+        else burstTouched.add(op.item);
       }
 
       // A canonical refold replaces everything, in this same transaction.
@@ -264,12 +253,6 @@ export class PgScoreStore implements storage.ScoreStore {
         for (const op of batch.ops) {
           if (op.type === 'add') {
             add(op.item, `${op.kind}${SCORE_KEY_SEPARATOR}${op.halfLife}`, op.logScore);
-          } else if (op.type === 'last') {
-            continue;
-          } else if (op.from !== op.to) {
-            const from = current.get(op.from) as Map<string, number>;
-            for (const [key, score] of from) add(op.to, key, score);
-            from.clear();
           }
         }
 
@@ -335,6 +318,7 @@ export class PgScoreStore implements storage.ScoreStore {
 // Notes and links
 
 interface NoteRow {
+  id: string;
   path: string;
   title: string;
   content_hash: string;
@@ -345,6 +329,7 @@ interface NoteRow {
 
 function toNote(row: NoteRow): storage.NoteRecord {
   return {
+    id: row.id,
     path: row.path,
     title: row.title,
     contentHash: row.content_hash,
@@ -354,7 +339,7 @@ function toNote(row: NoteRow): storage.NoteRecord {
   };
 }
 
-const NOTE_COLUMNS = 'path, title, content_hash, mtime, role, date';
+const NOTE_COLUMNS = 'id, path, title, content_hash, mtime, role, date';
 
 export class PgNoteStore implements storage.NoteStore {
   private readonly db: BrainDb;
@@ -365,30 +350,36 @@ export class PgNoteStore implements storage.NoteStore {
   async upsertNote(note: storage.NoteRecord): Promise<void> {
     storage.assertValidNote(note);
     await this.db.derived(
-      `INSERT INTO notes (brain_id, ${NOTE_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7)
-       ON CONFLICT (brain_id, path) DO UPDATE SET title = excluded.title,
+      `INSERT INTO notes (brain_id, ${NOTE_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       ON CONFLICT (brain_id, id) DO UPDATE SET path = excluded.path, title = excluded.title,
          content_hash = excluded.content_hash, mtime = excluded.mtime,
          role = excluded.role, date = excluded.date`,
-      [this.db.brainId, note.path, note.title, note.contentHash, note.mtime, note.role, note.date],
+      [
+        this.db.brainId,
+        note.id,
+        note.path,
+        note.title,
+        note.contentHash,
+        note.mtime,
+        note.role,
+        note.date,
+      ],
     );
   }
 
-  async removeNote(path: string): Promise<boolean> {
+  async removeNote(id: storage.NoteId): Promise<boolean> {
     const brainId = this.db.brainId;
     return this.db.derivedAtomic(async (q) => {
-      await query(q, `DELETE FROM links WHERE brain_id = $1 AND source = $2`, [brainId, path]);
-      const r = await query(q, `DELETE FROM notes WHERE brain_id = $1 AND path = $2`, [
-        brainId,
-        path,
-      ]);
+      await query(q, `DELETE FROM links WHERE brain_id = $1 AND source = $2`, [brainId, id]);
+      const r = await query(q, `DELETE FROM notes WHERE brain_id = $1 AND id = $2`, [brainId, id]);
       return (r.rowCount ?? 0) > 0;
     });
   }
 
-  async getNote(path: string): Promise<storage.NoteRecord | undefined> {
+  async getNote(id: storage.NoteId): Promise<storage.NoteRecord | undefined> {
     const { rows } = await this.db.derived<NoteRow>(
-      `SELECT ${NOTE_COLUMNS} FROM notes WHERE brain_id = $1 AND path = $2`,
-      [this.db.brainId, path],
+      `SELECT ${NOTE_COLUMNS} FROM notes WHERE brain_id = $1 AND id = $2`,
+      [this.db.brainId, id],
     );
     return rows[0] ? toNote(rows[0]) : undefined;
   }
@@ -403,60 +394,41 @@ export class PgNoteStore implements storage.NoteStore {
             `SELECT ${NOTE_COLUMNS} FROM notes WHERE brain_id = $1 AND role = $2`,
             [this.db.brainId, filter.role],
           );
-    return rows.map(toNote).sort((a, b) => compareStrings(a.path, b.path));
+    return rows
+      .map(toNote)
+      .sort((a, b) => compareStrings(a.path, b.path) || compareStrings(a.id, b.id));
   }
 
-  async replaceLinks(source: string, links: readonly storage.NoteLink[]): Promise<void> {
-    const byTarget = new Map<string, { dangling: boolean; display: string | null }>();
+  async replaceLinks(source: storage.NoteId, links: readonly storage.NoteLink[]): Promise<void> {
+    const byTarget = new Map<string, boolean>();
     for (const link of links) {
-      if (typeof link.target !== 'string' || link.target === '') {
-        throw new RangeError('link target must be a non-empty string');
-      }
-      byTarget.set(link.target, {
-        dangling: Boolean(link.dangling),
-        display: storage.linkDisplay(link) ?? null,
-      });
+      storage.assertValidLink(link);
+      byTarget.set(link.target, Boolean(link.dangling));
     }
     const brainId = this.db.brainId;
     await this.db.derivedAtomic(async (q) => {
       await query(q, `DELETE FROM links WHERE brain_id = $1 AND source = $2`, [brainId, source]);
       if (byTarget.size === 0) return;
-      const values = [...byTarget.values()];
       await query(
         q,
-        `INSERT INTO links (brain_id, source, target, dangling, display)
-         SELECT $1, $2, u.* FROM unnest($3::text[], $4::bool[], $5::text[])
-           AS u(target, dangling, display)`,
-        [
-          brainId,
-          source,
-          [...byTarget.keys()],
-          values.map((v) => v.dangling),
-          values.map((v) => v.display),
-        ],
+        `INSERT INTO links (brain_id, source, target, dangling)
+         SELECT $1, $2, u.* FROM unnest($3::text[], $4::bool[]) AS u(target, dangling)`,
+        [brainId, source, [...byTarget.keys()], [...byTarget.values()]],
       );
     });
   }
 
-  async linksFrom(source: string): Promise<storage.NoteLink[]> {
-    const { rows } = await this.db.derived<{
-      target: string;
-      dangling: boolean;
-      display: string | null;
-    }>(`SELECT target, dangling, display FROM links WHERE brain_id = $1 AND source = $2`, [
-      this.db.brainId,
-      source,
-    ]);
+  async linksFrom(source: storage.NoteId): Promise<storage.NoteLink[]> {
+    const { rows } = await this.db.derived<{ target: string; dangling: boolean }>(
+      `SELECT target, dangling FROM links WHERE brain_id = $1 AND source = $2`,
+      [this.db.brainId, source],
+    );
     return rows
-      .map((r) =>
-        r.display === null
-          ? { target: r.target, dangling: r.dangling }
-          : { target: r.target, dangling: r.dangling, display: r.display },
-      )
+      .map((r) => ({ target: r.target, dangling: r.dangling }))
       .sort((a, b) => compareStrings(a.target, b.target));
   }
 
-  async backlinks(target: string): Promise<string[]> {
+  async backlinks(target: storage.NoteId): Promise<storage.NoteId[]> {
     const { rows } = await this.db.derived<{ source: string }>(
       `SELECT source FROM links WHERE brain_id = $1 AND target = $2`,
       [this.db.brainId, target],
@@ -465,11 +437,11 @@ export class PgNoteStore implements storage.NoteStore {
   }
 
   async danglingTargets(): Promise<storage.DanglingCount[]> {
-    const { rows } = await this.db.derived<{ key: string; display: string | null }>(
-      `SELECT target AS key, display FROM links WHERE brain_id = $1 AND dangling`,
+    const { rows } = await this.db.derived<{ target: string }>(
+      `SELECT target FROM links WHERE brain_id = $1 AND dangling`,
       [this.db.brainId],
     );
-    return storage.danglingCounts(rows);
+    return storage.danglingCounts(rows.map((r) => r.target));
   }
 }
 
@@ -477,7 +449,7 @@ export class PgNoteStore implements storage.NoteStore {
 // Term index
 
 interface SectionRow {
-  path: string;
+  note: string;
   idx: number;
   title: string;
   heading: string | null;
@@ -491,8 +463,8 @@ interface SectionRow {
 
 function toSection(row: SectionRow): storage.StoredSection {
   return {
-    id: storage.sectionId(row.path, row.idx),
-    path: row.path,
+    id: storage.sectionId(row.note, row.idx),
+    note: row.note,
     index: row.idx,
     title: row.title,
     heading: row.heading,
@@ -504,7 +476,7 @@ function toSection(row: SectionRow): storage.StoredSection {
 }
 
 const SECTION_COLUMNS =
-  'path, idx, title, heading, body, start_line, end_line, title_len, heading_len, body_len';
+  'note, idx, title, heading, body, start_line, end_line, title_len, heading_len, body_len';
 
 /**
  * Inserts a note's sections and all their postings in one statement: the
@@ -528,12 +500,12 @@ JOIN s ON s.idx = p.idx`;
 
 /** Deletes a note's sections and their postings in one statement. */
 const DELETE_SECTIONS_AND_POSTINGS = `
-WITH d AS (DELETE FROM sections WHERE brain_id = $1 AND path = $2 RETURNING id)
+WITH d AS (DELETE FROM sections WHERE brain_id = $1 AND note = $2 RETURNING id)
 DELETE FROM postings WHERE brain_id = $1 AND section IN (SELECT id FROM d)`;
 
 /** The same, answering how many sections were deleted. */
 const DELETE_SECTIONS_AND_POSTINGS_RETURNING = `
-WITH d AS (DELETE FROM sections WHERE brain_id = $1 AND path = $2 RETURNING id),
+WITH d AS (DELETE FROM sections WHERE brain_id = $1 AND note = $2 RETURNING id),
      p AS (DELETE FROM postings WHERE brain_id = $1 AND section IN (SELECT id FROM d))
 SELECT count(*) AS n FROM d`;
 
@@ -564,11 +536,13 @@ export class PgTermIndex implements storage.TermIndex {
   }
 
   async replaceSections(
-    path: string,
+    note: storage.NoteId,
     title: string,
     sections: readonly storage.SectionInput[],
   ): Promise<void> {
-    if (typeof path !== 'string' || path === '') throw new RangeError('path must be non-empty');
+    if (typeof note !== 'string' || !names.isNoteId(note)) {
+      throw new RangeError('note must be a note id');
+    }
     const analyzed = sections.map((s) =>
       keyword.analyzeSection({ title, heading: s.heading ?? '', body: s.body }, this.current),
     );
@@ -612,11 +586,11 @@ export class PgTermIndex implements storage.TermIndex {
     });
     const brainId = this.db.brainId;
     await this.db.derivedAtomic(async (q) => {
-      await query(q, DELETE_SECTIONS_AND_POSTINGS, [brainId, path]);
+      await query(q, DELETE_SECTIONS_AND_POSTINGS, [brainId, note]);
       if (sections.length === 0) return;
       await query(q, INSERT_SECTIONS_AND_POSTINGS, [
         brainId,
-        path,
+        note,
         title,
         s.idx,
         s.heading,
@@ -636,10 +610,10 @@ export class PgTermIndex implements storage.TermIndex {
     });
   }
 
-  async removeSections(path: string): Promise<boolean> {
+  async removeSections(note: storage.NoteId): Promise<boolean> {
     const { rows } = await this.db.derived<{ n: number }>(
       `${DELETE_SECTIONS_AND_POSTINGS_RETURNING}`,
-      [this.db.brainId, path],
+      [this.db.brainId, note],
     );
     return (rows[0]?.n ?? 0) > 0;
   }
@@ -648,16 +622,16 @@ export class PgTermIndex implements storage.TermIndex {
     const parsed = storage.parseSectionId(id);
     if (!parsed) return undefined;
     const { rows } = await this.db.derived<SectionRow>(
-      `SELECT ${SECTION_COLUMNS} FROM sections WHERE brain_id = $1 AND path = $2 AND idx = $3`,
-      [this.db.brainId, parsed.path, parsed.index],
+      `SELECT ${SECTION_COLUMNS} FROM sections WHERE brain_id = $1 AND note = $2 AND idx = $3`,
+      [this.db.brainId, parsed.note, parsed.index],
     );
     return rows[0] ? toSection(rows[0]) : undefined;
   }
 
-  async sectionsOf(path: string): Promise<storage.StoredSection[]> {
+  async sectionsOf(note: storage.NoteId): Promise<storage.StoredSection[]> {
     const { rows } = await this.db.derived<SectionRow>(
-      `SELECT ${SECTION_COLUMNS} FROM sections WHERE brain_id = $1 AND path = $2 ORDER BY idx`,
-      [this.db.brainId, path],
+      `SELECT ${SECTION_COLUMNS} FROM sections WHERE brain_id = $1 AND note = $2 ORDER BY idx`,
+      [this.db.brainId, note],
     );
     return rows.map(toSection);
   }
@@ -718,7 +692,7 @@ export class PgTermIndex implements storage.TermIndex {
     options: { readonly withPositions: boolean },
   ): Promise<keyword.Posting[]> {
     const { rows } = await this.db.derived<{
-      path: string;
+      note: string;
       idx: number;
       title_len: number;
       heading_len: number;
@@ -728,7 +702,7 @@ export class PgTermIndex implements storage.TermIndex {
       body_tf: number;
       positions?: Uint8Array;
     }>(
-      `SELECT s.path, s.idx, s.title_len, s.heading_len, s.body_len,
+      `SELECT s.note, s.idx, s.title_len, s.heading_len, s.body_len,
               p.title_tf, p.heading_tf, p.body_tf${options.withPositions ? ', p.positions' : ''}
        FROM postings p JOIN sections s ON s.brain_id = p.brain_id AND s.id = p.section
        WHERE p.brain_id = $1 AND p.term = $2
@@ -738,7 +712,7 @@ export class PgTermIndex implements storage.TermIndex {
     return rows.map((r) => {
       const tf = { title: r.title_tf, heading: r.heading_tf, body: r.body_tf };
       const posting: keyword.Posting = {
-        id: storage.sectionId(r.path, r.idx),
+        id: storage.sectionId(r.note, r.idx),
         tf,
         lengths: { title: r.title_len, heading: r.heading_len, body: r.body_len },
         ...(options.withPositions
