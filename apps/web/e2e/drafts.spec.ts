@@ -8,10 +8,17 @@ import { clientGo, engineCall, typeAtEnd } from './fixtures.ts';
 const draftKeys = (page: Page) =>
   page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('somememos:draft:')));
 
+/** A draft is kept under the note's id (so it survives a rename), or its path while the note is new. */
 async function leaveADraft(page: Page, path: string, words: string) {
   await clientGo(page, `/edit/${path}`);
   await typeAtEnd(page, words);
-  await expect.poll(() => draftKeys(page)).toContain(`somememos:draft:${path}`);
+  const id = await engineCall<{ id: string }>(page, 'readNote', path, { record: false }).then(
+    (n) => n.id,
+    () => null,
+  );
+  await expect
+    .poll(() => draftKeys(page))
+    .toContain(id ? `somememos:draft:id:${id}` : `somememos:draft:${path}`);
 }
 
 test('drafts are removed on save, discard, delete and reset', async ({ page }) => {

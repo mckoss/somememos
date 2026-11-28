@@ -88,7 +88,7 @@ export interface SyncViewLike {
   failures: number;
   nextAttemptAt: number | null;
   conflicts: number;
-  pending: { notes: number; events: number; changes: number };
+  pending: { names: number; notes: number; events: number; changes: number };
   problem: { kind: string; message: string } | null;
   lastRun: { rounds: number } | null;
 }

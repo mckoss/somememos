@@ -143,7 +143,7 @@ test('edit, preview, link autocomplete and save', async ({ page }) => {
   expect(saved.text.startsWith(note.text)).toBe(true);
   expect(inserted).toMatch(/^\n\nSee also \[\[[^\]]+\]\] and \*\*bold\*\* words\.$/);
   expect((await status(page)).events.edit).toBe(editsBefore + 1);
-  const log = await engineCall<{ message: string | null }[]>(page, 'log', { path: note.path });
+  const log = await engineCall<{ message: string | null }[]>(page, 'log', { note: note.path });
   expect(log[0]?.message).toBe('update add a see-also link');
 });
 

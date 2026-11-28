@@ -3,11 +3,19 @@
 // conformance suites run elsewhere (../conformance, under Vitest).
 
 import sqlite3InitModule from '@sqlite.org/sqlite-wasm';
-import { installSahPool } from '#lib/brain/databases.ts';
+import { POOL_DIRECTORY, installSahPool } from '#lib/brain/databases.ts';
 import { openOo1Database, type Oo1Driver } from '#lib/brain/sqlite-driver.ts';
 
 export type ProbeRequest =
-  { cmd: 'hold'; value: string } | { cmd: 'read' } | { cmd: 'try-open'; busyWaitMs: number };
+  | { cmd: 'hold'; value: string }
+  | { cmd: 'read' }
+  | { cmd: 'try-open'; busyWaitMs: number }
+  /**
+   * Writes database files into the app's own pool, before the app opens it
+   * (../upgrade.spec.ts serves this harness on the app's origin to do so):
+   * a version 1 brain as an older app left it on the device.
+   */
+  | { cmd: 'seed'; files: { name: string; bytes: number[] }[] };
 
 // Listen first: a message that arrives while the module is still awaiting
 // (below) would otherwise be dropped.
@@ -38,6 +46,11 @@ async function handle(request: ProbeRequest): Promise<unknown> {
     }
     case 'read':
       return held?.prepare('SELECT v FROM kv WHERE k = :k').get({ k: 'x' }) ?? null;
+    case 'seed': {
+      const p = await installSahPool(sqlite3, { directory: POOL_DIRECTORY, busyWaitMs: 0 });
+      for (const f of request.files) await p.importDb(f.name, new Uint8Array(f.bytes));
+      return p.getFileNames();
+    }
     case 'try-open': {
       try {
         const p = await installSahPool(sqlite3, {
