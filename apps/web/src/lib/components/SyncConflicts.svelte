@@ -29,18 +29,19 @@
   });
 
   async function choose(conflict: SyncConflictView, choice: ConflictChoice) {
-    busy = conflict.path;
+    busy = conflict.id;
     message = null;
+    const original = conflict.original ?? conflict.path;
     try {
-      const r = await (await host()).sync.resolveConflict(conflict.path, choice);
+      const r = await (await host()).sync.resolveConflict(conflict.id, choice);
       await changed();
       message = {
         ok: true,
         text:
           choice === 'mine'
-            ? `Kept this device’s version of ${conflict.original}.`
+            ? `Kept this device’s version of ${original}.`
             : choice === 'theirs'
-              ? `Kept the server’s version of ${conflict.original}.`
+              ? `Kept the server’s version of ${original}.`
               : `Kept both: this device’s version is now ${r.kept}.`,
       };
     } catch (e) {
@@ -61,13 +62,21 @@
       were kept. Choose which to keep; nothing is removed until you do.
     </p>
     <ul>
-      {#each list as conflict (conflict.path)}
+      {#each list as conflict (conflict.id)}
         {@const cmp = compareVersions(conflict.mine, conflict.theirs)}
-        <li class="conflict" data-testid="sync-conflict" data-path={conflict.original}>
+        <li
+          class="conflict"
+          data-testid="sync-conflict"
+          data-path={conflict.original ?? conflict.path}
+        >
           <p class="which">
-            <a href={resolve('/note/[...path]', { path: encodeNotePath(conflict.original) })}>
-              {conflict.original}
-            </a>
+            {#if conflict.original}
+              <a href={resolve('/note/[...path]', { path: encodeNotePath(conflict.original) })}>
+                {conflict.original}
+              </a>
+            {:else}
+              <code>{conflict.path}</code>
+            {/if}
             <span class="hint">· kept {conflict.date}</span>
           </p>
           {#if cmp.same > 0}
