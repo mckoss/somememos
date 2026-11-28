@@ -12,7 +12,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { expect, test } from '@playwright/test';
-import { TEST_TOKEN, baseURL, skipWithoutServer, uniqueBrainId } from './sync-fixtures.ts';
+import {
+  API_HEADERS,
+  TEST_TOKEN,
+  baseURL,
+  skipWithoutServer,
+  uniqueBrainId,
+} from './sync-fixtures.ts';
 
 skipWithoutServer();
 
@@ -27,7 +33,7 @@ test('every remote command works against the built app', async ({
   const brainId = uniqueBrainId(info, 'cli');
   const created = await fetch(`${baseURL()}/api/brains`, {
     method: 'POST',
-    headers: { authorization: `Bearer ${TEST_TOKEN}`, 'content-type': 'application/json' },
+    headers: { ...API_HEADERS, 'content-type': 'application/json' },
     body: JSON.stringify({ id: brainId }),
   });
   expect(created.status).toBe(201);
@@ -78,7 +84,10 @@ test('every remote command works against the built app', async ({
     expect((await ok(['config'])).stdout).toContain('folder roles');
     expect(
       (await ok(['mv', 'memos/teapot.md', 'memos/pot.md', '-m', 'update rename'])).stdout,
-    ).toBe('renamed memos/teapot.md -> memos/pot.md\n');
+    ).toBe(
+      // kettle.md links to it: its link is respelled (docs/cli.md, "mv").
+      'moved memos/teapot.md -> memos/pot.md\n  respelled links in 1 file (not an edit)\n',
+    );
     expect((await ok(['rm', 'memos/pot.md', '-m', 'lint remove'])).stdout).toBe(
       'deleted memos/pot.md\n',
     );
@@ -99,7 +108,10 @@ test('every remote command works against the built app', async ({
     await ok(['clone', baseURL(), brainId, copy], tmp, noEnv);
     writeFileSync(join(copy, 'memos/cup.md'), '# Cup\n');
     await ok(['commit', '-m', 'ingest cup'], copy, noEnv);
-    expect((await ok(['sync'], copy, noEnv)).stdout).toMatch(/pushed 1 edit \(1 applied\)/);
+    expect((await ok(['sync'], copy, noEnv)).stdout).toMatch(
+      // A new note is two changes: its name record and its text.
+      /pushed 2 changes \(2 applied\)/,
+    );
     await ok(['config', 'push'], copy, noEnv);
     await ok(['config', 'pull'], copy, noEnv);
     expect((await ok(['read', 'memos/cup.md'], folder, noEnv)).stdout).toBe('# Cup\n');
