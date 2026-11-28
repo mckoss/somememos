@@ -5,10 +5,11 @@
 // server's new names: the moved file (and every file linking to it) is
 // respelled and moved, edited files included.
 
+import { lstatSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { type engine, markdown, type sync } from '@somememos/core';
 import { CommandError } from '../brain/output.js';
 import type { RemoteSession, Session } from '../brain/session.js';
-import { NotInRemoteModeError } from './engine.js';
 import { syncNames } from './flow.js';
 import { checkNotePath } from './workfolder.js';
 
@@ -98,16 +99,17 @@ export async function remoteRemove(
   message: string | null,
 ): Promise<{ status: 'deleted'; id: string; path: string; change: engine.ChangeRecord | null }> {
   const { id, entry } = await objectAt(remote, session, path);
+  const opts = message !== null ? { message } : {};
   if (entry.object === 'link') {
-    // TODO(route): deleting a link has no change-set op yet (BatchOpSchema: write, delete a note, move).
-    throw new NotInRemoteModeError(
-      'deleting a link is not available in remote mode yet: the server has no route for it; use the web app',
-    );
+    const r = await remote.engine.deleteLink(id, opts);
+    removeLinkFile(remote, path);
+    await syncNames(remote, r.namesRevision);
+    return { status: 'deleted', id, path, change: r.change };
   }
   if (entry.object === 'folder') {
-    throw new NotInRemoteModeError(
-      'deleting a folder is not available in remote mode yet: the server has no route for it; use the web app',
-    );
+    const r = await remote.engine.deleteFolder(id, opts);
+    await syncNames(remote);
+    return { status: 'deleted', id: r.id, path: r.path, change: null };
   }
   const state = remote.folder.stateOf(path);
   if (state?.kind === 'edited') {
@@ -133,16 +135,33 @@ export async function remoteRemove(
   return { status: 'deleted', id, path, change: result.change };
 }
 
+/** Removes a symbolic link the working folder holds for a link (./flow.ts makes one when a note is read through a link). */
+function removeLinkFile(remote: RemoteSession, path: string): void {
+  const full = join(remote.folder.root, ...path.split('/'));
+  try {
+    if (lstatSync(full).isSymbolicLink()) rmSync(full);
+  } catch {
+    // nothing there
+  }
+}
+
+/** Makes a link (`POST …/links`) or points one elsewhere (`POST …/links/retarget`), then takes the new names. */
 export async function remoteLink(
   _session: Session,
-  _remote: RemoteSession,
-  _request:
+  remote: RemoteSession,
+  request:
     | { readonly note: string; readonly at: string; readonly message: string | null }
     | { readonly retarget: string; readonly note: string; readonly message: string | null },
 ): Promise<engine.LinkResult> {
-  // TODO(route): links have no change-set op yet (BatchOpSchema: write, delete a note, move);
-  // once docs/server.md names the route, send it here and syncNames(remote, mutation).
-  throw new NotInRemoteModeError(
-    'making or retargeting a link is not available in remote mode yet: the server has no route for it; use the web app ("Add another name")',
-  );
+  const opts = request.message !== null ? { message: request.message } : {};
+  let result: engine.LinkResult;
+  if ('retarget' in request) {
+    result = await remote.engine.retargetLink(request.retarget, request.note, opts);
+    removeLinkFile(remote, result.link.path);
+  } else {
+    checkNotePath(request.at);
+    result = await remote.engine.createLink(request.note, request.at, opts);
+  }
+  await syncNames(remote, result.namesRevision);
+  return result;
 }

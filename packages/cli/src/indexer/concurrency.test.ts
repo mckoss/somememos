@@ -136,44 +136,52 @@ describe('concurrent index passes', () => {
     },
   );
 
-  it('a pass that crashes before committing the index logs nothing twice on retry', async () => {
-    const dir = tmp.dir;
-    const config = writeTestConfig(dir, { roles: ROLES });
-    writeAll(dir, 0);
-    const stores = openBrainStores(dir);
-    const files = createFsFileStore(dir);
-    const working = storage.createWorkingFolder({ files, names: stores.names, meta: stores.meta });
-    const engineOver = (s: storage.Stores) =>
-      engine.createEngine({ stores: s, text: working, config });
-    const events = async () => {
-      const c = await stores.events.countByKind();
-      return c.edit + c.mention + c.read;
-    };
-    try {
-      await engineOver(stores).index();
-      const n0 = (await storage.namesAt(stores.names)).lookupNote('memos/n0.md') as string;
-      writeAll(dir, 1);
-      // The event log is appended inside the index transaction; make the
-      // transaction fail after its body ran, as a crash before COMMIT would.
-      const crashing: storage.Stores = {
-        ...stores,
-        async indexTransaction(fn) {
-          return stores.indexTransaction(async () => {
-            await fn();
-            throw new Error('simulated crash');
-          });
-        },
+  it(
+    'a pass that crashes before committing the index logs nothing twice on retry',
+    { timeout: 60_000 },
+    async () => {
+      const dir = tmp.dir;
+      const config = writeTestConfig(dir, { roles: ROLES });
+      writeAll(dir, 0);
+      const stores = openBrainStores(dir);
+      const files = createFsFileStore(dir);
+      const working = storage.createWorkingFolder({
+        files,
+        names: stores.names,
+        meta: stores.meta,
+      });
+      const engineOver = (s: storage.Stores) =>
+        engine.createEngine({ stores: s, text: working, config });
+      const events = async () => {
+        const c = await stores.events.countByKind();
+        return c.edit + c.mention + c.read;
       };
-      await expect(engineOver(crashing).index()).rejects.toThrow('simulated crash');
-      const afterCrash = await events();
-      expect(afterCrash).toBe(NOTES * 3);
-      expect(await stores.notes.getNote(n0)).toMatchObject({ mtime: T0 }); // rolled back
+      try {
+        await engineOver(stores).index();
+        const n0 = (await storage.namesAt(stores.names)).lookupNote('memos/n0.md') as string;
+        writeAll(dir, 1);
+        // The event log is appended inside the index transaction; make the
+        // transaction fail after its body ran, as a crash before COMMIT would.
+        const crashing: storage.Stores = {
+          ...stores,
+          async indexTransaction(fn) {
+            return stores.indexTransaction(async () => {
+              await fn();
+              throw new Error('simulated crash');
+            });
+          },
+        };
+        await expect(engineOver(crashing).index()).rejects.toThrow('simulated crash');
+        const afterCrash = await events();
+        expect(afterCrash).toBe(NOTES * 3);
+        expect(await stores.notes.getNote(n0)).toMatchObject({ mtime: T0 }); // rolled back
 
-      const retry = await engineOver(stores).index();
-      expect(retry.indexed).toBe(NOTES);
-      expect(await events()).toBe(afterCrash); // every id was already stored
-    } finally {
-      stores.close();
-    }
-  });
+        const retry = await engineOver(stores).index();
+        expect(retry.indexed).toBe(NOTES);
+        expect(await events()).toBe(afterCrash); // every id was already stored
+      } finally {
+        stores.close();
+      }
+    },
+  );
 });

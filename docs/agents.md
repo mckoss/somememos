@@ -91,6 +91,5 @@ An agent that reads whatever the hot list shows it will push those notes further
 ## Known limitations
 
 - **No release download**, so a cloud session needs the bundle supplied by hand (above).
-- **In remote mode, links cannot be made yet** (the server has no route for them): make them in the web app or a local copy.
 - **No packaged skill**, only the pasted guide.
 - **No MCP server**: agents without a shell can't use a brain yet.

@@ -154,7 +154,8 @@ export async function startTestServer(options: { now: number }): Promise<TestSer
           method,
           headers: {
             authorization: `Bearer ${TEST_TOKEN}`,
-            ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+            'content-type': 'application/json',
+            'x-somememos-protocol': '2',
           },
           ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
         }),

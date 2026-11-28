@@ -443,7 +443,7 @@ $ somememos mv memos/aeration.md memos/aeration-pump.md -m "update clearer name"
 moved memos/aeration.md -> memos/aeration-pump.md
 ```
 
-`somememos rm <path> -m <why>` deletes a note on the server; a copy with uncommitted edits is refused. Making links, and deleting links and folders, are not available in remote mode yet (the server has no route for them); use the web app.
+`somememos rm <path> -m <why>` deletes a note on the server (a copy with uncommitted edits is refused), a link, or an empty folder. `somememos ln` makes and retargets links on the server the same way; reading through a link places the note's own file, with a symbolic link of the link's name beside it where one can be made.
 
 ### History and restore
 
@@ -602,7 +602,6 @@ Put it outside the checkout. Then follow [An existing folder of notes](#an-exist
 ## Known limitations
 
 - **Remote mode and `clone` need a server that speaks protocol 2**, the release this CLI belongs to. An older server is refused plainly, with a message to update.
-- **In remote mode, links and folder deletes are not available yet**: the server has no route for them. Use the web app.
 - **A move, or a link made to a note, records a change for the notes it touched**, and that change also covers an uncommitted edit of theirs, so the edit is recorded with the move's message instead of the one you give `commit` later.
 - **In environment-variable remote mode, `hot` and `search` print absolute paths** into `~/somememos/<brain id>/` instead of brain-relative paths. `read` accepts either form, so it works, but the output is long.
 - **The default `eval` compares two settings that are identical on orientation cases** (see above), so its first table never shows a difference.

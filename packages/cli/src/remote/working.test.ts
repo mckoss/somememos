@@ -206,4 +206,45 @@ describe('a remote working folder', () => {
     };
     expect(status.workingFolder).toMatchObject({ edited: [], new: [], missing: [] });
   });
+
+  it('makes, reads through and removes a link on the server', async () => {
+    await seedServer();
+    const work = join(tmp.dir, 'work');
+    await ok(tmp.dir, ['connect', SERVER, 'garden', work]);
+    const made = await ok(work, ['ln', 'memos/kettle.md', 'memos/boiler.md']);
+    expect(made.stdout).toBe('linked memos/boiler.md -> memos/kettle.md\n');
+    expect((await fake.engine.links()).map((l) => l.path)).toEqual(['memos/boiler.md']);
+    // Reading through the link places the note's own file.
+    const read = await ok(work, ['read', 'memos/boiler.md', '--no-record']);
+    expect(read.stdout).toBe('# Kettle\n\nDescale monthly.\n');
+    expect(existsSync(join(work, 'memos/kettle.md'))).toBe(true);
+    const names = JSON.parse(readFileSync(join(work, '.somememos/names.json'), 'utf8')) as {
+      names: { record: { object: string } }[];
+    };
+    expect(names.names.some((n) => n.record.object === 'link')).toBe(true);
+    await ok(work, ['rm', 'memos/boiler.md']);
+    expect(await fake.engine.links()).toEqual([]);
+    expect((await fake.engine.readNote('memos/kettle.md', { record: false })).text).toBe(
+      '# Kettle\n\nDescale monthly.\n',
+    );
+  });
+
+  it('says to update when the server speaks another protocol', async () => {
+    const work = join(tmp.dir, 'work');
+    await ok(tmp.dir, ['connect', SERVER, 'garden', work]);
+    const old = fake.fetch;
+    setFetchForTests(
+      async () =>
+        new Response(
+          JSON.stringify({ error: { code: 'protocol-mismatch', message: 'update somememos' } }),
+          {
+            status: 426,
+          },
+        ),
+    );
+    const r = await cli(work, ['status']);
+    setFetchForTests(old);
+    expect(r.code).toBe(EXIT_FAILURE);
+    expect(r.stderr).toContain('update somememos');
+  });
 });

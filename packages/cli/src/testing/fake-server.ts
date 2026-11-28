@@ -66,6 +66,9 @@ export function createFakeServer(options: FakeServerOptions): FakeServer {
     return chain.find((r) => r.entry === entry.id)?.revision ?? (await engine.names()).revision;
   };
   const view = async (note: E.NoteView) => ({ ...note, namesRevision: (await entries()).length });
+  /** Results that carry a names revision get the fake's mutation number. */
+  const numbered = async <T extends object>(r: T): Promise<T> =>
+    'namesRevision' in r ? { ...r, namesRevision: (await entries()).length } : r;
 
   const handle = async (method: string, path: string, url: URL, body: unknown) => {
     const prefix = `brains/${options.brainId}`;
@@ -110,6 +113,34 @@ export function createFakeServer(options: FakeServerOptions): FakeServer {
       return json(200, await view(await engine.readNote(ref, { record })));
     }
     if (rest === 'changes' && method === 'POST') return changes(body as sync.BatchRequest);
+    const b = (body ?? {}) as Record<string, string>;
+    const message = b.message ?? null;
+    if (rest === 'links' && method === 'GET') {
+      const all = await engine.links();
+      return json(200, {
+        links: url.searchParams.get('broken') === 'true' ? all.filter((l) => l.broken) : all,
+      });
+    }
+    if (rest === 'links' && method === 'POST') {
+      return json(
+        200,
+        await numbered(await engine.createLink(b.note as string, b.path as string, { message })),
+      );
+    }
+    if (rest === 'links/retarget' && method === 'POST') {
+      return json(
+        200,
+        await numbered(await engine.retargetLink(b.link as string, b.note as string, { message })),
+      );
+    }
+    if (rest === 'links/delete' && method === 'POST') {
+      return json(200, await numbered(await engine.deleteLink(b.link as string, { message })));
+    }
+    if (rest === 'folders' && method === 'GET')
+      return json(200, { folders: await engine.folders() });
+    if (rest === 'folders/delete' && method === 'POST') {
+      return json(200, await engine.deleteFolder(b.folder as string, { message }));
+    }
     if (rest === 'status' && method === 'GET') return json(200, await engine.status());
     return json(404, { error: { code: 'not-found', message: `no route ${method} ${rest}` } });
   };
@@ -188,6 +219,13 @@ export function createFakeServer(options: FakeServerOptions): FakeServer {
     const method = (init?.method ?? 'GET').toUpperCase();
     const path = url.pathname.replace(/^\/api\//, '');
     requests.push(`${method} ${path}`);
+    const headers = new Headers(init?.headers);
+    if (
+      path.startsWith('brains') &&
+      headers.get(sync.PROTOCOL_HEADER) !== String(sync.SYNC_PROTOCOL_VERSION)
+    ) {
+      return json(426, { error: { code: sync.PROTOCOL_MISMATCH, message: 'update somememos' } });
+    }
     const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as unknown) : undefined;
     try {
       return await handle(method, decodeURI(path), url, body);

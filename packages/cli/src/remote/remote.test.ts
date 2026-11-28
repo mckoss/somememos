@@ -105,11 +105,14 @@ function closedPort(): Promise<number> {
   });
 }
 
-// TODO(server routes): these were written against the protocol 1 server and
-// its path-keyed routes. The server is being rewritten for protocol 2 (its
-// routes go in docs/server.md); until this file is rewritten against them it
-// is skipped, and remote mode is tested against an in-process stand-in in
-// ./working.test.ts.
+// TODO: these were written against the protocol 1 server. Run against the
+// protocol 2 server (docs/server.md) half of them pass as they are; the rest
+// expect version 1 output (link spellings as typed rather than as the
+// server renders them, paths where --json now gives ids, the old sync line,
+// a note-named-like-a-folder case version 2 no longer has). Until they are
+// rewritten they are skipped; ./real-server.test.ts is the protocol 2 smoke
+// test against the real server, and ./working.test.ts covers remote mode
+// against an in-process stand-in.
 const describeAgainstServer: typeof describePg = (name, fn, options) =>
   describe.skip(name, options ?? {}, fn);
 void describePg;
