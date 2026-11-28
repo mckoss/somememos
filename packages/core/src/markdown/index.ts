@@ -24,10 +24,17 @@ export {
   splitWikiLink,
   stripHtmlComments,
   stripInlineMarkdown,
+  wikiLinkTargetRange,
   type WikiLinkParts,
 } from './inline.js';
 export { addedLinkItems, linkItems } from './link-diff.js';
-export { linksFromScan, parseLinks, type WikiLink } from './links.js';
+export {
+  linksFromScan,
+  parseLinks,
+  wikiLinkSpans,
+  type WikiLink,
+  type WikiLinkSpan,
+} from './links.js';
 export { parseNote, type ParsedNote } from './note.js';
 export { isPublished } from './publish.js';
 export {
@@ -41,6 +48,7 @@ export {
 export {
   createLinkResolver,
   danglingDisplay,
+  foldName,
   normalizeDanglingKey,
   resolutionItem,
   resolveLink,

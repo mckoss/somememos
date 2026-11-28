@@ -26,9 +26,11 @@ export interface LinkResolver {
 }
 
 /** Case- and Unicode-normalization-insensitive form used for name matching. */
-function fold(s: string): string {
+export function foldName(s: string): string {
   return s.normalize('NFC').toLowerCase();
 }
+
+const fold = foldName;
 
 /**
  * The key of a dangling link: trimmed, any `.md` suffix dropped, Unicode NFC,
