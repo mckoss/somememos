@@ -72,3 +72,11 @@ Decided with Mike on 28 November: PLAN.md section 4, "Identity"; tasks in IMPLEM
 - [ ] I.5 CLI
 - [ ] I.6 Web app
 - [ ] I.7 Replica property tests and docs
+- [ ] I.8 Links: a second name for a note
+- [~] The web app says "second brain" wherever a person reads it
+
+## Next, in order (asked for on 28 November)
+
+- [ ] Milestone S: sign in with Google, and client tokens that expire and are renewed by the owner (needs a Google OAuth client from Mike: IMPLEMENTATION.md S.0)
+- [ ] Milestone G: the `guide` role, `preferences/` and `skills/` (backlog)
+

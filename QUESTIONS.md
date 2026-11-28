@@ -4,7 +4,7 @@ Collected while Mike was away overnight (from 2026-11-27). None of these blocked
 
 1. **Railway.** Deploying needs a Railway project connected to this repository, a Postgres database and a volume. **Done 2026-11-27:** deployed at https://web-production-04386931.up.railway.app, deploying from `main` after CI passes (docs/deploy.md). Still yours: a custom domain, scheduling volume backups, and creating the first brain.
 
-2. **Sign-in.** How should you sign in to your own server: a passkey, a magic link by email, or sign-in with GitHub or Google?
+2. **Sign-in.** **Answered 2026-11-28:** sign in with Google, with per-client tokens that expire (PLAN.md section 8; item 21 below has what is still open). The original question: how should you sign in to your own server: a passkey, a magic link by email, or sign-in with GitHub or Google?
    - *Meanwhile:* a single-user access token set in the server's environment, which is enough for one person and for agents. Real sign-in can replace it without changing the sync protocol.
 
 3. **Renaming `wiki/` to `memos/` in your vault.** This session only has read access to `mckoss/2nd-brain`.
@@ -68,4 +68,16 @@ Collected while Mike was away overnight (from 2026-11-27). None of these blocked
     - A file renamed or deleted with another tool is reported and changes nothing, so a note's history can't be dropped by accident.
     - Links are resolved once, when saved. A note created later with the same name never takes over an existing link.
     - Markdown links (`[text](path.md)`) are not followed today and stay as typed; only `[[wiki-links]]` and embeds use ids.
+
+21. **Sign-in: what I need from you, and choices I made** (PLAN.md section 8, "Sign-in and client tokens").
+    - **Needed before it can run in production:** a Google OAuth client. In the Google Cloud console create an OAuth client of type "Web application" with the redirect address `https://<site>/auth/google/callback`, then set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` on the Railway `web` service. A custom domain should be settled first, because the redirect address includes it.
+    - Sign-up is open to any Google account, as you asked, with an optional allowed-addresses list for a private server. Open sign-up means storing strangers' notes: there is no storage limit per person, privacy policy or account deletion yet. I'd keep the allowed list on in production until those exist.
+    - Tokens last 90 days by default (30, 90 or 365 selectable). Renewal is one action by the owner on the Clients page; a client can never extend itself.
+    - A client gets its token by `somememos login` and your approval of a short code, so nothing is pasted. A copy-once token from Settings is the fallback.
+    - The environment token stays as single-user mode for servers with no Google client configured.
+
+22. **Links, preferences and skills: choices I made** (PLAN.md section 4).
+    - A link is a second name pointing at a note's id. Deleting the note leaves a broken link, listed until removed; it does not delete the link or keep the text alive.
+    - Instructions, `preferences/` and `skills/` get a new `guide` role: searchable, but left out of hot, trending and neglected, because agents read them every session.
+    - Skills that include files other than markdown (scripts, templates) can't be stored yet. That waits on the attachments decision.
 

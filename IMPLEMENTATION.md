@@ -133,7 +133,30 @@ Goal: PLAN.md section 4, "Identity". Notes and folders keep a permanent id; name
 - [ ] **I.6 Web app.** The worker engine on ids; the editor and note view on visible text; rename and move for notes and folders; folder import, zip export and import; sync on protocol 2.
 - [ ] **I.7 Replica property tests and docs.** Any interleaving of renames, moves, creates and edits across replicas ends with the same name table, text and scores everywhere, with every rejected operation reported. Guides and the ground rules updated.
 
-I.2 to I.6 land as one release (0.7.0): the stored format changes, so no half of it can ship alone.
+- [ ] **I.8 Links.** A second name for a note (PLAN.md section 4, "Links"): link objects through the stores and sync; `somememos ln`; symbolic links in plain folders, including import; "Add another name" in the web app; broken links listed.
+
+I.2 to I.6 land as one release (0.7.0): the stored format changes, so no half of it can ship alone. The name table supports links from I.1; I.8 adds everything a person or agent uses.
+
+## Milestone S — Sign-in and client tokens
+
+Goal: PLAN.md section 8, "Sign-in and client tokens". Starts when milestone I is done.
+
+- [ ] **S.0 Mike: a Google OAuth client.** Create it in the Google Cloud console with the site's callback address, and set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` on the Railway service. Nothing below can be tried in production without it.
+- [ ] **S.1 Accounts and sessions.** Postgres tables for accounts, sessions and clients; brains owned by an account; every API route authorised by owner. Single-user mode with the environment token kept for servers without Google configured.
+- [ ] **S.2 Sign in with Google.** The OpenID Connect flow on the server, the session cookie, sign-out, the optional allowed-addresses list, and a second brain created on first sign-in. *Done when* tests cover a forged state, a replayed code, a wrong audience and an expired session.
+- [ ] **S.3 Client tokens.** Tokens stored hashed, one per named client, with expiry; `somememos login` with a code the owner approves; a token to copy from Settings; renew and revoke; the CLI's expiry warning.
+- [ ] **S.4 Clients page and attribution.** The list of clients with last use and last change; the change log and note history showing and filtering by client; browsers registered as clients.
+- [ ] **S.5 Web app.** Sign-in and sign-out in the app, sync using the session, and the signed-out offline case unchanged.
+- [ ] **S.6 Security review** of the whole flow by an independent agent, with fixes, and the guides updated.
+
+## Milestone G — Guidance for agents (backlog)
+
+Goal: PLAN.md section 4, "Guidance for agents". After milestone S.
+
+- [ ] **G.1 The `guide` role** in core and the default layout (`AGENTS.md`, `preferences/`, `skills/`), searchable and kept out of the activation lists.
+- [ ] **G.2 `somememos guide`,** and the agent help text pointing at it.
+- [ ] **G.3 Skills on each machine.** Install the `skills/` folder where the agent looks for skills, and keep it in step. Needs the decision on files that are not markdown.
+- [ ] **G.4 Web app.** A place to see and edit instructions, preferences and skills.
 
 ## M4 — Agents everywhere (outline)
 
