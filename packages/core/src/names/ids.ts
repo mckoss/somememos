@@ -2,6 +2,8 @@
 // base-32 characters. Made by the client that creates the object, never
 // changed and never reused.
 
+import { sha256Sync } from './sha256.js';
+
 /** The kinds of object in the name table. */
 export type ObjectKind = 'note' | 'folder' | 'link';
 
@@ -46,6 +48,19 @@ export function generateId(kind: ObjectKind, random: RandomSource = cryptoRandom
     buffer &= (1 << bits) - 1;
   }
   return out;
+}
+
+/**
+ * A deterministic id for an object of `kind`, derived from `seed`: the first
+ * 80 bits of SHA-256 of the seed, in the id alphabet. The same seed always
+ * gives the same id, so a conversion or an import that runs twice, or on two
+ * replicas holding the same data, makes the same ids. Seeds should carry a
+ * prefix naming their purpose (`somememos-v1\0<path>`) so that two purposes
+ * never share an id.
+ */
+export function derivedId(kind: ObjectKind, seed: string): string {
+  const digest = sha256Sync(seed);
+  return generateId(kind, (bytes) => bytes.set(digest.subarray(0, bytes.length)));
 }
 
 /** Makes ids of one kind. */

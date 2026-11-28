@@ -14,6 +14,7 @@ import type { CorpusStats } from '../keyword/bm25f.js';
 import { type AnalyzedSection, FIELDS, analyzeSection } from '../keyword/document.js';
 import type { IndexStatistics } from '../keyword/memory-index.js';
 import type { Posting } from '../keyword/search.js';
+import { isNoteId } from '../names/ids.js';
 import { EVENT_KINDS, type EventKind } from '../timescore/kinds.js';
 import type { ItemScores } from '../timescore/events.js';
 import { combine } from '../timescore/timescore.js';
@@ -23,6 +24,7 @@ import {
   BurstWindowMismatchError,
   FoldConflictError,
   HalfLifeMismatchError,
+  NamesConflictError,
   type AnalyzerMismatch,
   type BurstState,
   type AppendOptions,
@@ -39,13 +41,20 @@ import {
   type LogInput,
   type LogKind,
   type MetaStore,
+  type NameAdvance,
+  type NameRevision,
+  type NameSettlement,
+  type NameStore,
+  type NamesFilter,
+  type NoteId,
   type NoteLink,
   type NoteRecord,
   type NoteRole,
   type NoteStore,
   type ScoreStore,
   type SectionInput,
-  type StoredRename,
+  type SettleResult,
+  type StoredName,
   type StoredSection,
   type Stores,
   type StoresOptions,
@@ -54,14 +63,16 @@ import {
 import {
   assertValidChangeInput,
   assertValidHalfLives,
+  assertValidLink,
   assertValidLogInput,
+  assertValidNameAdvance,
   assertValidNote,
   assertValidScoreOp,
+  assertValidSettlements,
   compareAnalyzers,
   compareStrings,
   danglingCounts,
-  linkDisplay,
-  normalizeChangePaths,
+  normalizeChangeNotes,
   sameHalfLives,
   sectionId,
   unixNow,
@@ -75,10 +86,10 @@ interface MemoryDoc {
 /** The derived state (what `index.sqlite` holds for SQLite). */
 interface MemoryIndexState {
   analyzer: AnalyzerOptions;
-  notes: Map<string, NoteRecord>;
+  notes: Map<NoteId, NoteRecord>;
   /** source → target → link. Inner maps are replaced, never mutated. */
-  links: Map<string, ReadonlyMap<string, StoredLink>>;
-  docs: Map<string, MemoryDoc>;
+  links: Map<NoteId, ReadonlyMap<NoteId, StoredLink>>;
+  docs: Map<NoteId, MemoryDoc>;
   /** item → "kind\0halfLife" → log score. Inner maps are replaced, never mutated. */
   scores: Map<string, ReadonlyMap<string, number>>;
   /** item → kind → last counted time (the burst rule). Inner maps are replaced, never mutated. */
@@ -92,16 +103,22 @@ interface MemoryIndexState {
 
 interface StoredLink {
   readonly dangling: boolean;
-  readonly display?: string;
 }
 
 /** Everything a memory brain holds. Pass the same object to reopen it. */
 export class MemoryBrainData {
-  /** @internal */ readonly log: LogEntry[] = [];
-  /** @internal */ readonly logIds = new Set<string>();
+  /** @internal Entries by seq - 1; a settling name entry is replaced in place. */ readonly log: LogEntry[] =
+    [];
+  /** @internal entry id → seq */ readonly logIds = new Map<string, number>();
   /** @internal */ readonly changes: ChangeRecord[] = [];
   /** @internal */ readonly changeIds = new Set<string>();
   /** @internal */ readonly meta = new Map<string, string>();
+  /** @internal The names-revision history, by revision. */ readonly revisions = new Map<
+    number,
+    NameRevision
+  >();
+  /** @internal */ highestRevision = 0;
+  /** @internal */ nameHead = 0;
   /** @internal */ index: MemoryIndexState | null = null;
 }
 
@@ -156,27 +173,32 @@ class MemoryEventLog implements EventLog {
         duplicates++;
         continue;
       }
-      this.data.logIds.add(entry.id);
       const seq = this.data.log.length + 1;
-      const stored: LogEntry =
-        entry.kind === 'rename'
-          ? {
-              seq,
-              id: entry.id,
-              kind: 'rename',
-              item: entry.item,
-              to: entry.to,
-              time: entry.time,
-              client: entry.client,
-            }
-          : {
-              seq,
-              id: entry.id,
-              kind: entry.kind,
-              item: entry.item,
-              time: entry.time,
-              client: entry.client,
-            };
+      this.data.logIds.set(entry.id, seq);
+      let stored: LogEntry;
+      if (entry.kind === 'name') {
+        const mutation = entry.mutation ?? null;
+        stored = {
+          seq,
+          id: entry.id,
+          kind: 'name',
+          record: copyRecord(entry.record),
+          time: entry.time,
+          client: entry.client,
+          state: mutation === null ? 'pending' : 'accepted',
+          mutation,
+          reason: null,
+        };
+      } else {
+        stored = {
+          seq,
+          id: entry.id,
+          kind: entry.kind,
+          item: entry.item,
+          time: entry.time,
+          client: entry.client,
+        };
+      }
       this.data.log.push(stored);
       appended++;
     }
@@ -189,9 +211,49 @@ class MemoryEventLog implements EventLog {
     return this.data.log.slice(start, end);
   }
 
-  renames(options?: { readonly throughSeq?: number }): StoredRename[] {
-    const through = options?.throughSeq ?? Infinity;
-    return this.data.log.filter((e): e is StoredRename => e.kind === 'rename' && e.seq <= through);
+  names(filter: NamesFilter = {}): StoredName[] {
+    const bounded = filter.afterMutation !== undefined || filter.throughMutation !== undefined;
+    const withPending = filter.pending ?? !bounded;
+    const after = filter.afterMutation ?? -Infinity;
+    const through = filter.throughMutation ?? Infinity;
+    const accepted: StoredName[] = [];
+    const pending: StoredName[] = [];
+    for (const e of this.data.log) {
+      if (e.kind !== 'name') continue;
+      if (e.state === 'accepted') {
+        const m = e.mutation as number;
+        if (m > after && m <= through) accepted.push(e);
+      } else if (e.state === 'pending' && withPending) {
+        pending.push(e);
+      }
+    }
+    accepted.sort((a, b) => (a.mutation as number) - (b.mutation as number) || a.seq - b.seq);
+    return [...accepted, ...pending];
+  }
+
+  settleNames(settlements: readonly NameSettlement[]): SettleResult {
+    assertValidSettlements(settlements);
+    let settled = 0;
+    let ignored = 0;
+    for (const s of settlements) {
+      const seq = this.data.logIds.get(s.id);
+      const e = seq === undefined ? undefined : this.data.log[seq - 1];
+      if (!e || e.kind !== 'name' || e.state !== 'pending') {
+        ignored++;
+        continue;
+      }
+      this.data.log[e.seq - 1] =
+        s.state === 'accepted'
+          ? {
+              ...e,
+              state: 'accepted',
+              mutation: s.mutation,
+              record: s.record ? copyRecord(s.record) : e.record,
+            }
+          : { ...e, state: 'rejected', reason: s.reason };
+      settled++;
+    }
+    return { settled, ignored };
   }
 
   lastSeq(): number {
@@ -199,7 +261,7 @@ class MemoryEventLog implements EventLog {
   }
 
   countByKind(): Record<LogKind, number> {
-    const counts: Record<LogKind, number> = { read: 0, edit: 0, mention: 0, rename: 0 };
+    const counts: Record<LogKind, number> = { read: 0, edit: 0, mention: 0, name: 0 };
     for (const e of this.data.log) counts[e.kind]++;
     return counts;
   }
@@ -222,7 +284,8 @@ class MemoryEventLog implements EventLog {
         client: c.client,
         message: c.message,
         op: c.op,
-        paths: normalizeChangePaths(c.paths),
+        notes: normalizeChangeNotes(c.notes),
+        conflictOf: c.conflictOf ?? null,
       });
       appended++;
     }
@@ -232,13 +295,70 @@ class MemoryEventLog implements EventLog {
   changes(filter: ChangeFilter = {}): ChangeRecord[] {
     const out = this.data.changes.filter(
       (c) =>
-        (filter.path === undefined || c.paths.includes(filter.path)) &&
+        (filter.note === undefined || c.notes.includes(filter.note)) &&
         (filter.op === undefined || c.op === filter.op) &&
         (filter.since === undefined || c.time >= filter.since) &&
         (filter.until === undefined || c.time < filter.until),
     );
     out.sort((a, b) => b.time - a.time || b.seq - a.seq);
     return filter.limit === undefined ? out : out.slice(0, Math.max(0, filter.limit));
+  }
+}
+
+function copyRecord<T extends object>(record: T): T {
+  return { ...record };
+}
+
+// ---------------------------------------------------------------------------
+// The names-revision history
+
+class MemoryNameStore implements NameStore {
+  private readonly data: MemoryBrainData;
+  constructor(data: MemoryBrainData) {
+    this.data = data;
+  }
+
+  head(): number {
+    return this.data.nameHead;
+  }
+
+  get(revision: number): NameRevision | undefined {
+    return this.data.revisions.get(revision);
+  }
+
+  chain(revision?: number): NameRevision[] {
+    const out: NameRevision[] = [];
+    let at = revision ?? this.data.nameHead;
+    while (at !== 0) {
+      const r = this.data.revisions.get(at);
+      if (!r) throw new RangeError(`names revision ${at} is not stored`);
+      out.push(r);
+      at = r.parent;
+    }
+    return out.reverse();
+  }
+
+  revisionsAfter(after: number): NameRevision[] {
+    return [...this.data.revisions.values()]
+      .filter((r) => r.revision > after)
+      .sort((a, b) => a.revision - b.revision);
+  }
+
+  advance(update: NameAdvance): void {
+    if (this.data.nameHead !== update.fromHead) {
+      throw new NamesConflictError(update.fromHead, this.data.nameHead);
+    }
+    assertValidNameAdvance(update, this.data.highestRevision, (r) => this.data.revisions.has(r));
+    for (const r of update.revisions) {
+      this.data.revisions.set(r.revision, {
+        revision: r.revision,
+        parent: r.parent,
+        entry: r.entry,
+        record: copyRecord(r.record),
+      });
+      this.data.highestRevision = r.revision;
+    }
+    this.data.nameHead = update.head;
   }
 }
 
@@ -361,25 +481,9 @@ class MemoryScoreStore implements ScoreStore {
         const inner = mutable(op.item);
         const key = scoreKey(op.kind, op.halfLife);
         inner.set(key, combine(inner.get(key) ?? -Infinity, op.logScore));
-      } else if (op.type === 'last') {
+      } else {
         const inner = burstOf(op.item);
         inner.set(op.kind, Math.max(inner.get(op.kind) ?? -Infinity, op.time));
-      } else {
-        if (op.from === op.to) continue;
-        const fromBurst = burst.get(op.from);
-        if (fromBurst) {
-          const to = burstOf(op.to);
-          for (const [kind, time] of fromBurst)
-            to.set(kind, Math.max(to.get(kind) ?? -Infinity, time));
-          burst.delete(op.from);
-          burstOwned.delete(op.from);
-        }
-        const from = staged.get(op.from);
-        if (!from) continue;
-        const to = mutable(op.to);
-        for (const [key, value] of from) to.set(key, combine(to.get(key) ?? -Infinity, value));
-        staged.delete(op.from);
-        owned.delete(op.from);
       }
     }
     s.scores = staged;
@@ -410,7 +514,8 @@ class MemoryNoteStore implements NoteStore {
 
   upsertNote(note: NoteRecord): void {
     assertValidNote(note);
-    this.state().notes.set(note.path, {
+    this.state().notes.set(note.id, {
+      id: note.id,
       path: note.path,
       title: note.title,
       contentHash: note.contentHash,
@@ -420,65 +525,53 @@ class MemoryNoteStore implements NoteStore {
     });
   }
 
-  removeNote(path: string): boolean {
+  removeNote(id: NoteId): boolean {
     const s = this.state();
-    s.links.delete(path);
-    return s.notes.delete(path);
+    s.links.delete(id);
+    return s.notes.delete(id);
   }
 
-  getNote(path: string): NoteRecord | undefined {
-    return this.state().notes.get(path);
+  getNote(id: NoteId): NoteRecord | undefined {
+    return this.state().notes.get(id);
   }
 
   listNotes(filter?: { readonly role?: NoteRole }): NoteRecord[] {
     return [...this.state().notes.values()]
       .filter((n) => filter?.role === undefined || n.role === filter.role)
-      .sort((a, b) => compareStrings(a.path, b.path));
+      .sort((a, b) => compareStrings(a.path, b.path) || compareStrings(a.id, b.id));
   }
 
-  replaceLinks(source: string, links: readonly NoteLink[]): void {
-    const inner = new Map<string, StoredLink>();
+  replaceLinks(source: NoteId, links: readonly NoteLink[]): void {
+    const inner = new Map<NoteId, StoredLink>();
     for (const link of links) {
-      if (typeof link.target !== 'string' || link.target === '') {
-        throw new RangeError('link target must be a non-empty string');
-      }
-      const display = linkDisplay(link);
-      inner.set(link.target, {
-        dangling: Boolean(link.dangling),
-        ...(display !== undefined ? { display } : {}),
-      });
+      assertValidLink(link);
+      inner.set(link.target, { dangling: Boolean(link.dangling) });
     }
     const s = this.state();
     if (inner.size === 0) s.links.delete(source);
     else s.links.set(source, inner);
   }
 
-  linksFrom(source: string): NoteLink[] {
+  linksFrom(source: NoteId): NoteLink[] {
     const inner = this.state().links.get(source);
     if (!inner) return [];
     return [...inner]
-      .map(([target, l]) => ({
-        target,
-        dangling: l.dangling,
-        ...(l.display !== undefined ? { display: l.display } : {}),
-      }))
+      .map(([target, l]) => ({ target, dangling: l.dangling }))
       .sort((a, b) => compareStrings(a.target, b.target));
   }
 
-  backlinks(target: string): string[] {
-    const out: string[] = [];
+  backlinks(target: NoteId): NoteId[] {
+    const out: NoteId[] = [];
     for (const [source, inner] of this.state().links) if (inner.has(target)) out.push(source);
     return out.sort(compareStrings);
   }
 
   danglingTargets(): DanglingCount[] {
-    const links: { key: string; display: string | undefined }[] = [];
+    const targets: NoteId[] = [];
     for (const inner of this.state().links.values()) {
-      for (const [target, l] of inner) {
-        if (l.dangling) links.push({ key: target, display: l.display });
-      }
+      for (const [target, l] of inner) if (l.dangling) targets.push(target);
     }
-    return danglingCounts(links);
+    return danglingCounts(targets);
   }
 }
 
@@ -544,8 +637,8 @@ class MemoryTermIndex implements TermIndex {
     return compareAnalyzers(this.analyzer, requested);
   }
 
-  replaceSections(path: string, title: string, sections: readonly SectionInput[]): void {
-    if (typeof path !== 'string' || path === '') throw new RangeError('path must be non-empty');
+  replaceSections(note: NoteId, title: string, sections: readonly SectionInput[]): void {
+    if (typeof note !== 'string' || !isNoteId(note)) throw new RangeError('note must be a note id');
     const stored: StoredSection[] = [];
     const analyzed: AnalyzedSection[] = [];
     sections.forEach((input, index) => {
@@ -555,8 +648,8 @@ class MemoryTermIndex implements TermIndex {
       );
       analyzed.push(a);
       stored.push({
-        id: sectionId(path, index),
-        path,
+        id: sectionId(note, index),
+        note,
         index,
         title,
         heading: input.heading,
@@ -566,18 +659,18 @@ class MemoryTermIndex implements TermIndex {
         lengths: a.lengths,
       });
     });
-    this.removeSections(path);
+    this.removeSections(note);
     if (stored.length === 0) return;
     const doc = { sections: stored, analyzed };
-    this.state().docs.set(path, doc);
+    this.state().docs.set(note, doc);
     this.insertDoc(doc);
   }
 
-  removeSections(path: string): boolean {
+  removeSections(note: NoteId): boolean {
     const docs = this.state().docs;
-    const doc = docs.get(path);
+    const doc = docs.get(note);
     if (!doc) return false;
-    docs.delete(path);
+    docs.delete(note);
     this.removeDoc(doc);
     return true;
   }
@@ -589,8 +682,8 @@ class MemoryTermIndex implements TermIndex {
     return doc?.sections.find((s) => s.id === id);
   }
 
-  sectionsOf(path: string): StoredSection[] {
-    return [...(this.state().docs.get(path)?.sections ?? [])];
+  sectionsOf(note: NoteId): StoredSection[] {
+    return [...(this.state().docs.get(note)?.sections ?? [])];
   }
 
   statistics(): IndexStatistics {
@@ -657,6 +750,7 @@ export function createMemoryStores(options: MemoryStoresOptions = {}): MemorySto
   const stores: MemoryStores = {
     data,
     events: new MemoryEventLog(data, clock),
+    names: new MemoryNameStore(data),
     meta: new MemoryMeta(() => data.meta),
     scores: new MemoryScoreStore(state),
     notes: new MemoryNoteStore(state),

@@ -9,14 +9,15 @@
 
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
+import { createNoteRecord } from '../names/records.js';
 import { EVENT_KINDS, type EventKind } from '../timescore/kinds.js';
-import { expectScoresClose } from './conformance.testing.js';
+import { expectScoresClose, testId } from './conformance.testing.js';
 import { foldPending, rebuildScores } from './fold.js';
 import { createMemoryStores } from './memory.js';
 import type { EventLog, LogInput, ScoreStore } from './types.js';
 
 const NOW = 1_800_000_000;
-const ITEMS = ['memos/a.md', 'memos/b.md', 'memos/c.md', 'some key', 'memos/k.md'];
+const ITEMS = ['a', 'b', 'c', 'some key', 'k'].map((k) => testId('n', k));
 
 /** Releases one waiting store call at a time, chosen by a seeded generator. */
 class Scheduler {
@@ -67,37 +68,32 @@ function yielding<T extends object>(inner: T, s: Scheduler): T {
   });
 }
 
-type Draft =
-  | { kind: EventKind; item: string; time: number }
-  | { kind: 'rename'; item: string; to: string; time: number };
+type Draft = { kind: EventKind; item: string; time: number } | { kind: 'name'; time: number };
 
-// Few seconds, so renames of one item in one second, chains and cycles are common.
+// Few seconds, so events of one item in one second, and late ones, are common.
 const timeArb = fc.constantFrom(NOW - 7200, NOW - 3, NOW - 1, NOW);
 const draftArb: fc.Arbitrary<Draft> = fc.oneof(
   {
-    weight: 3,
+    weight: 4,
     arbitrary: fc.record({
       kind: fc.constantFrom(...EVENT_KINDS),
       item: fc.constantFrom(...ITEMS),
       time: timeArb,
     }),
   },
-  {
-    weight: 2,
-    arbitrary: fc
-      .record({
-        kind: fc.constant('rename' as const),
-        item: fc.constantFrom(...ITEMS),
-        to: fc.constantFrom(...ITEMS),
-        time: timeArb,
-      })
-      .filter((r) => r.item !== r.to),
-  },
+  // Name entries are in the log too, and fold to nothing.
+  { weight: 1, arbitrary: fc.record({ kind: fc.constant('name' as const), time: timeArb }) },
 );
 
 const toInput = (d: Draft, id: string): LogInput =>
-  d.kind === 'rename'
-    ? { id, kind: 'rename', item: d.item, to: d.to, time: d.time, client: 'c' }
+  d.kind === 'name'
+    ? {
+        id,
+        kind: 'name',
+        record: createNoteRecord(testId('n', id), null, `Topic ${id}`),
+        time: d.time,
+        client: 'c',
+      }
     : { id, kind: d.kind, item: d.item, time: d.time, client: 'c' };
 
 async function interleave(
@@ -168,16 +164,15 @@ describe('folding under interleaved folders', () => {
     );
   });
 
-  it('renames of one item in one second, appended while others fold (regression)', async () => {
-    // The shape a multi-process test hit: one item renamed four times in one
-    // second, ids in another order than arrival, small batches, racing folders.
+  it('late events and name entries, appended while others fold (regression)', async () => {
+    // The shape a multi-process test hit under version 1, with its renames
+    // now name entries: ids in another order than arrival, small batches,
+    // racing folders, events arriving late.
     const drafts: Draft[] = [];
     for (let r = 0; r < 20; r++) {
-      drafts.push({ kind: 'read', item: 'some key', time: NOW - r });
+      drafts.push({ kind: 'read', item: ITEMS[3] as string, time: NOW - r });
       drafts.push({ kind: 'edit', item: ITEMS[r % 3] as string, time: NOW - 10 * r });
-      if (r % 5 === 4) {
-        drafts.push({ kind: 'rename', item: 'some key', to: `memos/key-${r}.md`, time: NOW });
-      }
+      if (r % 5 === 4) drafts.push({ kind: 'name', time: NOW });
     }
     for (let seed = 1; seed <= 60; seed++) {
       await interleave(drafts, seed, 0, 3, 7);

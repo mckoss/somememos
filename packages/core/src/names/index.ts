@@ -7,6 +7,7 @@ export {
   ID_LENGTH,
   ROOT_FOLDER_ID,
   cryptoRandom,
+  derivedId,
   generateId,
   idGenerator,
   idKind,
@@ -26,6 +27,7 @@ export {
   deleteRecord,
   isLinkTarget,
   isValidName,
+  mergeRecord,
   moveRecord,
   renameRecord,
   retargetRecord,
@@ -41,6 +43,7 @@ export {
   NameTable,
   ensureFolders,
   entryKey,
+  nameRecordProblem,
   type ApplyResult,
   type EnsureFoldersResult,
   type NameEntry,
@@ -61,4 +64,5 @@ export {
   type RespellResult,
   type TargetResolution,
 } from './text.js';
+export { sha256HexSync } from './sha256.js';
 export { normalizeDanglingKey } from '../markdown/resolve.js';

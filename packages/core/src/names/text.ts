@@ -26,11 +26,12 @@ export type TargetResolution =
       /** The note it names. */
       id: string;
       /**
-       * How: already in `id:` form, by one of the link resolution rules (a
-       * link's name counts as its target note's), or bound to an existing
-       * unplaced note by its dangling key.
+       * How: already in `id:` form, in `id:` form naming an alias (`id` is
+       * then its survivor), by one of the link resolution rules (a link's
+       * name counts as its target note's), or bound to an existing unplaced
+       * note by its dangling key.
        */
-      how: 'id' | 'exact' | 'relative' | 'name' | 'dangling';
+      how: 'id' | 'alias' | 'exact' | 'relative' | 'name' | 'dangling';
       /** True when the name rule picked one of several candidates. */
       ambiguous: boolean;
     }
@@ -85,7 +86,12 @@ function sourcePath(view: NameView, source: string): string {
  */
 export function resolveTarget(view: NameView, target: string, source: string): TargetResolution {
   const id = idFromTarget(target);
-  if (id !== null) return { kind: 'id', id, how: 'id', ambiguous: false };
+  if (id !== null) {
+    const survivor = view.resolveAlias(id);
+    return survivor === id
+      ? { kind: 'id', id, how: 'id', ambiguous: false }
+      : { kind: 'id', id: survivor, how: 'alias', ambiguous: false };
+  }
   const snapshot = view.snapshot();
   const cache = cacheFor(snapshot);
   const r = cache.resolver.resolve(target, sourcePath(snapshot, source));
@@ -135,10 +141,12 @@ function isPlainPath(s: string): boolean {
  * any linking note. When neither form can (the name holds a character special
  * to wiki-links, `[ ] | #` or a backtick; or an unplaced note's name now finds
  * a placed note, or another unplaced note with the same key comes first; or
- * the id is not a note in this table), the link stays `id:…`.
+ * the id is not a note in this table), the link stays `id:…`. An alias is
+ * spelled as its survivor (and, failing that, as `id:` of the survivor).
  */
 export function linkSpelling(view: NameView, id: string): string {
   const snapshot = view.snapshot();
+  id = snapshot.resolveAlias(id);
   const cache = cacheFor(snapshot);
   const cached = cache.spellings.get(id);
   if (cached !== undefined) return cached;
@@ -202,6 +210,20 @@ export function render(storedText: string, view: NameView): string {
 export interface ReadBackOptions {
   /** Makes ids for new unplaced notes. Defaults to Web Crypto. */
   newId?: IdGenerator;
+  /**
+   * The id for a new unplaced note with this dangling key and name, in place
+   * of `newId`: for a conversion or import that must give the same id on
+   * every run (`derivedId`).
+   */
+  danglingId?: (key: string, name: string) => string;
+  /**
+   * True for a typed target (as written, without heading or label) that must
+   * stay as typed, linked from the note at `sourcePath`: a link into excluded
+   * territory (PLAN.md section 4: excluded notes keep their links as typed, so
+   * their names never reach another replica). Not asked for targets already
+   * in `id:` form.
+   */
+  keepTarget?: (target: string, sourcePath: string) => boolean;
 }
 
 export interface ReadBackResult {
@@ -220,9 +242,10 @@ export interface ReadBackResult {
  * revision the text was rendered at. A target becomes `id:<note id>`; one that
  * matches nothing binds to an existing unplaced note with its dangling key, or
  * else to a new one (returned as a record). Same-note links (`[[#heading]]`),
- * attachments that name no note, and targets already in `id:` form are left
- * alone. Only targets change: headings, labels and every other character are
- * kept exactly.
+ * attachments that name no note, targets `keepTarget` keeps, and targets
+ * already in `id:` form are left alone, except that an `id:` naming an alias
+ * becomes its survivor: stored text read back never names an alias. Only
+ * targets change: headings, labels and every other character are kept exactly.
  */
 export function readBack(
   visibleText: string,
@@ -234,8 +257,11 @@ export function readBack(
   const records: NameRecord[] = [];
   const created = new Map<string, string>(); // dangling key -> new id
   let newId = options.newId;
+  const keep = options.keepTarget;
+  const from = keep ? sourcePath(snapshot, source) : '';
   const edits: { start: number; end: number; with: string }[] = [];
   for (const span of wikiLinkSpans(visibleText)) {
+    if (keep && idFromTarget(span.target) === null && keep(span.target, from)) continue;
     const r = resolveTarget(snapshot, span.target, source);
     let id: string;
     if (r.kind === 'keep') continue;
@@ -245,7 +271,11 @@ export function readBack(
     } else {
       const existing = created.get(r.key);
       if (existing !== undefined) id = existing;
-      else {
+      else if (options.danglingId) {
+        id = options.danglingId(r.key, r.name);
+        created.set(r.key, id);
+        records.push(createNoteRecord(id, null, r.name));
+      } else {
         newId ??= idGenerator();
         id = newId('note');
         created.set(r.key, id);
@@ -265,8 +295,8 @@ export interface RespellResult {
 /**
  * Rewrites a working file rendered under `oldView` so that it means the same
  * under `newView`. Only a link target whose resolution would change (it would
- * now find another note, or none) is rewritten, to `newView`'s spelling of the
- * note it found before. Every other byte stays as typed. A target that found
+ * now find another note, or none; a note merged since counts as its survivor)
+ * is rewritten, to `newView`'s spelling of the note it found before. Every other byte stays as typed. A target that found
  * no note before (one that would create a dangling note, or an attachment)
  * is left alone. `source` is the file's note id (looked up in each view, so a
  * file that moved resolves from its new folder) or its path.
@@ -282,22 +312,28 @@ export function respell(
   const edits: { start: number; end: number; with: string }[] = [];
   for (const span of wikiLinkSpans(visibleText)) {
     const was = resolveTarget(before, span.target, source);
-    if (was.kind !== 'id' || was.how === 'id') continue;
+    if (was.kind !== 'id' || was.how === 'id' || was.how === 'alias') continue;
     const now = resolveTarget(after, span.target, source);
-    if (now.kind === 'id' && now.id === was.id) continue;
+    // A note merged since is the same note as its survivor.
+    if (now.kind === 'id' && now.id === after.resolveAlias(was.id)) continue;
     edits.push({ start: span.targetStart, end: span.targetEnd, with: linkSpelling(after, was.id) });
   }
   if (edits.length === 0) return { text: visibleText, changed: false };
   return { text: splice(visibleText, edits), changed: true };
 }
 
-/** The note ids that stored text links to, each once, in order of first appearance. */
-export function linkedIds(storedText: string): string[] {
+/**
+ * The note ids that stored text links to, each once, in order of first
+ * appearance. Given a `view`, each id is resolved through its aliases first
+ * (`resolveAlias`), so a link to an alias counts as one to its survivor.
+ */
+export function linkedIds(storedText: string, view?: NameView): string[] {
   const ids = new Set<string>();
   if (!storedText.includes(ID_TARGET_PREFIX)) return [];
+  const snapshot = view?.snapshot();
   for (const span of wikiLinkSpans(storedText)) {
     const id = idFromTarget(span.target);
-    if (id !== null) ids.add(id);
+    if (id !== null) ids.add(snapshot ? snapshot.resolveAlias(id) : id);
   }
   return [...ids];
 }

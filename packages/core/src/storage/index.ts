@@ -1,7 +1,8 @@
 // Storage, as operations rather than SQL (PLAN.md section 9): the interfaces
-// every database implements, the folding logic over them, the in-memory
-// reference implementation, and the brain config. Isomorphic: no Node
-// built-ins. The conformance suite is a separate, test-only entry point:
+// every database implements, the folding logic over them, the names-revision
+// history, the in-memory reference implementation, the brain config, and the
+// one-time conversion of a version 1 brain. Isomorphic: no Node built-ins. The
+// conformance suite is a separate, test-only entry point:
 // `@somememos/core/testing/storage`.
 
 export type {
@@ -18,21 +19,33 @@ export type {
   EventLog,
   FoldBatch,
   FoldState,
+  FolderId,
   HalfLives,
   LogEntry,
   LogInput,
   LogKind,
   MetaStore,
+  NameAdvance,
+  NameInput,
+  NameRecord,
+  NameRevision,
+  NameSettlement,
+  NameState,
+  NameStore,
+  NamesFilter,
+  NoteId,
   NoteLink,
   NoteRecord,
   NoteRole,
   NoteStore,
-  RenameInput,
+  ObjectId,
+  RejectReason,
   ScoreOp,
   ScoreStore,
   SectionInput,
+  SettleResult,
   StoredEvent,
-  StoredRename,
+  StoredName,
   StoredSection,
   Stores,
   StoresOptions,
@@ -43,6 +56,8 @@ export {
   FoldConflictError,
   HalfLifeMismatchError,
   MigrationRequiredError,
+  NamesConflictError,
+  REJECT_REASONS,
 } from './types.js';
 export {
   DEFAULT_CHANGE_OPS,
@@ -51,21 +66,22 @@ export {
   analyzerToJson,
   assertValidChangeInput,
   assertValidHalfLives,
+  assertValidLink,
   assertValidLogInput,
+  assertValidNameAdvance,
   assertValidNote,
   assertValidScoreOp,
+  assertValidSettlements,
   changeOp,
   compareAnalyzers,
   compareStrings,
   danglingCounts,
   foldBurstWindow,
   halfLivesToJson,
-  linkDisplay,
-  pickDanglingDisplay,
   newEvent,
   newId,
-  newRename,
-  normalizeChangePaths,
+  newName,
+  normalizeChangeNotes,
   parseSectionId,
   sameHalfLives,
   sectionId,
@@ -87,7 +103,7 @@ export {
   burstKey,
   countBursts,
 } from './burst.js';
-export { RenameIndex, type RenameLike } from './renames.js';
+export { type NamesRefresh, namesAt, refreshNames, tableFromChain } from './names.js';
 export {
   MemoryBrainData,
   type MemoryStores,
@@ -105,14 +121,36 @@ export {
   serializeBrainConfig,
 } from './config.js';
 export {
-  type ContentEntry,
-  type ContentStore,
-  type ContentWriteOptions,
-  type MemoryContentStore,
-  type MemoryContentStoreOptions,
+  META_RESPELL_JOURNAL,
+  META_WORKING_REVISION,
+  type FileEntry,
+  type FileStore,
+  type MemoryFileStore,
+  type MemoryStoreOptions,
+  type MemoryTextStore,
+  type NoteTextStore,
+  type RespellJournal,
+  type RespellReport,
+  type TextEntry,
+  type TextWriteOptions,
+  type WorkingFolder,
+  type WorkingScan,
   contentFingerprint,
   contentHash,
-  createMemoryContentStore,
+  createMemoryFileStore,
+  createMemoryTextStore,
   sha256Hex,
   utf8Length,
 } from './content.js';
+export {
+  V1_CONFLICT_COPY_MESSAGE,
+  V1_CONVERSION_CLIENT,
+  type ConvertV1Input,
+  type ConvertV1Renamed,
+  type ConvertV1Report,
+  type ConvertV1Result,
+  type V1Change,
+  type V1LogEntry,
+  convertV1,
+  v1NoteId,
+} from './convert-v1.js';
