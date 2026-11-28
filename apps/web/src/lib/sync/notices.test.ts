@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { noticeFor, restartedNotice } from './notices.ts';
+import { noticeFor, renamedNotice, restartedNotice, serverRenames } from './notices.ts';
 
 const N = 'n_0000000000000001';
 const C = 'n_0000000000000002';
@@ -80,6 +80,56 @@ describe('sync notices', () => {
       pathNow,
     );
     expect(unknown.message).toContain('(brand-new)');
+  });
+
+  it('says in plain words what an `invalid` refusal means', () => {
+    const n = noticeFor(
+      {
+        id: N,
+        path: 'odd/Plums.md',
+        status: 'rejected',
+        reason: 'invalid',
+        conflictId: null,
+        conflictPath: null,
+      },
+      pathNow,
+    );
+    expect(n).toMatchObject({ kind: 'rejected', reason: 'invalid' });
+    expect(n.message).toContain('“odd/Plums.md”');
+    expect(n.message).toMatch(/Rename or move it/);
+    expect(n.message).not.toContain('(invalid)');
+  });
+
+  it('finds the notes the server named differently, and says so', () => {
+    const request = {
+      ops: [
+        {
+          seq: 1,
+          op: 'name',
+          id: 'e1',
+          time: 1,
+          record: { op: 'create', id: C, object: 'note', parent: F, name: 'Plums' },
+        },
+        {
+          seq: 2,
+          op: 'name',
+          id: 'e2',
+          time: 1,
+          record: { op: 'create', id: N, object: 'note', parent: F, name: 'Pears' },
+        },
+        { seq: 3, op: 'write', id: C, baseHash: null, text: '# Plums\n' },
+      ],
+    };
+    const renamed = serverRenames(request, [
+      { seq: 1, status: 'applied', name: 'Plums.conflict-phone-2026-11-28' },
+      { seq: 2, status: 'applied' },
+      { seq: 3, status: 'applied' },
+    ]);
+    expect(renamed).toEqual([{ id: C, sent: 'Plums', applied: 'Plums.conflict-phone-2026-11-28' }]);
+    const n = renamedNotice(renamed[0]!, pathNow);
+    expect(n).toMatchObject({ kind: 'renamed', path: paths[C], reason: 'name-taken' });
+    expect(n.message).toContain('“Plums.md” first');
+    expect(n.message).toContain(`“${paths[C]}”`);
   });
 
   it('has a notice for starting again from the server', () => {

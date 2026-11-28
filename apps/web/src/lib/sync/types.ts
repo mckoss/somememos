@@ -88,10 +88,11 @@ export interface SyncNotice {
   /**
    * `conflict`: an edit made here and elsewhere, kept twice; `deleted`: a
    * delete here of a note changed elsewhere, which was kept; `rejected`: a
-   * rename, move or other change the server refused; `restarted`: this copy
-   * was downloaded again from the server.
+   * rename, move or other change the server refused; `renamed`: a note
+   * made here whose name another device took first, kept under a conflict
+   * name; `restarted`: this copy was downloaded again from the server.
    */
-  readonly kind: 'conflict' | 'deleted' | 'rejected' | 'restarted';
+  readonly kind: 'conflict' | 'deleted' | 'rejected' | 'renamed' | 'restarted';
   /** The note or folder concerned, as it is now (null when it has no path). */
   readonly path: string | null;
   /** The copy that keeps this device's version, when one was made. */

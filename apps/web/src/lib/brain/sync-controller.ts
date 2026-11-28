@@ -34,7 +34,13 @@ import {
   parseConflictPath,
   planConnect,
 } from '../sync/connect-plan.ts';
-import { noticeFor, restartedNotice } from '../sync/notices.ts';
+import {
+  noticeFor,
+  renamedNotice,
+  restartedNotice,
+  serverRenames,
+  type ServerRenamed,
+} from '../sync/notices.ts';
 import type { UpgradeRecord } from './upgrade.ts';
 import {
   SyncScheduler,
@@ -808,6 +814,7 @@ export class SyncController {
     };
     const tooLarge = new Set<string>();
     const conflicts: core.SyncConflict[] = [];
+    const renamedByServer: ServerRenamed[] = [];
     let dataChanged = false;
     let configChanged = false;
     const io = this.configIo(conn, () => {
@@ -873,6 +880,7 @@ export class SyncController {
         totals.pushed.changes += outcome.pushed.changes;
         totals.conflicts += outcome.conflicts.length;
         conflicts.push(...outcome.conflicts);
+        renamedByServer.push(...serverRenames(prepared.request, response.results));
         if (
           outcome.received.notes +
             outcome.received.names +
@@ -915,7 +923,10 @@ export class SyncController {
         const table = await this.deps.table();
         const pathNow = (id: string) => table.path(id);
         return {
-          notices: conflicts.map((c) => noticeFor(c, pathNow)),
+          notices: [
+            ...conflicts.map((c) => noticeFor(c, pathNow)),
+            ...renamedByServer.map((r) => renamedNotice(r, pathNow)),
+          ],
           tooLargePaths: [...tooLarge].map((id) => table.path(id) ?? id).sort(),
         };
       });
@@ -1029,6 +1040,21 @@ export class SyncController {
       message: scrub(message, conn.token),
       at,
     });
+    // The server is behind this copy: the real server refuses the request
+    // (409 `since-ahead`, docs/server.md) before core sees an answer; core
+    // notices it itself on a response whose mutation is behind `since`.
+    if (
+      (error instanceof SyncHttpError && error.code === 'since-ahead') ||
+      (core.isEngineError(error) && /behind this copy/.test(error.message))
+    ) {
+      return {
+        problem: problem(
+          'reset',
+          `The server’s copy of “${conn.brainId}” is older than this device’s: it may have been restored from a backup or recreated. Automatic sync is stopped. “Compare again” sends this device’s notes afresh; nothing is deleted, and notes that differ are kept as conflict copies.`,
+        ),
+        result: { ok: false, kind: 'fatal' },
+      };
+    }
     if (error instanceof SyncHttpError) {
       if (error.code === 'timeout') {
         return {
@@ -1106,15 +1132,6 @@ export class SyncController {
         problem: problem(
           'config-conflict',
           'The folder roles or other settings of this second brain were changed both here and on another device. Sync is stopped until you choose which to keep (in More, under Folder roles).',
-        ),
-        result: { ok: false, kind: 'fatal' },
-      };
-    }
-    if (core.isEngineError(error) && /behind this copy/.test(error.message)) {
-      return {
-        problem: problem(
-          'reset',
-          `The server’s copy of “${conn.brainId}” is older than this device’s: it may have been restored from a backup or recreated. Automatic sync is stopped. “Compare again” sends this device’s notes afresh; nothing is deleted, and notes that differ are kept as conflict copies.`,
         ),
         result: { ok: false, kind: 'fatal' },
       };

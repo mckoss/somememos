@@ -102,6 +102,18 @@ export function noticeFor(c: engine.SyncConflict, pathNow: PathNow): SyncNotice 
           (now ? `It is at ${q(now, '')} as the server has it.` : '') +
           keptCopy,
       };
+    case 'invalid':
+      // The server cannot store it where it is: a name no synced path can
+      // carry (too long, a dot segment) or a folder with no role.
+      return {
+        kind: 'rejected',
+        ...base,
+        message:
+          `The server couldn’t accept ${q(was ?? now, `a ${thing}`)}: its name or the folder it ` +
+          `is in can’t be kept on the server (the name may be too long or have characters ` +
+          `that aren’t allowed, or the folder may have no role in this second brain). ` +
+          `Rename or move it, and it syncs at the next try.${keptCopy}`,
+      };
     default:
       return {
         kind: 'rejected',
@@ -111,6 +123,62 @@ export function noticeFor(c: engine.SyncConflict, pathNow: PathNow): SyncNotice 
           `${reason ? ` (${reason})` : ''}. It is kept as the server has it.${keptCopy}`,
       };
   }
+}
+
+/** A name op the server applied under another name than the one sent. */
+export interface ServerRenamed {
+  /** The note or folder. */
+  readonly id: string;
+  /** The name this device gave it (without `.md`). */
+  readonly sent: string;
+  /** The name the server gave it. */
+  readonly applied: string;
+}
+
+/**
+ * The name records in a sync round that the server applied under a name of
+ * its own: a new note whose name another device took first gets a conflict
+ * name (`<name>.conflict-<client>-<date>`, docs/server.md). Core settles
+ * them silently, so the host reads them off the request and the response.
+ */
+export function serverRenames(
+  request: { readonly ops: readonly unknown[] },
+  results: readonly { readonly seq: number; readonly status: string; readonly name?: string }[],
+): ServerRenamed[] {
+  const bySeq = new Map(results.map((r) => [r.seq, r]));
+  const out: ServerRenamed[] = [];
+  for (const raw of request.ops) {
+    const op = raw as {
+      seq: number;
+      op: string;
+      record?: { id: string; op: string; name: string | null };
+    };
+    if (op.op !== 'name' || !op.record || op.record.name === null) continue;
+    const r = bySeq.get(op.seq);
+    if (r?.status !== 'applied' || typeof r.name !== 'string' || r.name === op.record.name) {
+      continue;
+    }
+    out.push({ id: op.record.id, sent: op.record.name, applied: r.name });
+  }
+  return out;
+}
+
+/** The notice for a note the server named differently (`serverRenames`). */
+export function renamedNotice(r: ServerRenamed, pathNow: PathNow): SyncNotice {
+  const now = pathNow(r.id);
+  const folder = r.id.startsWith('f_');
+  const thing = folder ? 'folder' : 'note';
+  const shown = folder ? r.sent : `${r.sent}.md`;
+  return {
+    kind: 'renamed',
+    path: now,
+    copyPath: null,
+    reason: 'name-taken',
+    message:
+      `Another device gave a ${thing} the name “${shown}” first, so the ${thing} made on ` +
+      `this device is kept under a different name, ${q(now, `“${r.applied}”`)}. Both are ` +
+      `kept and nothing is lost. Rename it, or combine the two, if you want to.`,
+  };
 }
 
 /** The notice after this copy started again from the server (an upgrade). */
