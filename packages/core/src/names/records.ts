@@ -15,8 +15,17 @@ import { isNoteId, type ObjectKind } from './ids.js';
  * - `move`: a placed object goes to another folder, and may take a new name.
  * - `retarget`: a link points at another note, keeping its folder and name.
  * - `delete`: a placed object leaves its folder (see `NameRecord`).
+ * - `merge`: the object becomes a permanent alias of `into`, an object of the
+ *   same kind. Only the server merges (PLAN.md section 4, "When two replicas
+ *   disagree"): two folders created with one name in one folder (the later one,
+ *   emptied first, becomes an alias of the first), or two dangling targets
+ *   created for one name on different replicas. Allowed for a placed folder
+ *   with no placed children, and for an unplaced note; never for a link or a
+ *   placed note. Every later read of the alias resolves to `into` (see
+ *   `NameView.resolveAlias`); stored text that names the alias is never
+ *   rewritten for it.
  */
-export type NameOp = 'create' | 'rename' | 'move' | 'retarget' | 'delete';
+export type NameOp = 'create' | 'rename' | 'move' | 'retarget' | 'delete' | 'merge';
 
 /**
  * One name record. The event log adds its own fields (time, client, event id);
@@ -35,7 +44,11 @@ export type NameOp = 'create' | 'rename' | 'move' | 'retarget' | 'delete';
  * - **folder** or **link**, deleted: `parent` and `name` are both null. A
  *   deleted folder or link is never placed again; its id is not reused.
  *
+ * - **merged** (any kind but a link): `parent` and `name` are both null and
+ *   `into` names the surviving object. A merged id never changes again.
+ *
  * A link record always carries `target`, a note id. No other record has one.
+ * Only a merge record carries `into`.
  */
 export interface NameRecord {
   op: NameOp;
@@ -44,6 +57,8 @@ export interface NameRecord {
   parent: string | null;
   name: string | null;
   target?: string;
+  /** `merge` only: the id this one becomes an alias of. */
+  into?: string;
 }
 
 /** Why a name is not allowed. */
@@ -157,6 +172,15 @@ export function deleteRecord(current: CurrentName): NameRecord {
   const { id, object } = current;
   const name = object === 'note' ? current.name : null;
   return withTarget(current, { op: 'delete', id, object, parent: null, name });
+}
+
+/**
+ * Makes `current` (an empty placed folder, or an unplaced note) a permanent
+ * alias of `into`, an object of the same kind.
+ */
+export function mergeRecord(current: CurrentName, into: string): NameRecord {
+  const { id, object } = current;
+  return { op: 'merge', id, object, parent: null, name: null, into };
 }
 
 /** True when `target` may be a link's target: a note id (not a folder, not another link). */

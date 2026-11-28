@@ -21,8 +21,10 @@ export interface NameEntry {
   readonly parent: string | null;
   /** Its name (without `.md` for notes and links), or null for a deleted folder or link. */
   readonly name: string | null;
-  /** A link's target note id. */
+  /** A link's target note id, as recorded (it may be an alias; `noteFor` resolves it). */
   readonly target?: string;
+  /** For a merged object (an alias): the id it was merged into. */
+  readonly into?: string;
   /** Sequence number of the record that last changed it. */
   readonly seq: number;
 }
@@ -52,7 +54,14 @@ export type NameRejection =
   /** Deleting a folder that still holds placed objects. */
   | { reason: 'folder-not-empty' }
   /** A link whose target is not a note id (a folder, another link, or not an id). */
-  | { reason: 'invalid-target'; target: string };
+  | { reason: 'invalid-target'; target: string }
+  /** Any record for an id that was merged: an alias never changes again. */
+  | { reason: 'merged'; into: string }
+  /**
+   * A merge that is not allowed: into itself, into an alias, into an unknown
+   * object, one of another kind or a deleted folder, or of a placed note.
+   */
+  | { reason: 'invalid-merge'; detail: string };
 
 export type ApplyResult = { ok: true; revision: number } | ({ ok: false } & NameRejection);
 
@@ -62,11 +71,25 @@ export interface NameView {
   readonly revision: number;
   /** A view that stays at this revision however the table changes later. */
   snapshot(): NameSnapshot;
-  /** The object with this id, placed or not, or undefined if unknown. */
+  /**
+   * The object with this id, placed or not, or undefined if unknown. An
+   * alias resolves to the object it was merged into (`resolveAlias`): the
+   * entry returned then carries the survivor's id.
+   */
   get(id: string): NameEntry | undefined;
   /**
+   * The id an alias resolves to, following merges of merges to the end; any
+   * other id (known or not) unchanged.
+   */
+  resolveAlias(id: string): string;
+  /** True when `id` was merged into another object. */
+  isAlias(id: string): boolean;
+  /** Every alias, as recorded (with its `into`), in the order they first appeared. */
+  aliases(): NameEntry[];
+  /**
    * The object's path: `a/b/Note.md` for a note or link, `a/b` for a folder,
-   * `` for the root. Null when unknown or not placed.
+   * `` for the root. Null when unknown or not placed. An alias has its
+   * survivor's path.
    */
   path(id: string): string | null;
   /**
@@ -103,7 +126,7 @@ export interface NameView {
    * first.
    */
   danglingByKey(key: string): string[];
-  /** Every object the table knows, in the order they first appeared. */
+  /** Every object the table knows, aliases excepted (see `aliases`), in the order they first appeared. */
   entries(): NameEntry[];
 }
 
@@ -117,6 +140,7 @@ interface Version {
   readonly parent: string | null;
   readonly name: string | null;
   readonly target?: string;
+  readonly into?: string;
 }
 
 interface History {
@@ -147,6 +171,7 @@ function toEntry(id: string, object: ObjectKind, v: Version): NameEntry {
     seq: v.seq,
   };
   if (v.target !== undefined) entry.target = v.target;
+  if (v.into !== undefined) entry.into = v.into;
   return entry;
 }
 
@@ -160,6 +185,8 @@ const ROOT_ENTRY: NameEntry = {
 
 interface Derived {
   entries: NameEntry[];
+  aliases: NameEntry[];
+  /** Every object, aliases included, as recorded. */
   byId: Map<string, NameEntry>;
   children: Map<string, Map<string, NameEntry>>;
   dangling: Map<string, string[]>;
@@ -185,6 +212,30 @@ export class NameSnapshot implements NameView {
   }
 
   get(id: string): NameEntry | undefined {
+    return this.#raw(this.resolveAlias(id));
+  }
+
+  resolveAlias(id: string): string {
+    let current = id;
+    // Merging into an alias is refused, so chains never loop; the bound is a guard.
+    for (let i = 0; i <= this.#history.objects.size; i++) {
+      const into = this.#raw(current)?.into;
+      if (into === undefined) return current;
+      current = into;
+    }
+    return current;
+  }
+
+  isAlias(id: string): boolean {
+    return this.#raw(id)?.into !== undefined;
+  }
+
+  aliases(): NameEntry[] {
+    return [...this.#index().aliases];
+  }
+
+  /** The object as recorded at this revision, aliases not followed. */
+  #raw(id: string): NameEntry | undefined {
     if (id === ROOT_FOLDER_ID) return ROOT_ENTRY;
     if (this.#derived) return this.#derived.byId.get(id);
     const h = this.#history.objects.get(id);
@@ -277,25 +328,27 @@ export class NameSnapshot implements NameView {
   #index(): Derived {
     if (this.#derived) return this.#derived;
     const entries: NameEntry[] = [];
+    const aliases: NameEntry[] = [];
     const byId = new Map<string, NameEntry>();
     const children = new Map<string, Map<string, NameEntry>>();
     const dangling = new Map<string, NameEntry[]>();
     const linksByTarget = new Map<string, NameEntry[]>();
+    const links: NameEntry[] = [];
     for (const [id, h] of this.#history.objects) {
       const v = lastAtOrBefore(h.versions, this.#seq, (x) => x.seq);
       if (!v) continue;
       const entry = toEntry(id, h.object, v);
-      entries.push(entry);
       byId.set(id, entry);
+      if (entry.into !== undefined) {
+        aliases.push(entry);
+        continue;
+      }
+      entries.push(entry);
       if (entry.parent !== null && entry.name !== null) {
         let map = children.get(entry.parent);
         if (!map) children.set(entry.parent, (map = new Map()));
         map.set(entryKey(entry.object, entry.name), entry);
-        if (entry.object === 'link' && entry.target !== undefined) {
-          const list = linksByTarget.get(entry.target);
-          if (list) list.push(entry);
-          else linksByTarget.set(entry.target, [entry]);
-        }
+        if (entry.object === 'link' && entry.target !== undefined) links.push(entry);
       } else if (entry.object === 'note' && entry.name !== null) {
         const key = normalizeDanglingKey(entry.name);
         const list = dangling.get(key);
@@ -310,7 +363,14 @@ export class NameSnapshot implements NameView {
         list.sort((a, b) => a.seq - b.seq).map((e) => e.id),
       );
     }
-    this.#derived = { entries, byId, children, dangling: danglingIds, linksByTarget };
+    this.#derived = { entries, aliases, byId, children, dangling: danglingIds, linksByTarget };
+    // A link to an alias is a link to its survivor.
+    for (const link of links) {
+      const target = this.resolveAlias(link.target as string);
+      const list = linksByTarget.get(target);
+      if (list) list.push(link);
+      else linksByTarget.set(target, [link]);
+    }
     return this.#derived;
   }
 }
@@ -320,6 +380,7 @@ interface HeadState {
   parent: string | null;
   name: string | null;
   target?: string;
+  into?: string;
 }
 
 /**
@@ -360,12 +421,18 @@ export class NameTable implements NameView {
     return rejection ? { ok: false, ...rejection } : { ok: true, revision: seq };
   }
 
-  /** Applies a record, or refuses it and changes nothing. */
+  /**
+   * Applies a record, or refuses it and changes nothing. A `parent` that is
+   * an alias is taken as its survivor: a record made before a merge (queued
+   * offline, say) lands in the folder that remains, and the table stores the
+   * survivor as the parent.
+   */
   apply(record: NameRecord, seq: number): ApplyResult {
     const rejection = this.#check(record, seq);
     if (rejection) return { ok: false, ...rejection };
 
-    const { id, object, parent, name } = record;
+    const { id, object, name } = record;
+    const parent = record.parent === null ? null : this.#resolveHead(record.parent);
     const old = this.#head.get(id);
     if (old && old.parent !== null && old.name !== null) {
       this.#entries.get(old.parent)?.delete(entryKey(old.object, old.name));
@@ -375,6 +442,10 @@ export class NameTable implements NameView {
     if (object === 'link') {
       state.target = record.target as string;
       version.target = record.target as string;
+    }
+    if (record.op === 'merge') {
+      state.into = record.into as string;
+      version.into = record.into as string;
     }
     this.#head.set(id, state);
     if (parent !== null && name !== null) {
@@ -404,6 +475,15 @@ export class NameTable implements NameView {
 
   get(id: string): NameEntry | undefined {
     return this.snapshot().get(id);
+  }
+  resolveAlias(id: string): string {
+    return this.snapshot().resolveAlias(id);
+  }
+  isAlias(id: string): boolean {
+    return this.snapshot().isAlias(id);
+  }
+  aliases(): NameEntry[] {
+    return this.snapshot().aliases();
   }
   path(id: string): string | null {
     return this.snapshot().path(id);
@@ -442,6 +522,17 @@ export class NameTable implements NameView {
     return this.snapshot().entries();
   }
 
+  /** The id an alias resolves to at the head. */
+  #resolveHead(id: string): string {
+    let current = id;
+    for (let i = 0; i <= this.#head.size; i++) {
+      const into = this.#head.get(current)?.into;
+      if (into === undefined) return current;
+      current = into;
+    }
+    return current;
+  }
+
   #check(record: NameRecord, seq: number): NameRejection | null {
     if (!Number.isSafeInteger(seq) || seq <= this.#revision) {
       return { reason: 'out-of-order', revision: this.#revision };
@@ -449,12 +540,15 @@ export class NameTable implements NameView {
     const shape = shapeProblem(record);
     if (shape) return { reason: 'invalid-record', detail: shape };
 
-    const { op, id, object, parent, name } = record;
+    const { op, id, object, name } = record;
+    const parent = record.parent === null ? null : this.#resolveHead(record.parent);
     const old = this.#head.get(id);
     const placed = old !== undefined && old.parent !== null;
     if (old && old.object !== object) {
       return { reason: 'invalid-record', detail: 'object kind differs from the existing object' };
     }
+    if (old?.into !== undefined) return { reason: 'merged', into: old.into };
+    if (op === 'merge') return this.#checkMerge(record, old);
     if (op === 'create') {
       if (old && !(object === 'note' && !placed)) return { reason: 'id-exists' };
     } else if (!placed) {
@@ -506,9 +600,56 @@ export class NameTable implements NameView {
     }
     return null;
   }
+
+  #checkMerge(record: NameRecord, old: HeadState | undefined): NameRejection | null {
+    const { id, object } = record;
+    const into = record.into as string;
+    if (!old) return { reason: 'unknown-id' };
+    if (into === id) return { reason: 'invalid-merge', detail: 'an object cannot merge into itself' };
+    if (object === 'folder') {
+      if (old.parent === null) return { reason: 'unknown-id' };
+      if ((this.#entries.get(id)?.size ?? 0) > 0) return { reason: 'folder-not-empty' };
+    } else if (old.parent !== null) {
+      return { reason: 'invalid-merge', detail: 'a placed note cannot be merged' };
+    }
+    if (into === ROOT_FOLDER_ID) return null; // a folder: the shape check says so
+    const survivor = this.#head.get(into);
+    if (!survivor) return { reason: 'invalid-merge', detail: 'merging into an unknown object' };
+    if (survivor.object !== object) {
+      return { reason: 'invalid-merge', detail: 'merging into an object of another kind' };
+    }
+    if (survivor.into !== undefined) {
+      return { reason: 'invalid-merge', detail: 'merging into an alias' };
+    }
+    if (object === 'folder' && survivor.parent === null) {
+      return { reason: 'invalid-merge', detail: 'merging into a deleted folder' };
+    }
+    return null;
+  }
 }
 
-const OPS = new Set(['create', 'rename', 'move', 'retarget', 'delete']);
+const OPS = new Set(['create', 'rename', 'move', 'retarget', 'delete', 'merge']);
+
+/**
+ * What is wrong with a record on its own, without a table, or null: its shape
+ * (as `NameTable.apply` checks it), its name (`validateName` when placed,
+ * `validateDanglingName` for an unplaced note) and a link's target. Stores
+ * check every name entry with it, so each accepts exactly the records a table
+ * can read; whether a record fits the table is only known on replay.
+ */
+export function nameRecordProblem(record: NameRecord): string | null {
+  const shape = shapeProblem(record);
+  if (shape) return shape;
+  if (record.name !== null) {
+    const problem =
+      record.parent === null ? validateDanglingName(record.name) : validateName(record.name);
+    if (problem) return `invalid name (${problem})`;
+  }
+  if (record.object === 'link' && !isLinkTarget(record.target)) {
+    return 'a link target must be a note id';
+  }
+  return null;
+}
 
 /** What is malformed about a record on its own, without the table, or null. */
 function shapeProblem(r: NameRecord): string | null {
@@ -520,6 +661,16 @@ function shapeProblem(r: NameRecord): string | null {
   if (kind !== r.object) return 'id prefix does not match the object kind';
   if (r.parent !== null && typeof r.parent !== 'string') return 'parent must be an id or null';
   if (r.name !== null && typeof r.name !== 'string') return 'name must be a string or null';
+  if (r.op === 'merge') {
+    if (r.object === 'link') return 'a link cannot be merged';
+    if (r.parent !== null || r.name !== null) return 'a merge leaves no folder and no name';
+    if (r.target !== undefined) return 'only a link has a target';
+    if (typeof r.into !== 'string' || idKind(r.into) !== r.object) {
+      return 'a merge needs `into`, an id of the same kind';
+    }
+    return null;
+  }
+  if (r.into !== undefined) return 'only a merge has `into`';
   if (r.parent !== null && r.name === null) return 'a placed object needs a name';
   if (r.object === 'note') {
     if (r.name === null) return 'a note always has a name';
