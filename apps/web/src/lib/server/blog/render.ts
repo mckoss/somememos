@@ -4,7 +4,8 @@
 // mailto and in-page anchors, images are shown as their alt text, and
 // `[[links]]` become links only to other published posts of the same blog
 // (`BlogSnapshot.link`, packages/server/src/blog.ts). Everything else a post
-// links to or embeds is shown as the link's visible text, exposing no path.
+// links to or embeds is shown as plain text (its label, or the note's bare
+// name), exposing no path, id or content.
 //
 // The app's renderer (#lib/ui/markdown.ts) allows raw HTML and sanitizes in
 // the browser with DOMPurify, which needs a DOM; this one never produces
@@ -62,6 +63,17 @@ export function linkLabel(parts: md.WikiLinkParts): string {
   return parts.heading ? `${name} › ${parts.heading}` : name;
 }
 
+/**
+ * The text a `[[link]]` to a published post shows: its label, else the
+ * post's name (a post's links arrive as `[[post:<key>]]`, see
+ * packages/server/src/blog.ts; anything else arrives as a bare name, which
+ * `linkLabel` shows).
+ */
+export function postLinkName(parts: md.WikiLinkParts, post: PublicPost): string {
+  if (parts.alias !== undefined) return parts.alias;
+  return parts.heading ? `${post.name} › ${parts.heading}` : post.name;
+}
+
 function pushText(state: StateInline, content: string): void {
   const t = state.push('text', '', 0);
   t.content = content;
@@ -105,13 +117,13 @@ function wikiLinkRule(ctx: RenderContext) {
           open.attrSet('href', href);
           open.meta = { wiki: true };
           if (embed) open.attrSet('class', 'embed');
-          pushText(state, parts.alias ?? (embed ? target.title : linkLabel(parts)));
+          pushText(state, parts.alias ?? (embed ? target.title : postLinkName(parts, target)));
           state.push('link_close', 'a', -1);
         } else if (embed && md.hasNonMarkdownExtension(parts.target)) {
           // An attachment: not served in this version. Its alias, if any, stands in.
           if (parts.alias !== undefined) pushText(state, parts.alias);
         } else {
-          // Private, a draft, or missing: the text the author wrote, nothing more.
+          // Private, a draft, or missing: its label or bare name, nothing more.
           pushText(state, linkLabel(parts));
         }
       }

@@ -7,7 +7,9 @@ import { join } from 'node:path';
 import { createPgStores } from '@somememos/pg-store';
 import { expect, it } from 'vitest';
 import { BrainRepo, ORPHAN_REF_PREFIX, runGit } from './git.js';
-import { createGitContentStore } from './git-content.js';
+import { createGitTextStore } from './git-text.js';
+import { NAMES_FILE } from './names-file.js';
+import { serverNames } from './server-names.js';
 import { createBrain, describePg, testClient, testServer } from './test-env.testing.js';
 
 describePg('crash safety', () => {
@@ -47,7 +49,11 @@ describePg('crash safety', () => {
         brainId: 'fragile',
         now: server.now,
       });
-      expect((await stores.events.readAfter(0)).some((e) => e.item === 'memos/two.md')).toBe(false);
+      const { table } = await serverNames(stores.events);
+      expect(table.lookup('memos/two.md')).toBeUndefined();
+      expect(
+        (await stores.events.readAfter(0)).every((e) => e.kind === 'name' || e.client === 'phone'),
+      ).toBe(true);
       expect(await repo.head()).toBe(recorded);
       expect(await repo.isClean()).toBe(true);
       const kept = (
@@ -67,6 +73,7 @@ describePg('crash safety', () => {
       ).toBe('# Two\n\nlinks [[one]]\n');
       const ids = (await stores.events.readAfter(0)).map((e) => e.id);
       expect(new Set(ids).size).toBe(ids.length);
+      // Every entry the phone made (events and name entries), once.
       expect(ids.sort()).toEqual((await a.stores.events.readAfter(0)).map((e) => e.id).sort());
       expect((await runGit(dir, ['log', '-1', '--format=%s'])).trim()).toBe('ingest two');
     },
@@ -85,15 +92,20 @@ describePg('crash safety', () => {
 
       // What a server killed mid-request leaves behind: a commit the database
       // never recorded, and a half-written working tree on top of it.
-      const content = createGitContentStore(dir);
-      await content.write('memos/kept.md', '# Kept\n\nchanged by a dead process\n');
-      await content.write('memos/ghost.md', '# Ghost\n');
+      const text = createGitTextStore(dir);
+      const keptId = (
+        await server.request('GET', '/api/brains/killed/notes/memos/kept.md?record=false')
+      ).body.id as string;
+      const ghost = 'n_ghst000000000000';
+      await text.write(keptId, '# Kept\n\nchanged by a dead process\n');
+      await text.write(ghost, '# Ghost\n');
+      writeFileSync(join(dir, NAMES_FILE), '{"not":"recorded"}');
       await repo.stageAll();
       const lost = await repo.commit(
         { author: 'ghost', time: server.now(), message: 'never recorded' },
         server.now(),
       );
-      writeFileSync(join(dir, 'memos', 'half.md'), '# Half');
+      writeFileSync(join(dir, 'n_ha1f000000000000.md'), '# Half');
 
       // A pure read takes no lock and leaves the repository alone, but sees
       // only what the database recorded (the note text from the recorded commit).
@@ -110,9 +122,9 @@ describePg('crash safety', () => {
       const read = await server.request('GET', '/api/brains/killed/notes/memos/kept.md');
       expect(read.body).toMatchObject({ recorded: true, text: '# Kept\n' });
       expect(await repo.head()).toBe(recorded);
-      expect(await content.read('memos/kept.md')).toBe('# Kept\n');
-      expect(await content.read('memos/ghost.md')).toBeUndefined();
-      expect(await content.read('memos/half.md')).toBeUndefined();
+      expect(await text.read(keptId)).toBe('# Kept\n');
+      expect(await text.read(ghost)).toBeUndefined();
+      expect(await text.read('n_ha1f000000000000')).toBeUndefined();
       expect((await runGit(dir, ['rev-parse', `${ORPHAN_REF_PREFIX}${lost}`])).trim()).toBe(lost);
 
       // And writes carry on from the recorded commit.
@@ -123,10 +135,11 @@ describePg('crash safety', () => {
       expect((await runGit(dir, ['rev-list', '--count', 'HEAD'])).trim()).toBe('2');
       const b = testClient(server, 'killed', 'laptop');
       await b.sync();
-      expect(b.content.snapshot()).toEqual({
-        'memos/kept.md': '# Kept\n',
-        'memos/new.md': '# New\n',
-      });
+      expect((await b.engine.noteTitles()).map((t) => t.path)).toEqual([
+        'memos/kept.md',
+        'memos/new.md',
+      ]);
+      expect(Object.values(b.text.snapshot()).sort()).toEqual(['# Kept\n', '# New\n']);
     },
   );
 });
