@@ -875,11 +875,12 @@ export interface Engine {
   /** Where this copy stands with its server, and what is waiting to be pushed. */
   syncStatus(): Promise<SyncStatus>;
   /**
-   * Indexes local changes, then builds the next sync request: pending name
-   * entries as `name` ops in local order, then `write` ops for notes whose
-   * stored hash differs from their base and `delete` ops for notes whose
-   * text is gone, then events and change records after the pushed cursors.
-   * Changes nothing.
+   * Indexes local changes, then builds the next sync request: `delete` ops
+   * for notes whose text is gone (first, so that a stale delete makes the
+   * server reject the note's delete name record after it), then pending
+   * name entries as `name` ops in local order, then `write` ops for notes
+   * whose stored hash differs from their base; then events and change
+   * records after the pushed cursors. Changes nothing.
    */
   prepareSync(options?: PrepareSyncOptions): Promise<PreparedSync>;
   /**

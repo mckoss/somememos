@@ -335,7 +335,8 @@ export class BrainContext {
   async storedHash(id: NoteId): Promise<string | null> {
     const entry = await this.text.stat(id);
     if (!entry) return null;
-    if (entry.hash !== undefined && !this.working) return entry.hash;
+    // A working folder knows a file's stored hash only while the file is untouched.
+    if (entry.hash !== undefined) return entry.hash;
     const stored = await this.loadStored(id, false);
     return stored === undefined ? null : contentHash(stored);
   }
