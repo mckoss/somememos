@@ -59,6 +59,7 @@ export {
   render,
   resolveTarget,
   respell,
+  withoutAliases,
   type ReadBackOptions,
   type ReadBackResult,
   type RespellResult,

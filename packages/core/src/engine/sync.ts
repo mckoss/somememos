@@ -30,6 +30,7 @@ import { addPendingRemote } from '../indexing/state.js';
 import * as markdown from '../markdown/index.js';
 import { createNoteRecord } from '../names/records.js';
 import { ensureFolders } from '../names/table.js';
+import { withoutAliases } from '../names/text.js';
 import { foldOptions } from '../storage/config.js';
 import { contentHash, utf8Length } from '../storage/content.js';
 import { foldPending } from '../storage/fold.js';
@@ -535,6 +536,7 @@ export function createSyncMethods(ctx: BrainContext) {
     // --- Text ops.
     const copies: { id: NoteId; original: NoteId }[] = [];
     const handled = new Set<NoteId>();
+    const written: { id: NoteId; text: string }[] = [];
     const today = localDate(now());
     const keepCopy = async (
       original: NoteId,
@@ -594,8 +596,10 @@ export function createSyncMethods(ctx: BrainContext) {
       if (r.status === 'applied' || r.status === 'duplicate') {
         if (r.status === 'applied') applied++;
         else duplicates++;
-        if (op.op === 'write') bases[op.id] = r.hash ?? (await contentHash(op.text));
-        else delete bases[op.id];
+        if (op.op === 'write') {
+          bases[op.id] = r.hash ?? (await contentHash(op.text));
+          written.push(op);
+        } else delete bases[op.id];
         continue;
       }
       let kept: { id: NoteId; path: string } | null = null;
@@ -654,6 +658,29 @@ export function createSyncMethods(ctx: BrainContext) {
       }
     }
 
+    // Text this copy wrote that names an alias: a dangling target it made,
+    // which the server merged into another replica's in this very request.
+    // Stored text is never rewritten for a merge, but this copy's own version
+    // is its to settle: it takes the survivors' ids here and sends the result
+    // as an ordinary write next round, so every replica, a working folder
+    // (which reads back the survivors anyway) included, ends with the same
+    // stored text and hash. Skipped when the note changed here since it was sent.
+    let respelledWrites = 0;
+    for (const op of written) {
+      if (handled.has(op.id)) continue;
+      const canonical = withoutAliases(op.text, table);
+      const hash = await contentHash(canonical);
+      const mine = await ctx.storedHash(op.id);
+      if (mine === hash) continue;
+      // Only what this copy sent, unchanged since (a working folder holds it
+      // as the text it reads back to).
+      const sent = await contentHash(op.text);
+      if (mine !== sent && (await ctx.loadStored(op.id, false)) !== op.text) continue;
+      await writeRemote(op.id, canonical, hash);
+      touched.add(op.id);
+      respelledWrites++;
+    }
+
     await ctx.pass({ ids: [...touched], record: false });
 
     // Entries: when nothing local was waiting to be pushed, the cursor moves
@@ -687,7 +714,12 @@ export function createSyncMethods(ctx: BrainContext) {
     return {
       mutation: response.mutation,
       // A conflict copy, or a note waiting behind a local change, is pushed next round.
-      more: response.more || prepared.more || copies.length > 0 || waiting.length > 0,
+      more:
+        response.more ||
+        prepared.more ||
+        copies.length > 0 ||
+        waiting.length > 0 ||
+        respelledWrites > 0,
       pushed: {
         ops: sentOps.length,
         applied,

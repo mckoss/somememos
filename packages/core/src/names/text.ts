@@ -329,6 +329,29 @@ export function render(storedText: string, view: NameView): string {
   return edits.length === 0 ? storedText : splice(storedText, edits);
 }
 
+/**
+ * Stored text with every `id:` target that names an alias replaced by its
+ * survivor's id (`resolveAlias`); every other byte unchanged. What reading
+ * the text back would store, without reading anything else back.
+ */
+export function withoutAliases(storedText: string, view: NameView): string {
+  if (!storedText.includes(ID_TARGET_PREFIX)) return storedText;
+  const edits: { start: number; end: number; with: string }[] = [];
+  for (const span of wikiLinkSpans(storedText)) {
+    const id = idFromTarget(span.target);
+    if (id === null) continue;
+    const survivor = view.resolveAlias(id);
+    if (survivor !== id) {
+      edits.push({
+        start: span.targetStart,
+        end: span.targetEnd,
+        with: `${ID_TARGET_PREFIX}${survivor}`,
+      });
+    }
+  }
+  return edits.length === 0 ? storedText : splice(storedText, edits);
+}
+
 export interface ReadBackOptions {
   /** Makes ids for new unplaced notes. Defaults to Web Crypto. */
   newId?: IdGenerator;

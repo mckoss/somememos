@@ -1515,6 +1515,33 @@ export function describeEngineConformance(
         return { a, b, server, send };
       };
 
+      it(
+        'ends with one stored text when two replicas link the same new name (a merged target)',
+        { timeout },
+        async () => {
+          const { a, b, server, send } = await pair(async () => {});
+          await a.engine.saveNote('memos/alpha.md', '# alpha\n\n[[delta]] 1\n');
+          await b.engine.saveNote('memos/alpha.md', '# alpha\n\n[[delta]] 2\n');
+          for (let i = 0; i < 3; i++) {
+            await runSync(a.engine, send);
+            await runSync(b.engine, send);
+          }
+          // The server merged one replica's target into the other's; the
+          // text that named the alias now names the survivor everywhere.
+          const merged = server.table.aliases().filter((e) => e.object === 'note');
+          expect(merged.length).toBe(1);
+          const alias = (merged[0] as NameEntry).id;
+          for (const x of [a, b]) {
+            for (const e of await x.text.list()) {
+              const stored = (await x.text.read(e.id)) as string;
+              expect(stored).not.toContain(alias);
+              expect(stored).toBe(server.texts.get(e.id)?.text);
+            }
+            expect((await x.engine.prepareSync()).request.ops).toEqual([]);
+          }
+        },
+      );
+
       it('rejects a folder move that would put a folder inside itself', { timeout }, async () => {
         const { a, b, send } = await pair(async (x) => {
           await x.engine.saveNote('memos/p/one.md', '# One\n');
@@ -1921,7 +1948,25 @@ export function describeEngineConformance(
                   Object.fromEntries([...server.texts].map(([id, t]) => [id, t.text])),
                 ).toEqual(await textsOf(p));
                 expectScoresClose(await p.stores.scores.getAll(), await q.stores.scores.getAll());
+                // What a person sees is the same everywhere, and so is the activity.
+                const visibleOf = async (x: Brain) => {
+                  const out: Record<string, string> = {};
+                  for (const e of await x.text.list()) {
+                    try {
+                      out[e.id] = (await x.engine.readNote(e.id, { record: false })).text;
+                    } catch (error) {
+                      if (!(error instanceof EngineError)) throw error;
+                    }
+                  }
+                  return out;
+                };
+                expect(await visibleOf(p)).toEqual(await visibleOf(q));
+                expect((await p.engine.status()).activity).toEqual(
+                  (await q.engine.status()).activity,
+                );
                 for (const x of replicas) {
+                  // Nothing looks changed: no write would be sent.
+                  expect((await x.engine.prepareSync()).request.ops).toEqual([]);
                   expect((await x.engine.syncStatus()).pending).toEqual({
                     names: 0,
                     notes: 0,

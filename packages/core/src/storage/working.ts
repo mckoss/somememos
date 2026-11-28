@@ -22,7 +22,7 @@
 import { isMarkdownPath } from '../markdown/paths.js';
 import { derivedId } from '../names/ids.js';
 import type { NameTable } from '../names/table.js';
-import { readBack, render, respell as respellText } from '../names/text.js';
+import { readBack, render, respell as respellText, withoutAliases } from '../names/text.js';
 import {
   META_RESPELL_JOURNAL,
   META_WORKING_REVISION,
@@ -166,7 +166,12 @@ export function createWorkingFolder(options: WorkingFolderOptions): WorkingFolde
       }
       const entry = await files.write(path, render(stored, table), writeOptions);
       const hashes = await readHashes();
-      hashes[id] = { fp: contentFingerprint(entry), hash: await contentHash(stored) };
+      // The file reads back to the stored form, except that a link to an
+      // alias reads back as its survivor: record what reading it back gives.
+      hashes[id] = {
+        fp: contentFingerprint(entry),
+        hash: await contentHash(withoutAliases(stored, table)),
+      };
       await writeHashes(hashes);
       return entryOf(id, entry, hashes);
     },
@@ -250,6 +255,10 @@ export function createWorkingFolder(options: WorkingFolderOptions): WorkingFolde
     if (from === to && only === null) return report;
     const before = await tableAt(from);
     const after = await tableAt(to);
+    // A merge since `from`: a link to the merged id reads back as its
+    // survivor now, so an untouched file's stored form (what it reads back
+    // to) may have changed with it.
+    const merged = after.aliases().some((a) => !before.isAlias(a.id));
     const ids = new Set<NoteId>();
     for (const e of before.notes()) ids.add(e.id);
     for (const e of after.notes()) ids.add(e.id);
@@ -323,8 +332,16 @@ export function createWorkingFolder(options: WorkingFolderOptions): WorkingFolde
         report.rewritten.push(st.id);
       }
       const cached = hashes[st.id];
-      if (st.unmodified && cached) hashes[st.id] = { fp, hash: cached.hash };
-      else delete hashes[st.id];
+      if (st.unmodified && cached) {
+        let hash = cached.hash;
+        if (merged) {
+          const text = r.changed ? r.text : st.text;
+          hash = await contentHash(
+            readBack(text, after, st.id, { danglingId: placeholderId }).text,
+          );
+        }
+        hashes[st.id] = { fp, hash };
+      } else delete hashes[st.id];
     }
     await writeHashes(hashes);
     await meta.set(META_WORKING_REVISION, String(to));
