@@ -723,6 +723,38 @@ export function describeStorageConformance(
         },
       );
 
+      it(
+        'unsettles accepted entries back to pending, keeping records and rejections',
+        { timeout },
+        async () => {
+          const s = await openStores();
+          if (!s.events.unsettleNames) return; // optional: a store that never syncs as a copy
+          const conflictName = createNoteRecord(Y, R, 'Maple.conflict-phone-2027-01-15');
+          await s.events.append([nm('a', folder, NOW, 5), nm('p1', harbor), nm('p2', maple)]);
+          await s.events.settleNames([
+            { id: 'p1', state: 'rejected', reason: 'name-taken' },
+            { id: 'p2', state: 'accepted', mutation: 2, record: conflictName },
+          ]);
+          expect(await s.events.unsettleNames()).toBe(2);
+          expect(await s.events.names()).toMatchObject([
+            { id: 'a', state: 'pending', mutation: null, record: folder },
+            { id: 'p2', state: 'pending', mutation: null, record: conflictName },
+          ]);
+          const p1 = (await s.events.readAfter(0)).find((e) => e.id === 'p1');
+          expect(p1).toMatchObject({ state: 'rejected', reason: 'name-taken' });
+          expect(await s.events.unsettleNames()).toBe(0);
+          // They settle again like any pending entry.
+          expect(await s.events.settleNames([{ id: 'a', state: 'accepted', mutation: 9 }])).toEqual(
+            { settled: 1, ignored: 0 },
+          );
+          const again = await reopen(s);
+          expect((await again.events.names()).map((e) => [e.id, e.state])).toEqual([
+            ['a', 'accepted'],
+            ['p2', 'pending'],
+          ]);
+        },
+      );
+
       it('never folds a name entry into scores', { timeout }, async () => {
         const s = await openStores();
         await s.events.append([nm('n1', harbor), ev('e', 'read', X, NOW - 1), nm('n2', maple)]);

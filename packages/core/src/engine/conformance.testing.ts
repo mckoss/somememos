@@ -734,6 +734,35 @@ export function describeEngineConformance(
       },
     );
 
+    it(
+      'keeps an uncommitted edit uncommitted through a move and a link, for its own commit',
+      { timeout },
+      async () => {
+        const b = await brain();
+        await b.engine.index();
+        const a = await b.engine.saveNote('memos/a.md', '# A\n\nfirst\n');
+        const id = a.id as string;
+        b.tick();
+        // An edit from outside the engine, picked up by a pass: uncommitted.
+        if (b.files) {
+          await b.files.write('memos/a.md', '# A\n\nsecond\n', { mtime: T + 60 });
+        } else {
+          await b.text.write(id, '# A\n\nsecond\n', { mtime: T + 60 });
+        }
+        await b.engine.index();
+        expect((await b.engine.status()).uncommitted.map((u) => u.id)).toEqual([id]);
+        b.tick();
+        const moved = await b.engine.move(id, 'memos/deep/a.md', { message: 'move it' });
+        expect(moved.change.notes).toEqual([id]);
+        await b.engine.createLink(id, 'memos/other.md', { message: 'link it' });
+        expect((await b.engine.status()).uncommitted.map((u) => u.id)).toEqual([id]);
+        const done = await b.engine.commit({ message: 'the edit' });
+        expect(done.committed).toBe(true);
+        expect(done.change?.notes).toEqual([id]);
+        expect((await b.engine.status()).uncommitted).toEqual([]);
+      },
+    );
+
     it('reports status, and has no diary without a dated pattern', { timeout }, async () => {
       const b = await brain();
       await b.engine.index();
@@ -1835,40 +1864,47 @@ export function describeEngineConformance(
         },
       );
 
-      it(
-        'property: two replicas through the model server end with the same names, text and scores',
-        { timeout: timeout * 6 },
-        async () => {
-          const pool = ['alpha', 'beta', 'gamma', 'delta'];
-          const folders = ['memos', 'memos/p', 'memos/q'];
-          const command = fc.record({
-            who: fc.nat(1),
-            kind: fc.constantFrom(
-              'create',
-              'create',
-              'edit',
-              'edit',
-              'rename',
-              'rename',
-              'move',
-              'folder',
-              'folder',
-              'delete',
-              'sync',
-              'read',
-            ),
-            a: fc.nat(3),
-            b: fc.nat(3),
-          });
-          await fc.assert(
-            fc.asyncProperty(
-              fc.array(command, { minLength: 2, maxLength: 24 }),
-              async (commands) => {
+      for (const withReset of [false, true]) {
+        it(
+          withReset
+            ? 'property: two replicas end in step after a reset at a random point (the same server, or a new empty one)'
+            : 'property: two replicas through the model server end with the same names, text and scores',
+          { timeout: timeout * 6 },
+          async () => {
+            const pool = ['alpha', 'beta', 'gamma', 'delta'];
+            const folders = ['memos', 'memos/p', 'memos/q'];
+            const command = fc.record({
+              who: fc.nat(1),
+              kind: fc.constantFrom(
+                'create',
+                'create',
+                'edit',
+                'edit',
+                'rename',
+                'rename',
+                'move',
+                'folder',
+                'folder',
+                'delete',
+                'sync',
+                'read',
+              ),
+              a: fc.nat(3),
+              b: fc.nat(3),
+            });
+            const commands = fc.array(command, { minLength: 2, maxLength: 24 });
+            // Without a reset the arbitrary is the commands alone, so recorded seeds still replay.
+            const arb = withReset
+              ? fc.tuple(commands, fc.nat(23), fc.boolean(), fc.nat(1))
+              : commands.map((c) => [c, -1, false, 0] as [typeof c, number, boolean, number]);
+            await fc.assert(
+              fc.asyncProperty(arb, async ([commands, resetAt, fresh, resetWho]) => {
                 const replicas = [
                   await brain(configWith(ROLES, 'phone')),
                   await brain(configWith(ROLES, 'laptop')),
                 ];
-                const server = new ModelSyncServer({ roles: ROLES, now: () => T });
+                let server = new ModelSyncServer({ roles: ROLES, now: () => T });
+                const servers = [server];
                 const send = (r: unknown) => server.handle(r);
                 const reported = [0, 0];
                 const sync = async (i: number) => {
@@ -1877,7 +1913,17 @@ export function describeEngineConformance(
                 };
                 for (const x of replicas) await x.engine.index();
                 let step = 0;
-                for (const c of commands) {
+                for (const [index, c] of commands.entries()) {
+                  if (index === resetAt) {
+                    if (fresh) {
+                      // The server is recreated empty: both copies start over with it.
+                      server = new ModelSyncServer({ roles: ROLES, now: () => T });
+                      servers.push(server);
+                      for (const r of replicas) await r.engine.resetSync();
+                    } else {
+                      await (replicas[resetWho] as Brain).engine.resetSync();
+                    }
+                  }
                   const x = replicas[c.who] as Brain;
                   const seconds = 60 + step++;
                   for (const r of replicas) r.tick(seconds); // one clock for both
@@ -1976,18 +2022,19 @@ export function describeEngineConformance(
                 }
                 // Every op the server did not apply was reported to the replica that sent it.
                 for (const [i, client] of ['phone', 'laptop'].entries()) {
-                  const failed = server.log
+                  const failed = servers
+                    .flatMap((v) => v.log)
                     .filter((l) => l.client === client)
                     .flatMap((l) => l.results)
                     .filter((r) => r.status === 'rejected' || r.status === 'conflict').length;
                   expect(reported[i]).toBe(failed);
                 }
-              },
-            ),
-            { numRuns: runs },
-          );
-        },
-      );
+              }),
+              { numRuns: runs },
+            );
+          },
+        );
+      }
     });
 
     describe.each(seeds)('replaying the synthetic brain (seed %i)', (seed) => {

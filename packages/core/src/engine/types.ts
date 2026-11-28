@@ -751,8 +751,11 @@ export interface SyncOutcome {
   };
   /** Ops the server did not apply; tell the person. Nothing was lost. */
   readonly conflicts: SyncConflict[];
+  /** What this copy took from the server: never its own changes echoed back. */
   readonly received: {
+    /** Name entries from elsewhere, newly stored (this copy's own, settled, are not counted). */
     readonly names: number;
+    /** Notes written or removed here from the server's versions (not this copy's own writes coming back). */
     readonly notes: number;
     readonly events: number;
     readonly changes: number;

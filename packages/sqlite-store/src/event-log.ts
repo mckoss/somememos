@@ -256,6 +256,17 @@ export class SqliteEventLog implements storage.EventLog {
     });
   }
 
+  unsettleNames(): number {
+    return atomic(
+      this.db,
+      () =>
+        this.db.run(
+          `UPDATE events SET state = 'pending', mutation = NULL
+           WHERE kind = 'name' AND state = 'accepted'`,
+        ).changes,
+    );
+  }
+
   lastSeq(): number {
     return this.db.get<{ seq: number | null }>(`SELECT max(seq) AS seq FROM events`)?.seq ?? 0;
   }

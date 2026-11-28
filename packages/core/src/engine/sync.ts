@@ -623,9 +623,24 @@ export function createSyncMethods(ctx: BrainContext) {
     table = (await ctx.names()).table;
     const waiting: NoteId[] = [];
     let skipped = 0;
+    let took = 0;
     for (const note of response.notes) {
       if (handled.has(note.id)) continue;
       const path = table.path(note.id);
+      // Text the server still holds for a note deleted here (its delete went
+      // by name only, as after a reset, with no base to delete the text by):
+      // not taken back; its delete goes next round, against the server's hash.
+      if (
+        path === null &&
+        'text' in note &&
+        bases[note.id] === undefined &&
+        table.get(note.id)?.object === 'note' &&
+        (await ctx.storedHash(note.id)) === null
+      ) {
+        bases[note.id] = note.hash;
+        waiting.push(note.id);
+        continue;
+      }
       const ok =
         path === null ? !ctx.working && !ctx.isExcludedObject(table, note.id) : acceptsPath(path);
       if (!ok) {
@@ -644,6 +659,7 @@ export function createSyncMethods(ctx: BrainContext) {
           await writeRemote(note.id, note.text, note.hash);
           bases[note.id] = note.hash;
           touched.add(note.id);
+          took++;
         } else {
           waiting.push(note.id);
         }
@@ -653,6 +669,7 @@ export function createSyncMethods(ctx: BrainContext) {
         await writeRemote(note.id, null);
         delete bases[note.id];
         touched.add(note.id);
+        took++;
       } else {
         waiting.push(note.id);
       }
@@ -730,7 +747,7 @@ export function createSyncMethods(ctx: BrainContext) {
       conflicts,
       received: {
         names: named.appended.appended,
-        notes: response.notes.length,
+        notes: took,
         events: appended.events.appended,
         changes: appended.changes.appended,
       },
@@ -745,7 +762,21 @@ export function createSyncMethods(ctx: BrainContext) {
     syncStatus,
     prepareSync,
     applySync,
-    resetSync: () => clearSyncState(stores.meta),
+    resetSync: async () => {
+      await clearSyncState(stores.meta);
+      // The names go again too: every entry a server accepted is pending
+      // once more, in local order, and is settled by the server this copy
+      // syncs with next. The same server answers `duplicate` with the
+      // numbers it gave before (nothing changes); another applies them by
+      // its usual rules (same-name folders merge, a taken note name gets a
+      // conflict name). Until then the names replay in local order, which can
+      // differ from the old server's where two replicas renamed one object.
+      if (stores.events.unsettleNames) {
+        await stores.events.unsettleNames();
+        await ctx.refreshNames();
+        await ctx.syncWorking();
+      }
+    },
     conflictOriginals,
   };
 }

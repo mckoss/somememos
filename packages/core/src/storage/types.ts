@@ -284,6 +284,15 @@ export interface EventLog {
    * changing nothing, for a malformed settlement.
    */
   settleNames(settlements: readonly NameSettlement[]): Awaitable<SettleResult>;
+  /**
+   * Every accepted name entry becomes pending again, in one transaction: its
+   * record is kept, its mutation forgotten. Rejected entries stay rejected.
+   * For a copy that starts over with a server (`Engine.resetSync`): its names
+   * are then sent again, and settled by whatever server answers. Returns how
+   * many changed. Optional: a store that is never a syncing copy (the
+   * server's) may leave it out.
+   */
+  unsettleNames?(): Awaitable<number>;
   /** The highest seq stored, or 0 for an empty log. */
   lastSeq(): Awaitable<number>;
   /** How many entries of each kind are stored (every kind present, 0 when none). */

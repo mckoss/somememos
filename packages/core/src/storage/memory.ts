@@ -256,6 +256,16 @@ class MemoryEventLog implements EventLog {
     return { settled, ignored };
   }
 
+  unsettleNames(): number {
+    let changed = 0;
+    for (const [i, e] of this.data.log.entries()) {
+      if (e.kind !== 'name' || e.state !== 'accepted') continue;
+      this.data.log[i] = { ...e, state: 'pending', mutation: null };
+      changed++;
+    }
+    return changed;
+  }
+
   lastSeq(): number {
     return this.data.log.length;
   }
