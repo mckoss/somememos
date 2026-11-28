@@ -1,5 +1,7 @@
 // The public renderer against hostile and ordinary markdown, without a
-// database: a fake snapshot of invented posts stands in for a blog.
+// database: a fake snapshot of invented posts stands in for a blog. Post
+// bodies arrive with their links in public form (packages/server/src/blog.ts):
+// a published post as `post:<key>`, anything else as a bare name.
 
 import { describe, expect, it } from 'vitest';
 import type { BlogSnapshot, PublicPost } from '@somememos/server';
@@ -17,18 +19,19 @@ function post(key: string, body: string, title = key): PublicPost {
     hash: '0'.repeat(64),
     published: 0,
     updated: 0,
+    name: key.split('/').at(-1) as string,
   };
 }
 
-const other = post('2026/01/02/other-post', 'Other.', 'The other post');
+const other = { ...post('2026/01/02/other-post', 'Other.', 'The other post'), name: 'Other post' };
 
 function render(body: string, title = 'Title'): string {
   const p = post('p/subject', body, title);
   const snapshot: BlogSnapshot = {
     posts: [p, other],
     byKey: (k) => [p, other].find((x) => x.key === k),
-    // As the server resolves: only one other published post exists.
-    link: (target) => (/^(2026-01-02-)?other-post$/.test(target) ? other : null),
+    // As the server resolves: only one other published post exists, by its key.
+    link: (target) => (target === 'post:2026/01/02/other-post' ? other : null),
     updated: 0,
   };
   return renderPost({ snapshot, post: p, urlOf: (x) => `/blog/b/${x.key}` });
@@ -111,15 +114,14 @@ describe('the public renderer', () => {
         '![a chart](https://example.com/chart.png)',
         '![x" onerror="alert(1)](data:image/png;base64,AAAA)',
         '![](attachments/photo.jpg)',
-        '![[photo.png]] ![[diagram.svg|The diagram]] ![[memos/private-note]] ![[other-post]]',
+        '![[photo.png]] ![[diagram.svg|The diagram]] ![[private-note]] ![[post:2026/01/02/other-post]]',
       ].join('\n\n'),
     );
     expectSafe(html);
     expect(html).toContain('<span class="image-alt">a chart</span>');
     expect(html).not.toContain('photo');
     expect(html).toContain('The diagram');
-    expect(html).not.toContain('memos/');
-    expect(html).toContain('private-note'); // the text the author typed, as plain text
+    expect(html).toContain('private-note'); // its bare name, as plain text
     expect(html).not.toMatch(/<a[^>]*>private-note/);
     expect(html).toContain(
       '<a href="/blog/b/2026/01/02/other-post" class="embed">The other post</a>',
@@ -129,16 +131,20 @@ describe('the public renderer', () => {
   it('links [[links]] to published posts only, as their visible text otherwise', () => {
     const html = render(
       [
-        '[[other-post]] [[2026-01-02-other-post|that post]] [[other-post#Some Part]]',
-        '[[memos/secret-plans]] [[memos/secret-plans|my plans]] [[draft-thing.md]] [[nowhere/at/all]]',
+        '[[post:2026/01/02/other-post]] [[post:2026/01/02/other-post|that post]] [[post:2026/01/02/other-post#Some Part]]',
+        '[[secret-plans]] [[secret-plans|my plans]] [[draft-thing.md]] [[nowhere/at/all]] [[other-post]] [[post:p/missing]]',
         '[[#local heading]] [[x" onmouseover="alert(1)]] `[[in-code]]`',
       ].join('\n\n'),
     );
     expectSafe(html);
-    expect(html).toContain('<a href="/blog/b/2026/01/02/other-post">other-post</a>');
+    expect(html).toContain('<a href="/blog/b/2026/01/02/other-post">Other post</a>');
     expect(html).toContain('<a href="/blog/b/2026/01/02/other-post">that post</a>');
-    expect(html).toContain('href="/blog/b/2026/01/02/other-post#h-some-part"');
-    expect(html).not.toContain('memos/');
+    expect(html).toContain(
+      '<a href="/blog/b/2026/01/02/other-post#h-some-part">Other post › Some Part</a>',
+    );
+    // A name never resolves, even one a published post's slug shares.
+    expect(html).not.toMatch(/<a[^>]*>other-post</);
+    expect(html).toContain('missing');
     expect(html).toContain('secret-plans');
     expect(html).toContain('my plans');
     expect(html).toContain('draft-thing');
