@@ -13,6 +13,7 @@ import {
   emit,
   parseCommandArgs,
   plural,
+  unmatchedLines,
   warn,
   withSession,
 } from '../brain/index.js';
@@ -35,6 +36,11 @@ earlier command's automatic index pass already found. Give paths (files or
 folders, relative to the working directory) to commit only those; the rest
 stay uncommitted. With nothing to commit it says so and exits 0.
 
+A new .md file is picked up as a new note by itself, unless a note's file is
+missing at the same time (it may have been renamed with another tool): then
+both are only reported, and naming the new file here commits it as a new
+note. Renames go through 'somememos mv'; deletes through 'somememos rm'.
+
 In remote mode (a working folder; see 'somememos help setup') commit sends
 the files you edited, and each new .md file, to the server as one change: one
 change record with your message and one version in the server's history,
@@ -53,7 +59,9 @@ ${GLOBAL_OPTIONS_HELP}
   (commit always runs the index pass; --no-index is ignored)
 
 Output: the change and its notes, one per line. With --json: {committed,
-change: {id, time, client, message, op, paths} | null, remaining, index}.
+change: {id, time, client, message, op, notes, conflictOf, paths} | null,
+remaining: [{id, path}], created: [{id, path}], index}. notes are permanent
+note ids; paths are their paths now.
 In remote mode: {committed, saved: [{path, hash, created, change}],
 unchanged, conflicts: [{path, serverCopy, instruction}], failed: [{path,
 code, message}], skipped, remaining, heldBack}.
@@ -66,13 +74,16 @@ Examples:
 
 export interface CommitRecord {
   committed: boolean;
-  change: storage.ChangeInput | null;
-  /** Uncommitted paths left after this commit. */
-  remaining: string[];
+  /** The change record, with its notes' ids (`notes`) and their paths now (`paths`, null for a note with no folder). */
+  change: (Omit<storage.ChangeRecord, 'seq'> & { paths: (string | null)[] }) | null;
+  /** Uncommitted notes left after this commit. */
+  remaining: engine.NoteName[];
+  /** Unknown files committed as new notes, with their new ids. */
+  created: engine.NoteName[];
   index: IndexSummary | null;
 }
 
-function formatCommit(r: CommitRecord): string[] {
+function formatCommit(r: CommitRecord, show: (path: string) => string): string[] {
   if (!r.change) {
     return r.remaining.length > 0
       ? [
@@ -80,10 +91,20 @@ function formatCommit(r: CommitRecord): string[] {
         ]
       : ['nothing to commit: no changes since the last commit'];
   }
-  const head = `committed ${plural(r.change.paths.length, 'note')}${r.change.op ? ` (${r.change.op})` : ''}${
+  const head = `committed ${plural(r.change.notes.length, 'note')}${r.change.op ? ` (${r.change.op})` : ''}${
     r.change.message ? `: ${r.change.message.split('\n')[0]}` : ' (no message)'
   }`;
-  const lines = [head, ...r.change.paths.map((p) => `  ${p}`)];
+  const created = new Set(r.created.map((c) => c.id));
+  const listed = r.change.notes
+    .map((id, i) => ({ id, path: r.change?.paths[i] ?? null }))
+    .sort((a, b) => ((a.path ?? a.id) < (b.path ?? b.id) ? -1 : 1));
+  const lines = [
+    head,
+    ...listed.map(
+      ({ id, path }) =>
+        `  ${path === null ? `(no longer in a folder) ${id}` : show(path)}${created.has(id) ? ' (new)' : ''}`,
+    ),
+  ];
   if (r.remaining.length > 0) {
     lines.push(`${plural(r.remaining.length, 'other changed note')} not committed`);
   }
@@ -118,10 +139,22 @@ export const commitCommand: Command = {
         return commitRemote(ctx, brain, brain.remote, message, filters, globals.json);
       const result: engine.CommitResult = await brain.engine.commit({ message, paths: filters });
       for (const w of result.index.warnings) warn(ctx, w);
-      // The record as before the engine: the change without its local seq.
-      const change = result.change ? (({ seq: _seq, ...input }) => input)(result.change) : null;
+      if (!globals.json) {
+        const { missing, unknown } = result.index;
+        for (const line of unmatchedLines(missing, unknown, brain.displayPath)) {
+          ctx.stderr(`somememos: ${line}\n`);
+        }
+      }
+      let change: CommitRecord['change'] = null;
+      if (result.change) {
+        const { seq: _seq, ...rest } = result.change;
+        const view = (await brain.engine.log({ limit: 20, all: true })).find(
+          (c) => c.id === result.change?.id,
+        );
+        change = { ...rest, paths: view ? [...view.paths] : rest.notes.map(() => null) };
+      }
       const record: CommitRecord = { ...result, change };
-      emit(ctx, globals.json, record, formatCommit);
+      emit(ctx, globals.json, record, (r) => formatCommit(r, (p) => p));
       return EXIT_OK;
     });
   },
@@ -172,6 +205,16 @@ async function commitRemote(
 ): Promise<number> {
   const outcome = await commitFolder(remote, { message, filters, display: session.displayPath });
   emit(ctx, json, outcome, (r) => formatRemoteCommit(session, r, message));
+  if (!json) {
+    const { missing, unknown } = outcome.undecided;
+    for (const line of unmatchedLines(
+      missing.map((path) => ({ path })),
+      unknown,
+      session.displayPath,
+    )) {
+      ctx.stderr(`somememos: ${line}\n`);
+    }
+  }
   for (const c of outcome.conflicts) ctx.stderr(`somememos commit: ${c.instruction}\n`);
   for (const f of outcome.failed) {
     ctx.stderr(`somememos commit: ${session.displayPath(f.path)}: not committed: ${f.message}\n`);

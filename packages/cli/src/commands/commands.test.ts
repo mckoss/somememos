@@ -237,21 +237,23 @@ describe('index', () => {
     const record = await json(['index', '--rebuild']);
     expect(Object.keys(record).sort()).toEqual(
       [
+        'adopted',
         'baseline',
         'changed',
         'events',
         'folded',
         'indexed',
+        'missing',
         'ms',
-        'relinked',
         'removed',
-        'renamed',
+        'rerendered',
         'rebuilt',
         'scanned',
+        'unknown',
         'warnings',
       ].sort(),
     );
-    expect(record).toMatchObject({ rebuilt: true, indexed: 1, folded: { events: 2, renames: 0 } });
+    expect(record).toMatchObject({ rebuilt: true, indexed: 1, folded: { events: 2 } });
   });
 
   it('prints a changed source as a warning on stderr', async () => {
@@ -284,7 +286,7 @@ describe('commit', () => {
     const r = await cli(['commit', '-m', 'update test the orchard notes']);
     expect(r.code).toBe(EXIT_OK);
     expect(r.stdout).toBe(
-      'committed 2 notes (update): update test the orchard notes\n  memos/apple.md\n  memos/quince.md\n',
+      'committed 2 notes (update): update test the orchard notes\n  memos/apple.md\n  memos/quince.md (new)\n',
     );
     const store = openBrainStores(dir);
     const changes = await store.events.changes();
@@ -294,16 +296,20 @@ describe('commit', () => {
       client: 'test-client',
       message: 'update test the orchard notes',
       op: 'update',
-      paths: ['memos/apple.md', 'memos/quince.md'],
     });
+    // Change records name notes by permanent id.
+    expect(changes[0]?.notes).toHaveLength(2);
+    for (const id of changes[0]?.notes ?? []) expect(id).toMatch(/^n_[0-9a-z]{16}$/);
     store.close();
     expect((await cli(['commit'])).stdout).toContain('nothing to commit');
   });
 
   it('covers changes an earlier automatic pass already logged', async () => {
     writeNote(dir, 'memos/pear.md', '# Pear\n\nRipening.\n', NOW - 20);
-    const status = await json<{ uncommitted: string[]; events: { edit: number } }>(['status']);
-    expect(status.uncommitted).toEqual(['memos/pear.md']);
+    const status = await json<{ uncommitted: { path: string }[]; events: { edit: number } }>([
+      'status',
+    ]);
+    expect(status.uncommitted.map((n) => n.path)).toEqual(['memos/pear.md']);
     expect(status.events.edit).toBe(1);
     const record = await json<{ committed: boolean; change: { paths: string[]; op: null } }>([
       'commit',
@@ -313,7 +319,7 @@ describe('commit', () => {
     expect(record.committed).toBe(true);
     expect(record.change.paths).toEqual(['memos/pear.md']);
     expect(record.change.op).toBeNull();
-    const after = await json<{ uncommitted: string[]; events: { edit: number } }>(['status']);
+    const after = await json<{ uncommitted: unknown[]; events: { edit: number } }>(['status']);
     expect(after.uncommitted).toEqual([]);
     expect(after.events.edit).toBe(1); // the commit logged no second edit
   });
@@ -324,29 +330,58 @@ describe('commit', () => {
     writeNote(dir, 'diary/2025/10/2025-10-08.md', '# Day\n', NOW - 20);
     const r = await cli(['commit', '-m', 'ingest plums', 'deep'], { cwd: join(dir, 'memos') });
     expect(r.stdout).toBe(
-      'committed 1 note (ingest): ingest plums\n  memos/deep/plum.md\n2 other changed notes not committed\n',
+      'committed 1 note (ingest): ingest plums\n  memos/deep/plum.md (new)\n2 other changed notes not committed\n',
     );
     const record = await json<{
-      remaining: string[];
+      remaining: { path: string }[];
       change: { paths: string[]; message: string };
     }>(['commit', '-m', 'first paragraph', '-m', 'second', 'memos/apple.md']);
     expect(record.change.paths).toEqual(['memos/apple.md']);
     expect(record.change.message).toBe('first paragraph\n\nsecond');
-    expect(record.remaining).toEqual(['diary/2025/10/2025-10-08.md']);
+    expect(record.remaining.map((n) => n.path)).toEqual(['diary/2025/10/2025-10-08.md']);
     expect((await cli(['commit', 'memos/pear.md'])).stdout).toBe(
       'nothing to commit among the given paths; 1 other changed note not committed\n',
     );
   });
 
-  it('records deletes and renames as changed paths', async () => {
+  it('never guesses a rename done with another tool: it says what to run', async () => {
     renameSync(join(dir, 'memos/pear.md'), join(dir, 'memos/renamed-pear.md'));
-    rmSync(join(dir, 'memos/apple.md'));
-    const record = await json<{ change: { paths: string[] } }>(['commit', '-m', 'lint tidy']);
-    expect(record.change.paths).toEqual([
-      'memos/apple.md',
-      'memos/pear.md',
-      'memos/renamed-pear.md',
+    const r = await cli(['commit', '-m', 'lint tidy']);
+    expect(r.code).toBe(EXIT_OK);
+    expect(r.stdout).toBe('nothing to commit: no changes since the last commit\n');
+    expect(r.stderr).toBe(
+      [
+        'somememos: memos/pear.md is missing and memos/renamed-pear.md is new; nothing changes until you say which it was:',
+        'somememos:   renamed or moved it:  somememos mv memos/pear.md memos/renamed-pear.md',
+        'somememos:   deleted it:           somememos rm memos/pear.md',
+        'somememos:   memos/renamed-pear.md is a new note:  somememos commit memos/renamed-pear.md   (and somememos rm memos/pear.md if it is gone)',
+        '',
+      ].join('\n'),
+    );
+    // Saying it was a rename keeps the note's id and history; nothing is edited.
+    const before = await json<{ id: string }>(
+      ['read', 'memos/renamed-pear.md', '--no-record'],
+      dir,
+    ).catch(() => null);
+    expect(before).toBeNull();
+    const moved = await cli(['mv', 'memos/pear.md', 'memos/renamed-pear.md', '-m', 'lint tidy']);
+    expect(moved.code, moved.stderr).toBe(EXIT_OK);
+    expect(moved.stdout).toBe(
+      'moved memos/pear.md -> memos/renamed-pear.md\n  respelled links in 1 file (not an edit)\n',
+    );
+    // The link to it in apple.md is respelled; that is not an edit.
+    expect(readFileSync(join(dir, 'memos/apple.md'), 'utf8')).toBe(
+      '# Apple\n\nGrafting notes, see [[renamed-pear]].\n',
+    );
+    const status = await json<{ uncommitted: unknown[]; missing: unknown[]; unknown: unknown[] }>([
+      'status',
     ]);
+    expect(status).toMatchObject({ uncommitted: [], missing: [], unknown: [] });
+    // A deleted file: rm settles it.
+    rmSync(join(dir, 'memos/apple.md'));
+    expect((await cli(['status'])).stdout).toContain('1 note missing');
+    const deleted = await json<{ status: string; path: string }>(['rm', 'memos/apple.md']);
+    expect(deleted).toMatchObject({ status: 'deleted', path: 'memos/apple.md' });
   });
 
   it('refuses a path outside the brain with exit 2', async () => {
@@ -362,9 +397,15 @@ describe('commit', () => {
       '-m',
       'session pears',
     ]);
-    expect(Object.keys(record).sort()).toEqual(['change', 'committed', 'index', 'remaining']);
+    expect(Object.keys(record).sort()).toEqual([
+      'change',
+      'committed',
+      'created',
+      'index',
+      'remaining',
+    ]);
     expect(Object.keys(record.change).sort()).toEqual(
-      ['client', 'id', 'message', 'op', 'paths', 'time'].sort(),
+      ['client', 'conflictOf', 'id', 'message', 'notes', 'op', 'paths', 'time'].sort(),
     );
   });
 });
@@ -380,8 +421,8 @@ describe('status', () => {
     expect(lines).toEqual([
       `brain: ${dir}`,
       'notes: 3 (memo 2, dated 0, source 1, blog 0); 3 sections; 1 dangling link target',
-      'events: 1 edit, 2 mention, 0 read, 0 rename; 0 change records',
-      'folded: through 3 of 3',
+      'events: 1 edit, 2 mention, 0 read; 6 name records; 0 change records',
+      'folded: through 9 of 9',
       'uncommitted: 1 changed note (somememos commit -m "<why>")',
       '  memos/pear.md',
       'weights: read 1, edit 1, mention 1; alpha 0.5',
@@ -406,10 +447,14 @@ describe('status', () => {
         'root',
         'sections',
         'uncommitted',
+        'unknown',
+        'missing',
+        'names',
+        'brokenLinks',
       ].sort(),
     );
     expect(record.notes).toEqual({ total: 3, memo: 2, dated: 0, source: 1, blog: 0 });
-    expect(record.events).toEqual({ read: 0, edit: 0, mention: 0, rename: 0 });
+    expect(record.events).toMatchObject({ read: 0, edit: 0, mention: 0 });
     expect(record.firstIndexedAt).toBe(NOW);
     expect(Object.keys(record.config as object).sort()).toEqual(
       ['alpha', 'analyzer', 'burstWindow', 'changeOps', 'halfLives', 'roles', 'weights'].sort(),

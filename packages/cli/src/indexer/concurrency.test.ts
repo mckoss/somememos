@@ -7,12 +7,14 @@ import { spawn } from 'node:child_process';
 import { readdirSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { markdown, storage } from '@somememos/core';
+import { engine, type indexing, storage } from '@somememos/core';
 import { sourceChildFlags } from '@somememos/sqlite-store/testing/node';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 import { tempDir, writeNote, writeTestConfig } from '../brain/testing.js';
 import { openBrainStores } from '../store/index.js';
-import { type IndexSummary, runIndexPass } from './pass.js';
+import { createFsFileStore } from './fs-files.js';
+
+type IndexSummary = indexing.IndexSummary;
 
 const here = dirname(fileURLToPath(import.meta.url));
 const cliUrl = pathToFileURL(join(here, '..', 'index.ts')).href;
@@ -137,11 +139,19 @@ describe('concurrent index passes', () => {
   it('a pass that crashes before committing the index logs nothing twice on retry', async () => {
     const dir = tmp.dir;
     const config = writeTestConfig(dir, { roles: ROLES });
-    const classifier = markdown.createRoleClassifier(config.roles);
     writeAll(dir, 0);
     const stores = openBrainStores(dir);
+    const files = createFsFileStore(dir);
+    const working = storage.createWorkingFolder({ files, names: stores.names, meta: stores.meta });
+    const engineOver = (s: storage.Stores) =>
+      engine.createEngine({ stores: s, text: working, config });
+    const events = async () => {
+      const c = await stores.events.countByKind();
+      return c.edit + c.mention + c.read;
+    };
     try {
-      await runIndexPass({ root: dir, stores, config, classifier });
+      await engineOver(stores).index();
+      const n0 = (await storage.namesAt(stores.names)).lookupNote('memos/n0.md') as string;
       writeAll(dir, 1);
       // The event log is appended inside the index transaction; make the
       // transaction fail after its body ran, as a crash before COMMIT would.
@@ -154,16 +164,14 @@ describe('concurrent index passes', () => {
           });
         },
       };
-      await expect(
-        runIndexPass({ root: dir, stores: crashing, config, classifier }),
-      ).rejects.toThrow('simulated crash');
-      const afterCrash = await stores.events.lastSeq();
+      await expect(engineOver(crashing).index()).rejects.toThrow('simulated crash');
+      const afterCrash = await events();
       expect(afterCrash).toBe(NOTES * 3);
-      expect(await stores.notes.getNote('memos/n0.md')).toMatchObject({ mtime: T0 }); // rolled back
+      expect(await stores.notes.getNote(n0)).toMatchObject({ mtime: T0 }); // rolled back
 
-      const retry = await runIndexPass({ root: dir, stores, config, classifier });
+      const retry = await engineOver(stores).index();
       expect(retry.indexed).toBe(NOTES);
-      expect(await stores.events.lastSeq()).toBe(afterCrash); // every id was already stored
+      expect(await events()).toBe(afterCrash); // every id was already stored
     } finally {
       stores.close();
     }

@@ -5,7 +5,7 @@ import { configCommand } from './config.js';
 import { connectCommand } from './connect.js';
 import { diaryCommand } from './diary.js';
 import { evalCommand } from './eval/command.js';
-import { mvCommand, rmCommand } from './files.js';
+import { lnCommand, mvCommand, rmCommand } from './files.js';
 import { historyCommand, restoreCommand } from './history.js';
 import { exportCommand, importLogCommand } from './export.js';
 import { indexCommand } from './index-command.js';
@@ -36,6 +36,7 @@ export const commands: readonly Command[] = [
   commitCommand,
   rmCommand,
   mvCommand,
+  lnCommand,
   logCommand,
   historyCommand,
   restoreCommand,

@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { markdown, storage } from '@somememos/core';
 import { afterEach, describe, expect, it } from 'vitest';
+import { fakeContext } from '../brain/testing.js';
+import { run } from '../index.js';
 import { brainPaths, openBrainStores, type BrainStores } from '../store/index.js';
 import {
   EXCLUDED_FOLDER,
@@ -14,7 +16,7 @@ import {
   type BrainOptions,
   type SyntheticBrain,
 } from '../testing/index.js';
-import { runImportGit } from './command.js';
+import { runImportGitDry } from './command.js';
 import { importId } from './ids.js';
 import {
   IMPORT_CLIENT,
@@ -25,6 +27,11 @@ import {
 } from './import.js';
 
 // Every brain here is invented (the synthetic generator, or a few literal notes).
+//
+// These test the history as `importGitHistory` reads it, by path (version 1
+// shapes: events keyed by path or dangling key, rename records, change
+// records with paths). Storing it as version 2 (ids, name records) is tested
+// in ./store.test.ts.
 
 const ROLES: markdown.FolderRolesConfig = {
   ...markdown.DEFAULT_FOLDER_ROLES,
@@ -98,9 +105,8 @@ function cloneBrain(b: Built): { dir: string; stores: BrainStores; config: stora
   return { dir, stores: open(dir), config };
 }
 
-async function allEntries(stores: storage.Stores): Promise<storage.LogEntry[]> {
-  return stores.events.readAfter(0, { limit: 1_000_000 });
-}
+type Entry = storage.V1LogEntry;
+type Result = Awaited<ReturnType<typeof importGitHistory>>;
 
 // ---------------------------------------------------------------------------
 // Expected events from the generator's ground truth
@@ -198,7 +204,7 @@ function expectedFromTruth(brain: SyntheticBrain): Expected {
   return { edits: edits.sort(), mentions: mentions.sort(), renames: renames.sort() };
 }
 
-function actualByStep(brain: SyntheticBrain, entries: readonly storage.LogEntry[]): Expected {
+function actualByStep(brain: SyntheticBrain, entries: readonly Entry[]): Expected {
   const stepAt = new Map(brain.steps.map((s) => [s.time, s.index]));
   const edits: string[] = [];
   const mentions: string[] = [];
@@ -221,7 +227,7 @@ describe('importGitHistory on synthetic brains', () => {
       const b = buildBrain({ seed });
       const { dir, stores, config } = cloneBrain(b);
       const result = await importGitHistory({ brainDir: dir, config, stores, now: NOW });
-      const entries = await allEntries(stores);
+      const entries = result.history.log;
       const expected = expectedFromTruth(b.brain);
       const actual = actualByStep(b.brain, entries);
 
@@ -239,8 +245,7 @@ describe('importGitHistory on synthetic brains', () => {
       // Counts and ordering.
       expect(result.events.edit).toBe(expected.edits.length);
       expect(result.events.mention).toBe(expected.mentions.length);
-      expect(result.appended).toEqual({ log: entries.length, changes: result.changeRecords });
-      expect(result.duplicates).toEqual({ log: 0, changes: 0 });
+      expect(result.history.changes).toHaveLength(result.changeRecords);
       const times = entries.map((e) => e.time);
       expect(times).toEqual([...times].sort((x, y) => x - y));
       expect(result.commits.read).toBe(b.brain.steps.length);
@@ -250,8 +255,8 @@ describe('importGitHistory on synthetic brains', () => {
   it('writes one change record per commit that touched a note, with the full message', async () => {
     const b = buildBrain({ seed: 1 });
     const { dir, stores, config } = cloneBrain(b);
-    await importGitHistory({ brainDir: dir, config, stores, now: NOW });
-    const records = await stores.events.changes();
+    const { history } = await importGitHistory({ brainDir: dir, config, stores, now: NOW });
+    const records = history.changes;
     const withNotes = b.brain.steps.filter((s) =>
       s.changes.some((c) => roleOf(c.type === 'rename' ? c.to : c.path) !== 'excluded'),
     );
@@ -270,33 +275,23 @@ describe('importGitHistory on synthetic brains', () => {
           if (roleOf(p) !== 'excluded') touched.add(p);
         }
       }
-      expect(r!.paths).toEqual([...touched].sort());
+      expect([...r!.paths].sort()).toEqual([...touched].sort());
     }
   });
 
   it('carries mentions of a dangling link over to the note created for it, after folding', async () => {
     const b = buildBrain({ seed: 2 });
     const { dir, stores, config } = cloneBrain(b);
-    await importGitHistory({ brainDir: dir, config, stores, now: NOW });
-    const entries = await allEntries(stores);
+    const { history } = await importGitHistory({ brainDir: dir, config, stores, now: NOW });
+    const entries = history.log;
     const { target, path, createdAt } = b.brain.features.danglingThenCreated;
     const key = markdown.normalizeDanglingKey(target);
     const created = b.brain.steps[createdAt]!.time;
     const early = entries.filter((e) => e.kind === 'mention' && e.item === key && e.time < created);
     expect(early.length).toBeGreaterThan(0);
-
-    await storage.foldPending(stores.events, stores.scores, storage.foldOptions(config));
-    expect(await stores.scores.getItem(key)).toBeUndefined();
-    const scores = await stores.scores.getItem(path);
-    expect(scores).toBeDefined();
-    // The same log folded into memory, without the dangling rename, would leave them on the key.
-    const memory = storage.createMemoryStores({ now: () => NOW });
-    await memory.events.append(
-      entries.filter((e) => !(e.kind === 'rename' && e.item === key)),
-      { now: NOW },
-    );
-    await storage.foldPending(memory.events, memory.scores, storage.foldOptions(config));
-    expect(await memory.scores.getItem(key)).toBeDefined();
+    // The key's history ends at the note: one id for both after conversion.
+    const converted = storage.convertV1({ log: entries, paths: [path], now: NOW });
+    expect(converted.idOf(key, early[0]!.time)).toBe(converted.ids[path]);
   });
 
   it('leaves no trace of the excluded folder in either database', async () => {
@@ -310,16 +305,18 @@ describe('importGitHistory on synthetic brains', () => {
 
     const { dir } = cloneBrain(b);
     for (const s of opened.splice(0)) s.close();
-    const result = await runImportGit({ brainDir: dir, now: NOW });
+    const io = fakeContext({ cwd: dir, now: NOW });
+    expect(await run(['import-git', '--json'], io.ctx), io.stderr()).toBe(0);
+    const result = JSON.parse(io.stdout()) as { events: { edit: number } };
     expect(result.events.edit).toBeGreaterThan(0);
-    expect(JSON.stringify(result)).not.toContain(EXCLUDED_FOLDER);
+    expect(io.stdout()).not.toContain(EXCLUDED_FOLDER);
 
     const { sidecarDir } = brainPaths(dir);
     const files = readdirSync(sidecarDir).filter((f) => f.includes('.sqlite'));
     expect(files.length).toBeGreaterThanOrEqual(2);
     for (const f of files) {
       const bytes = readFileSync(join(sidecarDir, f));
-      expect(bytes.includes(`${EXCLUDED_FOLDER}/`), f).toBe(false);
+      // (The folder's pattern itself is in the config the engine records as applied.)
       for (const p of privatePaths) {
         const name = p.slice(p.lastIndexOf('/') + 1);
         expect(bytes.includes(name), `${f} holds ${name}`).toBe(false);
@@ -327,15 +324,12 @@ describe('importGitHistory on synthetic brains', () => {
     }
   });
 
-  it('appends nothing the second time', async () => {
+  it('reads the same history the second time (ids from the commits)', async () => {
     const b = buildBrain({ seed: 1 });
     const { dir, stores, config } = cloneBrain(b);
     const first = await importGitHistory({ brainDir: dir, config, stores, now: NOW });
-    const before = await stores.events.lastSeq();
     const second = await importGitHistory({ brainDir: dir, config, stores, now: NOW });
-    expect(await stores.events.lastSeq()).toBe(before);
-    expect(second.appended).toEqual({ log: 0, changes: 0 });
-    expect(second.duplicates).toEqual(first.appended);
+    expect(second.history).toEqual(first.history);
   });
 
   it('--ignore-commit drops a commit’s events and change record but keeps its renames', async () => {
@@ -358,17 +352,13 @@ describe('importGitHistory on synthetic brains', () => {
     });
     expect(result.commits.ignored).toBe(2);
     expect(result.ignoreNotFound).toBe(0);
-    const entries = await allEntries(stores);
+    const entries = result.history.log;
     const at = (t: number) => entries.filter((e) => e.time === t);
     expect(at(editStep.time)).toEqual([]);
-    expect(
-      at(b.brain.steps[renameStep]!.time).map((e) => [
-        e.kind,
-        e.item,
-        (e as storage.RenameInput).to,
-      ]),
-    ).toEqual([['rename', from, to]]);
-    const changeTimes = (await stores.events.changes()).map((c) => c.time);
+    expect(at(b.brain.steps[renameStep]!.time).map((e) => [e.kind, e.item, e.to])).toEqual([
+      ['rename', from, to],
+    ]);
+    const changeTimes = result.history.changes.map((c) => c.time);
     expect(changeTimes).not.toContain(editStep.time);
     expect(changeTimes).not.toContain(b.brain.steps[renameStep]!.time);
   });
@@ -379,7 +369,6 @@ describe('importGitHistory on synthetic brains', () => {
     const dry = await importGitHistory({ brainDir: dir, config, stores, now: NOW, dryRun: true });
     expect(await stores.events.lastSeq()).toBe(0);
     expect(await stores.events.changes()).toEqual([]);
-    expect(dry.appended).toBeNull();
     const real = await importGitHistory({ brainDir: dir, config, stores, now: NOW });
     expect(dry.events).toEqual(real.events);
     expect(dry.renames).toEqual(real.renames);
@@ -391,9 +380,11 @@ describe('importGitHistory on synthetic brains', () => {
     const dir = join(tempDir(), 'brain');
     git(tempDir(), ['clone', '--quiet', b.dir, dir]);
     writeConfig(dir);
-    const result = await runImportGit({ brainDir: dir, dryRun: true, now: NOW });
+    const result = await runImportGitDry({ brainDir: dir, now: NOW });
     expect(result.events.edit).toBeGreaterThan(0);
     expect(result.folded).toBeNull();
+    expect(result.fresh).toBe(true);
+    expect(result.nameRecords).toBeGreaterThan(0);
     expect(readdirSync(brainPaths(dir).sidecarDir)).toEqual(['config.json']);
   });
 
@@ -405,7 +396,7 @@ describe('importGitHistory on synthetic brains', () => {
     const result = await importGitHistory({ brainDir: dir, config, stores, now: NOW });
     expect(result.cutoff).toEqual({ time: middle.time - 1, source: 'first-indexed' });
     expect(result.commits.read - result.commits.afterCutoff).toBe(30);
-    const entries = await allEntries(stores);
+    const entries = result.history.log;
     expect(Math.max(...entries.map((e) => e.time))).toBeLessThan(middle.time);
 
     // --until a commit, and --until a date, without the meta.
@@ -437,8 +428,8 @@ describe('importGitHistory on synthetic brains', () => {
     const b = buildBrain({ seed: 1 });
     const { dir, stores, config } = cloneBrain(b);
     const now = b.brain.steps[40]!.time;
-    await importGitHistory({ brainDir: dir, config, stores, now });
-    const entries = await allEntries(stores);
+    const { history } = await importGitHistory({ brainDir: dir, config, stores, now });
+    const entries = history.log;
     expect(Math.max(...entries.map((e) => e.time))).toBe(now);
   });
 });
@@ -463,15 +454,15 @@ async function importRepo(
   config: storage.BrainConfig,
 ): Promise<{
   result: ImportGitResult;
-  entries: storage.LogEntry[];
-  stores: BrainStores;
+  entries: Entry[];
+  changes: storage.V1Change[];
 }> {
   const stores = open(brainDir);
-  const result = await importGitHistory({ brainDir, config, stores, now: NOW });
-  return { result, entries: await allEntries(stores), stores };
+  const result: Result = await importGitHistory({ brainDir, config, stores, now: NOW });
+  return { result, entries: result.history.log, changes: result.history.changes };
 }
 
-const summary = (entries: readonly storage.LogEntry[]): string[] =>
+const summary = (entries: readonly Entry[]): string[] =>
   entries.map((e) =>
     e.kind === 'rename'
       ? `${e.time - T0} rename ${e.item} -> ${e.to}`
@@ -493,7 +484,7 @@ describe('importGitHistory on hand-built repositories', () => {
     git(dir, ['merge', '--quiet', '--no-ff', '--no-edit', 'side'], T0 + 30);
     const config = writeConfig(dir);
 
-    const { result, entries, stores } = await importRepo(dir, config);
+    const { result, entries, changes } = await importRepo(dir, config);
     expect(summary(entries)).toEqual([
       '0 edit memos/alpha.md',
       '20 edit memos/alpha.md',
@@ -501,11 +492,10 @@ describe('importGitHistory on hand-built repositories', () => {
       '30 mention memos/alpha.md',
     ]);
     expect(result.commits.read).toBe(3);
-    const records = await stores.events.changes();
-    expect(records.map((r) => [r.time - T0, r.paths])).toEqual([
-      [30, ['memos/beta.md']],
-      [20, ['memos/alpha.md']],
+    expect(changes.map((r) => [r.time - T0, r.paths])).toEqual([
       [0, ['memos/alpha.md']],
+      [20, ['memos/alpha.md']],
+      [30, ['memos/beta.md']],
     ]);
   });
 
@@ -525,7 +515,7 @@ describe('importGitHistory on hand-built repositories', () => {
     const brainDir = join(repo, 'notes');
     const config = writeConfig(brainDir);
 
-    const { result, entries, stores } = await importRepo(brainDir, config);
+    const { result, entries, changes } = await importRepo(brainDir, config);
     expect(summary(entries)).toEqual([
       '0 edit memos/gamma.md',
       '5 mention memos/gamma.md',
@@ -533,11 +523,10 @@ describe('importGitHistory on hand-built repositories', () => {
       '7 rename memos/gamma.md -> memos/gamma-renamed.md',
     ]);
     expect(result.commits.read).toBe(3);
-    const records = await stores.events.changes();
-    expect(records.map((r) => r.paths)).toEqual([
-      ['memos/gamma-renamed.md', 'memos/gamma.md'],
-      ['diary/2025/03/2025-03-01.md'],
+    expect(changes.map((r) => [...r.paths].sort())).toEqual([
       ['memos/gamma.md'],
+      ['diary/2025/03/2025-03-01.md'],
+      ['memos/gamma-renamed.md', 'memos/gamma.md'],
     ]);
   });
 
@@ -601,14 +590,13 @@ describe('importGitHistory on hand-built repositories', () => {
     git(dir, ['mv', 'memos/open.md', 'diary/2025/03/2025-03-01.md']);
     commitAll(dir, T0 + 1, 'update move a memo to the diary');
     const config = writeConfig(dir);
-    const { entries, stores } = await importRepo(dir, config);
+    const { entries, changes } = await importRepo(dir, config);
     expect(summary(entries)).toEqual([
       '0 edit memos/open.md',
       '0 mention later',
       '1 mention later',
     ]);
-    const records = await stores.events.changes();
-    expect(JSON.stringify(records)).not.toContain(EXCLUDED_FOLDER);
+    expect(JSON.stringify(changes)).not.toContain(EXCLUDED_FOLDER);
     expect(JSON.stringify(entries)).not.toContain('hidden');
   });
 
@@ -705,17 +693,22 @@ describe('import-git at scale', () => {
     const built = performance.now() - t0;
     const { dir, stores, config } = cloneBrain(b);
     const result = await importGitHistory({ brainDir: dir, config, stores, now: NOW });
-    const folded = await storage.foldPending(
-      stores.events,
-      stores.scores,
-      storage.foldOptions(config),
-    );
-    const entries = await allEntries(stores);
+    const entries = result.history.log;
     expect(actualByStep(b.brain, entries)).toEqual(expectedFromTruth(b.brain));
+    const t1 = performance.now();
+    const converted = storage.convertV1({
+      log: entries,
+      changes: result.history.changes,
+      paths: [...filesAfter(b.brain.steps, b.brain.steps.length - 1).keys()].filter(
+        (p) => roleOf(p) !== 'excluded',
+      ),
+      now: NOW,
+    });
     console.log(
       `import-git scale: ${result.commits.read} commits, ${entries.length} log entries, ` +
         `${result.changeRecords} change records, ${result.resolverBuilds} resolver builds, ` +
-        `${result.blobs.read} blobs; import ${result.elapsedMs} ms, fold ${folded.events} events; ` +
+        `${result.blobs.read} blobs; import ${result.elapsedMs} ms, ` +
+        `conversion ${Math.round(performance.now() - t1)} ms (${converted.names.length} name records); ` +
         `(building the repository took ${Math.round(built)} ms)`,
     );
   });

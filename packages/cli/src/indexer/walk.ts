@@ -3,7 +3,7 @@
 // Only `stat` is called here; content is read later, and only for files whose
 // size or modification time differ from what the last pass recorded.
 
-import { lstatSync, readdirSync, type Dirent } from 'node:fs';
+import { lstatSync, readdirSync, readlinkSync, type Dirent } from 'node:fs';
 import { join } from 'node:path';
 
 /** Directories never walked: the sidecar, version control, dependencies, and any dot folder. */
@@ -80,4 +80,47 @@ export function statFile(full: string, path: string): WalkedFile | undefined {
     mtimeNs: stat.mtimeNs.toString(),
     mtime: Number(stat.mtimeNs / 1_000_000_000n),
   };
+}
+
+/** A symbolic link found by `walkSymlinks`. */
+export interface WalkedLink {
+  /** Brain-relative, `/` separators. */
+  readonly path: string;
+  /** What the link holds (`readlink`), as written. */
+  readonly target: string;
+}
+
+/**
+ * Every symbolic link named `*.md` (any case) under `root`, sorted by path,
+ * skipping the same folders as `walkMarkdown`. A plain folder keeps a link
+ * object (a second name for a note) as one of these.
+ */
+export function walkSymlinks(root: string): WalkedLink[] {
+  const found: WalkedLink[] = [];
+  const visit = (dir: string, prefix: string): void => {
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const name = entry.name;
+      const rel = prefix === '' ? name : `${prefix}/${name}`;
+      if (entry.isDirectory()) {
+        if (SKIPPED_DIRS.has(name) || name.startsWith('.')) continue;
+        visit(join(dir, name), rel);
+        continue;
+      }
+      if (!entry.isSymbolicLink() || !name.toLowerCase().endsWith('.md')) continue;
+      try {
+        found.push({ path: rel, target: readlinkSync(join(dir, name)) });
+      } catch {
+        // Removed meanwhile.
+      }
+    }
+  };
+  visit(root, '');
+  found.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return found;
 }
