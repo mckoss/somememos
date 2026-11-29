@@ -80,6 +80,11 @@ Collected while Mike was away overnight (from 2026-11-27). None of these blocked
         - A client token reaches every second brain of its account, not one chosen second brain.
         - Second brains that exist before the switch are adopted by the account whose address is in a new `SOMEMEMOS_OWNER_EMAIL` setting, the first time it signs in. Without that setting they cannot be reached after the switch.
         - Limits per account (notes, name records, stored bytes, requests per minute) get generous defaults that the server's environment can change.
+    - Decided during the security review of sign-in (docs/security-review-2026-11-29-sign-in.md), for you to confirm:
+        - A browser session ends 180 days after sign-in even if it is used every day (and after 30 days without use, as planned).
+        - One finding was accepted, not fixed: an agent you have approved can claim another device's copy id and stop that device syncing until you revoke the agent. It can already read and change every note, so this adds little, and the Clients page shows which client holds which copy.
+        - Not built: suspending an account without deleting it, and rate limits that hold across several server processes. Both matter only once strangers can sign up.
+    - **Also needed on Railway when you switch sign-in on:** `ORIGIN` (already set) and the visitor-address settings `ADDRESS_HEADER=X-Forwarded-For` and `XFF_DEPTH=1`. I could not confirm Railway's proxy depth from here; after the switch, the approval page's "Asked from" line should show your own address, not Railway's. I can set and check these when you give me the Google client.
 
 22. **Links, preferences and skills: choices I made** (PLAN.md section 4).
     - A link is a second name pointing at a note's id. Deleting the note leaves a broken link, listed until removed; it does not delete the link or keep the text alive.

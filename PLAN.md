@@ -807,6 +807,16 @@ Decided 2026-11-28; milestone S in IMPLEMENTATION.md, built straight after the i
 - **Copies and clients.** An offline copy keeps its own id for its local sequence and conflict names. In accounts mode the first client to use a copy id claims it; another active client using it is refused (`client-mismatch`), and it passes on when its client is revoked, expired or signed out. Every event, change record and note version also stores the authenticated client, and commits are authored by it. A record id already held by another client is refused, not treated as a duplicate.
 - **Limits per account**, changeable in the environment: 100 second brains, 100,000 notes, 1,000,000 name records, 5 GiB, 600 requests a minute; 30 a minute per address on sign-in routes. Rates are counted in memory per server process.
 - **Storage errors** answer with a plain message; the detail is logged on the server.
+- **After the security review of sign-in** (docs/security-review-2026-11-29-sign-in.md; ten findings fixed, one accepted):
+    - Sessions end after 30 days without use and, whatever their use, 180 days after sign-in.
+    - The allowed-addresses list is checked on every request, so removing an address cuts that account off at once; its data stays, and putting the address back restores access.
+    - A copy id belongs to one account on the whole server, and the CLI and the web app each remember which account their copy syncs with and refuse another. One offline copy can never sync into two accounts.
+    - Within one account, any active client can still claim a copy id that is unclaimed or whose client has ended (accepted: such a client can already read and write everything; the Clients page shows which client holds which copy, and revoking it is the remedy).
+    - Limits are checked before anything is stored and atomically per account, and stored events have a limit too (10,000,000 by default).
+    - Over https the cookies carry the `__Host-` prefix and answers send `Strict-Transport-Security`.
+    - **Not built:** suspending an account, and rate limits shared between server processes.
+- **The CLI** keeps a login's token in `credentials.json` in the user's configuration folder (`~/.config/somememos` by default), readable by its owner only. A token given in the environment or a token file is used first.
+- **The web app** keeps no token in accounts mode, only the session cookie. Signing out also disconnects the device from the server; the notes stay on it.
 
 **What this changes elsewhere:** every row is already keyed by brain; brains gain an owner account. The public blog address uses the owner's chosen name, as now. Holding other people's notes makes the privacy items of section 8 (data policy, export, account deletion, how long the event log is kept) due before the service is announced, not after.
 
