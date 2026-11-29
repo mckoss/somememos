@@ -1,12 +1,53 @@
 // Regression tests from the security review of sign-in and accounts
 // (docs/security-review-2026-11-29-sign-in.md). Every person is invented.
 
+import { names } from '@somememos/core';
 import { expect, it } from 'vitest';
 import { ADA, GRACE, accountsServer, setCookie } from './accounts-env.testing.js';
 import { loadServerConfig } from './config.js';
 import { describePg } from './test-env.testing.js';
 
 const DAY = 86400;
+const NOTE = names.generateId('note');
+
+describePg('a copy id belongs to one account (finding 7)', () => {
+  it('refuses a copy id of another account, as it refuses another client’s', async () => {
+    const s = await accountsServer();
+    const ada = await s.signIn(ADA);
+    const grace = await s.signIn(GRACE);
+    const t = s.now() - 5;
+    const sync = (session: string, copy: string, id: string) =>
+      s.api(
+        'POST',
+        '/api/brains/main/sync',
+        { session },
+        {
+          since: 0,
+          client: copy,
+          events: [{ id, kind: 'read', item: NOTE, time: t, client: copy }],
+        },
+      );
+    expect((await sync(ada, 'web-copy-1', 'ev-a1')).status).toBe(200);
+    const other = await sync(grace, 'web-copy-1', 'ev-g1');
+    expect(other.status).toBe(403);
+    expect(other.body.error.code).toBe('client-mismatch');
+    // The same answer as a copy id of another client of one's own account.
+    const second = await s.signIn(ADA);
+    const own = await sync(second, 'web-copy-1', 'ev-a2');
+    expect(own.status).toBe(403);
+    expect(own.body).toEqual(other.body);
+    // Even once Ada signs out (her copy could pass on within her account), Grace cannot take it.
+    await s.fetch('POST', '/api/auth/sign-out', { as: { session: ada } });
+    expect((await sync(grace, 'web-copy-1', 'ev-g2')).status).toBe(403);
+    // Within Ada's account it still passes on.
+    expect((await sync(second, 'web-copy-1', 'ev-a3')).status).toBe(200);
+    // The header names a copy too.
+    const header = await s.api('GET', '/api/brains/main/titles', { session: grace }, undefined, {
+      'x-somememos-client': 'web-copy-1',
+    });
+    expect(header.status).toBe(403);
+  });
+});
 
 describePg('the allowed list and session lifetime (finding 2)', () => {
   it('cuts off an account taken off the allowed list at once, sessions and tokens alike', async () => {

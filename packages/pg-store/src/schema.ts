@@ -562,8 +562,15 @@ CREATE INDEX changes_auth_client ON changes (brain_id, auth_client) WHERE auth_c
 
 // From the security review of sign-in (docs/security-review-2026-11-29-sign-in.md).
 // - The Clients API lists each client's copy ids (by client).
+// - A copy id belongs to one account on the whole server: another account
+//   naming it is refused. (Two accounts holding one id could only happen
+//   before this; the earlier claim keeps it.)
 const ACCOUNTS_REVIEW = `
 CREATE INDEX client_copies_client ON client_copies (client_id);
+ALTER TABLE client_copies DROP CONSTRAINT client_copies_pkey;
+DELETE FROM client_copies a USING client_copies b
+  WHERE a.copy_id = b.copy_id AND (a.claimed_at, a.owner_id) > (b.claimed_at, b.owner_id);
+ALTER TABLE client_copies ADD PRIMARY KEY (copy_id);
 `;
 
 /** Every migration, in order. Append only. */

@@ -85,7 +85,7 @@ Optionally set `SOMEMEMOS_ALLOWED_EMAILS` for a private server, and `SOMEMEMOS_O
 
 1. Back up the database and the volume as a pair (below), after every device has synced.
 2. Set the Google variables (and `SOMEMEMOS_OWNER_EMAIL` to your Google address). You may leave `SOMEMEMOS_TOKEN` in place for now; it is ignored.
-3. Deploy. Migration 7 (`accounts`) runs at start-up: it gives every existing brain a name (its id) and leaves it without an account. `/api/health` reports `migration: { current: 7, expected: 7 }`.
+3. Deploy. Migrations 7 (`accounts`) and 8 (`accounts-review`) run at start-up: they give every existing brain a name (its id) and leave it without an account. `/api/health` reports `migration: { current: 8, expected: 8 }`.
 4. Sign in at `https://<site>/auth/google`. If your verified address equals `SOMEMEMOS_OWNER_EMAIL`, your account adopts every brain without an account (unless it already has one of that name), keeping its history and repository. Without `SOMEMEMOS_OWNER_EMAIL`, those brains are unreachable in accounts mode: nobody can see or change them, but nothing is deleted. Adoption happens at each sign-in of that account, so the variable can also be set later.
 5. Reconnect each device: the web app signs in instead of using the token, and each CLI runs `somememos login`. A copy keeps its notes and its own id.
 6. Remove `SOMEMEMOS_TOKEN` from the variables.

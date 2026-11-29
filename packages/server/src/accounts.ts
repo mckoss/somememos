@@ -724,7 +724,9 @@ export class Accounts {
    * Binds the copy ids a request names (the `client` of its records, or of
    * the server engine's records for it) to the authenticated client.
    * An id is the client's own id, or a copy id this client claimed first
-   * in the account, or one nobody has claimed (claimed now). A copy id whose
+   * in the account, or one nobody on the server has claimed (claimed now).
+   * A copy id another account holds is refused, whatever became of its
+   * client: an offline copy belongs to one account. A copy id whose
    * client was revoked, expired or signed out passes to the new client (a
    * re-approved CLI or a browser signed in again keeps its copy); everything
    * already stored keeps its own attribution. Anything else is refused
@@ -741,7 +743,7 @@ export class Accounts {
       new HttpError(
         403,
         'client-mismatch',
-        'the request names a client id that belongs to another client of this account',
+        'the request names a client id that belongs to another client',
       );
     // Ids the server makes (accounts, clients, brains) and its own are never a copy's.
     if (ids.some((id) => /^[abc]_[0-9a-z]{26}$/.test(id) || id === 'server')) throw mismatch();
@@ -753,20 +755,23 @@ export class Accounts {
       [accountId, ids, client.id, now],
     );
     const { rows } = await this.pool.query<{
+      owner_id: string;
       copy_id: string;
       client_id: string;
       passes: boolean;
     }>(
-      `SELECT k.copy_id, k.client_id,
+      `SELECT k.owner_id, k.copy_id, k.client_id,
               (c.revoked_at IS NOT NULL
-               OR (c.kind = 'token' AND (c.expires_at IS NULL OR c.expires_at <= $3))
+               OR (c.kind = 'token' AND (c.expires_at IS NULL OR c.expires_at <= $2))
                OR (c.kind = 'browser' AND NOT EXISTS (
                      SELECT 1 FROM sessions s WHERE s.client_id = c.client_id
-                       AND s.last_used_at > $4 AND s.created_at > $5))) AS passes
+                       AND s.last_used_at > $3 AND s.created_at > $4))) AS passes
        FROM client_copies k JOIN clients c USING (client_id)
-       WHERE k.owner_id = $1 AND k.copy_id = ANY($2::text[])`,
-      [accountId, ids, now, this.liveSince().usedAfter, this.liveSince().openedAfter],
+       WHERE k.copy_id = ANY($1::text[])`,
+      [ids, now, this.liveSince().usedAfter, this.liveSince().openedAfter],
     );
+    // Another account's copy: the same answer as another client's, so it reveals nothing more.
+    if (rows.some((r) => r.owner_id !== accountId)) throw mismatch();
     const others = rows.filter((r) => r.client_id !== client.id);
     if (others.some((r) => !r.passes)) throw mismatch();
     if (others.length > 0) {
