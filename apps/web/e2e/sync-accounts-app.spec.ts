@@ -130,6 +130,13 @@ async function shot(page: Page, name: string, info: TestInfo, scheme = 'light'):
   });
 }
 
+/** The same page in the dark theme, then back to light. */
+async function shotDark(page: Page, name: string, info: TestInfo): Promise<void> {
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await shot(page, name, info, 'dark');
+  await page.emulateMedia({ colorScheme: 'light' });
+}
+
 test('signs in, syncs with the session, and signs out', async ({ browser }, info) => {
   const ada = person('ada');
   const { context, page } = await device(browser, info);
@@ -153,6 +160,7 @@ test('signs in, syncs with the session, and signs out', async ({ browser }, info
     expect(stored).not.toMatch(/smm_|session/i);
     expect(page.url()).not.toMatch(/code=|token|session/);
     await shot(page, 'connected', info);
+    await shotDark(page, 'connected', info);
 
     // Sign out: this device disconnects, its notes stay.
     await section.getByTestId('sign-out').click();
@@ -241,6 +249,7 @@ test('never syncs one account’s copy into another’s', async ({ browser }, in
     const choices = section.getByTestId('sync-account-mismatch');
     await expect(choices.getByRole('link', { name: `Sign in as ${ada.email}` })).toBeVisible();
     await shot(page, 'other-account', info);
+    await shotDark(page, 'other-account', info);
     // Eve's own second brain never got Ada's note.
     expect(await serverNote(page, 'memos/Secret.md')).toBe(404);
 
@@ -346,6 +355,7 @@ test('a token to copy is shown once; Clients renames, renews and revokes', async
     await expect(access).toContainText('Copied.');
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(token);
     await shot(page, 'token', info);
+    await shotDark(page, 'token', info);
     const works = await fetch(`${server.url}/api/brains`, {
       headers: { authorization: `Bearer ${token}`, ...PROTOCOL },
     });
@@ -368,6 +378,7 @@ test('a token to copy is shown once; Clients renames, renews and revokes', async
     const card = page.getByTestId('client').filter({ hasText: 'Night shift box' });
     await expect(card).toContainText('Token (an agent or another machine)');
     await shot(page, 'clients', info);
+    await shotDark(page, 'clients', info);
 
     await card.getByRole('button', { name: /^Rename/ }).click();
     await page.getByRole('dialog').getByLabel('Name').fill('Night owl');
@@ -446,6 +457,7 @@ test('the change log and a note’s history name the client, and filter by it', 
     await expect(agent.getByTestId('change-by')).toHaveText('by Hermes');
     await expect(mine.getByTestId('change-by')).toHaveText('by This browser');
     await shot(page, 'changes', info);
+    await shotDark(page, 'changes', info);
     await page.getByTestId('changes-client').selectOption({ label: 'Hermes' });
     await expect(agent).toHaveCount(1);
     await expect(mine).toHaveCount(0);
