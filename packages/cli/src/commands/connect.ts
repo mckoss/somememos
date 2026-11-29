@@ -12,6 +12,7 @@ import { CommandError, GLOBAL_OPTIONS_HELP, emit, parseCommandArgs } from '../br
 import type { Context } from '../context.js';
 import { EXIT_OK, UsageError } from '../context.js';
 import { walkMarkdown } from '../indexer/walk.js';
+import { checkTokenExpiry } from '../remote/auth.js';
 import { type RemoteClient, createRemoteClient } from '../remote/client.js';
 import {
   ENV,
@@ -21,7 +22,7 @@ import {
   checkTokenFile,
   insecureAllowed,
   normalizeServerUrl,
-  resolveToken,
+  resolveCredential,
   sidecarKind,
   writeWorkFolderConfig,
 } from '../remote/config.js';
@@ -37,9 +38,10 @@ server, and the folder holds only the notes you read ('somememos read'), for
 you to edit and send back ('somememos commit').
 
 Writes .somememos/config.json with the server URL, the brain id and a new
-client id. The token is never written: it comes from ${ENV.token}, or from
---token-file <path> (a file outside the folder holding only the token, whose
-path is recorded). Before writing anything, connect checks that the server
+client id. The token is never written there: it comes from ${ENV.token},
+from --token-file <path> (a file outside the folder holding only the token,
+whose path is recorded), or from 'somememos login <server-url>' (a server
+with sign-in; the token is kept in this user's credentials file). Before writing anything, connect checks that the server
 answers and accepts the token. Refuses a folder that is already a brain or a
 working folder, or that holds markdown files. Inside a git repository it adds
 a .gitignore that keeps the folder's notes out of git.
@@ -61,8 +63,8 @@ Output: what was set up and what to do next. With --json: {root, config,
 server, brainId, clientId, serverVersion, tokenFile, gitignore}.
 
 Examples:
-  export ${ENV.token}=…
-  somememos connect https://brain.example.com garden ~/garden
+  somememos login https://brain.example.com
+  somememos connect https://brain.example.com main ~/garden
 `;
 
 /** Checks the server's health and that the token opens the brain. */
@@ -110,7 +112,8 @@ export async function prepareRemote(
   const root = resolve(ctx.cwd, positionals[2] ?? defaultDir(brainId));
   const tokenFile =
     tokenFileOption === undefined ? null : checkTokenFile(ctx.cwd, tokenFileOption, root);
-  const token = resolveToken(ctx.env, tokenFile, ctx.cwd);
+  const credential = resolveCredential(ctx.env, tokenFile, ctx.cwd, server);
+  const token = credential.token;
   const clientId = options.name === undefined ? randomUUID() : checkDeviceName(options.name, token);
   const client = createRemoteClient({
     server,
@@ -118,9 +121,11 @@ export async function prepareRemote(
     token,
     clientId,
     allowInsecure: insecure,
+    credentialSource: credential.source,
   });
   const checked = await checkServer(client);
-  return { server, brainId, root, tokenFile, clientId, client, ...checked };
+  await checkTokenExpiry(ctx, client, credential);
+  return { server, brainId, root, tokenFile, clientId, client, credential, ...checked };
 }
 
 export const connectCommand: Command = {
@@ -196,7 +201,7 @@ export const connectCommand: Command = {
     };
     emit(ctx, globals.json, record, (r) => [
       `connected ${r.root} to brain ${r.brainId} on ${r.server} (server ${r.serverVersion}${r.serverVersion !== VERSION ? `, this CLI ${VERSION}` : ''})`,
-      `  config: ${r.config} (no token stored; it comes from ${r.tokenFile ?? `$${ENV.token}`})`,
+      `  config: ${r.config} (no token stored there; it comes from ${r.tokenFile ?? (prepared.credential.source === 'login' ? 'somememos login' : `$${ENV.token}`)})`,
       ...(r.gitignore ? [`  added ${r.gitignore} so git ignores the notes here`] : []),
       `next: cd ${r.root}; somememos hot; somememos search <words>; somememos read <path>; edit; somememos commit -m "<why>"`,
     ]);

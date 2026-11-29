@@ -22,16 +22,11 @@ import {
 } from '../brain/index.js';
 import type { Context } from '../context.js';
 import { EXIT_OK, UsageError } from '../context.js';
-import { createRemoteClient } from '../remote/client.js';
-import {
-  insecureAllowed,
-  readCloneRemote,
-  resolveToken,
-  type CloneRemote,
-} from '../remote/config.js';
+import { openClient } from '../remote/auth.js';
+import { readCloneRemote, type CloneRemote } from '../remote/config.js';
 import { createRemoteEngine, type RemoteEngine } from '../remote/engine.js';
 import type { Brain } from '../brain/index.js';
-import { cloneConfigSync, configConflictError } from './clone.js';
+import { checkCloneAccount, cloneConfigSync, configConflictError } from './clone.js';
 import type { Command } from './types.js';
 
 const usage = `Usage: somememos config [pull | push]
@@ -78,16 +73,13 @@ interface ConfigRecord {
 }
 
 function serverOf(ctx: Context, brain: Brain, remote: CloneRemote): RemoteEngine {
-  const token = resolveToken(ctx.env, remote.tokenFile, ctx.cwd);
-  return createRemoteEngine(
-    createRemoteClient({
-      server: remote.server,
-      brainId: remote.brainId,
-      token,
-      clientId: brain.config.clientId,
-      allowInsecure: insecureAllowed(ctx.env),
-    }),
-  );
+  const { client } = openClient(ctx, {
+    server: remote.server,
+    brainId: remote.brainId,
+    clientId: brain.config.clientId,
+    tokenFile: remote.tokenFile,
+  });
+  return createRemoteEngine(client);
 }
 
 function describe(r: ConfigRecord): string[] {
@@ -214,6 +206,8 @@ export const configCommand: Command = {
         );
       }
       const server = serverOf(ctx, brain, remote);
+      // Never pull from or push to another account's brain.
+      await checkCloneAccount(brain, remote, server.client);
       const shared = cloneConfigSync(brain, server);
       const view = await server.getConfig();
       let step: engine.ConfigStep;

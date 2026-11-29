@@ -25,17 +25,17 @@ import {
 } from '../brain/index.js';
 import type { Context } from '../context.js';
 import { EXIT_OK, UsageError } from '../context.js';
-import { createRemoteClient } from '../remote/client.js';
+import { refreshAttribution } from '../remote/attribution.js';
+import { authMe, checkTokenExpiry, openClient } from '../remote/auth.js';
+import { CLIENT_TOKEN_PREFIX, type RemoteClient, RemoteError } from '../remote/client.js';
 import {
   type CloneRemote,
   ENV,
   checkBrainId,
   checkDeviceName,
   checkTokenFile,
-  insecureAllowed,
   normalizeServerUrl,
   readCloneRemote,
-  resolveToken,
   writeCloneRemote,
 } from '../remote/config.js';
 import { type RemoteEngine, createRemoteEngine } from '../remote/engine.js';
@@ -198,6 +198,49 @@ export function configConflictError(error: coreSync.ConfigConflictError): Comman
   );
 }
 
+/**
+ * Pins an offline copy to its account (security review of the sign-in
+ * code): on a server with sign-in, the first sync records the account the
+ * token belongs to in remote.json, and from then on a token of any other
+ * account is refused before anything is sent, so a copy is never merged
+ * into another account's second brain. Returns the copy's remote, pinned.
+ */
+export async function checkCloneAccount(
+  brain: Brain,
+  remote: CloneRemote,
+  client: RemoteClient,
+): Promise<CloneRemote> {
+  let me: Awaited<ReturnType<typeof authMe>>;
+  try {
+    me = await authMe(client);
+  } catch (error) {
+    // A server with no auth route has no sign-in either.
+    if (!(error instanceof RemoteError) || error.status !== 404) throw error;
+    me = { mode: 'single', signedIn: true };
+  }
+  const host = new URL(remote.server).host;
+  const pinned = remote.account ?? null;
+  if (me.mode === 'single') {
+    if (pinned) {
+      throw new CommandError(
+        `this copy belongs to the account ${pinned.email} on ${host}, which now runs without sign-in (single-user mode), so it was not synced; if that is intended, make a fresh copy with 'somememos clone ${remote.server} <brain id>'`,
+      );
+    }
+    return remote;
+  }
+  if (!me.signedIn || !me.account) return remote; // the sync itself says the token was refused
+  if (pinned && pinned.id !== me.account.id) {
+    throw new CommandError(
+      `this copy belongs to the account ${pinned.email}, but the token is ${me.account.email}'s, so nothing was synced; log in as ${pinned.email} (somememos login ${remote.server}), or make a fresh copy for ${me.account.email} with 'somememos clone ${remote.server} <brain id>'`,
+    );
+  }
+  if (pinned && pinned.email === me.account.email) return remote;
+  // First sync with this account (or its address changed): pin it.
+  const next: CloneRemote = { ...remote, account: { id: me.account.id, email: me.account.email } };
+  writeCloneRemote(brain.root, next);
+  return next;
+}
+
 /** Runs core's sync loop against the server and adds up the rounds. */
 export async function syncWithServer(
   ctx: Context,
@@ -207,14 +250,14 @@ export async function syncWithServer(
 ): Promise<SyncRecord> {
   const converted = await brain.stores.meta.get(META_V1_CLONE);
   if (converted !== undefined) throw convertedCloneError(brain, remote);
-  const token = resolveToken(ctx.env, remote.tokenFile, ctx.cwd);
-  const client = createRemoteClient({
+  const { client, credential } = openClient(ctx, {
     server: remote.server,
     brainId: remote.brainId,
-    token,
     clientId: brain.config.clientId,
-    allowInsecure: insecureAllowed(ctx.env, allowInsecure),
+    tokenFile: remote.tokenFile,
+    allowInsecure,
   });
+  await checkCloneAccount(brain, remote, client);
   const server = createRemoteEngine(client);
   const shared = cloneConfigSync(brain, server);
   let result: engine.RunSyncResult;
@@ -226,6 +269,12 @@ export async function syncWithServer(
     if (error instanceof coreSync.ConfigConflictError) throw configConflictError(error);
     throw error;
   }
+  // Who made each change, for log offline: only a server with sign-in knows
+  // (a client token); a failure here never fails the sync.
+  if (credential.token.startsWith(CLIENT_TOKEN_PREFIX)) {
+    await refreshAttribution(brain.root, shared.engine(), server).catch(() => undefined);
+  }
+  await checkTokenExpiry(ctx, client, credential);
   const sum = (pick: (o: engine.SyncOutcome) => number) =>
     result.outcomes.reduce((n, o) => n + pick(o), 0);
   const named = async (ids: readonly string[]): Promise<engine.NoteName[]> => {
@@ -445,13 +494,12 @@ async function checkSameRoles(
   remote: CloneRemote,
   allowInsecure: boolean,
 ): Promise<void> {
-  const token = resolveToken(ctx.env, remote.tokenFile, ctx.cwd);
-  const client = createRemoteClient({
+  const { client } = openClient(ctx, {
     server: remote.server,
     brainId: remote.brainId,
-    token,
     clientId: brain.config.clientId,
-    allowInsecure: insecureAllowed(ctx.env, allowInsecure),
+    tokenFile: remote.tokenFile,
+    allowInsecure,
   });
   const info = await createRemoteEngine(client).brainInfo();
   const canonical = (roles: object) => JSON.stringify(sortDeep(roles));

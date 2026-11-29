@@ -22,6 +22,7 @@ Usage:
   somememos help <command>
   somememos help agents    The search, read, edit, commit flow for AI agents
   somememos help setup     Using a brain on a server from a new machine or cloud session
+  somememos login <url>    Get this machine's token from a server with sign-in
 
 Commands:
 ${list}
@@ -34,8 +35,8 @@ Global options (before or after the command):
   --brain <dir>  Use the brain at <dir> (default: $SOMEMEMOS_BRAIN, else the
                  nearest folder at or above the working directory holding
                  .somememos/config.json, else remote mode when
-                 SOMEMEMOS_SERVER, SOMEMEMOS_BRAIN_ID and SOMEMEMOS_TOKEN
-                 are set)
+                 SOMEMEMOS_SERVER and SOMEMEMOS_BRAIN_ID are set, with
+                 SOMEMEMOS_TOKEN or after 'somememos login')
   --no-index     Skip the automatic index pass that commands run first
   --json         Print one JSON record instead of plain text
 

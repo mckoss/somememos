@@ -49,19 +49,35 @@ If several agents read different instruction files (`AGENTS.md`, `CLAUDE.md`, `G
 **A brain on a server, from a cloud session or a new machine.** `somememos help setup` prints the steps. In short:
 
 1. Install the one-file CLI in the session's setup script. The command `help setup` prints downloads from `<SOMEMEMOS-RELEASE-URL>`, which is a placeholder: **there is no release yet**, so build `packages/cli/bundle/somememos.mjs` with `npm run bundle -w @somememos/cli` and make it available to the session yourself (for example from a private location you control).
-2. Set three environment variables. Keep the token in the session's secret store, never in a file in a repository:
+2. Give the machine a token. How depends on the server ([cli.md](cli.md#the-token-login-or-the-servers-one-token)):
+   - **A server with sign-in** (the hosted service): run `somememos login https://brain.example.com` on the agent's machine (below).
+   - **A single-user server** (self-hosted, no sign-in): set `SOMEMEMOS_TOKEN` to the server's access token, in the session's secret store, never in a file in a repository.
+3. Set two environment variables:
 
    ```
    SOMEMEMOS_SERVER    the server's URL, e.g. https://brain.example.com
-   SOMEMEMOS_BRAIN_ID  the brain's id on the server
-   SOMEMEMOS_TOKEN     the access token
+   SOMEMEMOS_BRAIN_ID  the brain's id on the server (main for your first brain)
    ```
 
-3. Optionally set `SOMEMEMOS_CLIENT_ID` to a readable name such as `cloud-agent`, so the change log and note history say which agent made a change. Without it, the CLI derives a stable id like `cli-3f9a…` from the machine, user and working folder.
+4. Optionally set `SOMEMEMOS_CLIENT_ID` to a readable id such as `cloud-agent`; change records carry it. Without it, the CLI derives a stable id like `cli-3f9a…` from the machine, user and working folder. Give each machine its own: on a server with sign-in an id belongs to one client.
 
 With those set, every command is a request to the server from any directory, and the notes the agent reads land in `~/somememos/<brain id>/` (or `SOMEMEMOS_WORKDIR`), never in the repository the agent happens to be working in. Alternatively, `somememos connect <server> <brain> <dir>` makes a dedicated working folder, and `somememos clone` makes a full offline copy for local models (see [cli.md](cli.md#remote-mode)).
 
-The token is never stored by the CLI and never printed, not even in error messages.
+### Approving an agent's machine: `somememos login`
+
+1. On the agent's machine (or in the session), run `somememos login https://brain.example.com`. It prints a short code such as `BCDF-GHJK` and an address, and waits (up to 10 minutes; Ctrl-C stops it). Nothing secret is printed, so the output can be read in a log or relayed to you by the agent.
+2. You, the owner, open the address in a browser where you are signed in. The page shows the code, the name the machine gave itself (its host name, marked unverified, since anyone can claim any name), the address it asked from and when. Check that the code and machine match what the agent printed, name the client (for example "Hermes on the Mac mini"), choose how long its token lasts (30, 90 or 365 days) and approve, or refuse.
+3. The CLI receives the token and stores it in the user's credentials file (`~/.config/somememos/credentials.json`, readable by that user only). Every command then sends it. `somememos status` shows the account, the client's name and when the token expires.
+
+For a machine with no way to wait (a session that cannot run a command while you approve), Settings can also create a token to copy, shown once; put it in `SOMEMEMOS_TOKEN` in the session's secret store.
+
+**Expiry and renewal.** Every token expires. In its last 14 days, every command prints one warning on stderr with the date. Renew the client on the Clients page with one action; a client cannot renew or extend itself, so a forgotten client simply stops working. The Clients page lists every client with when it was approved, when and from where it was last used, when it expires and what it last changed, and lets you revoke one at once.
+
+**When a token has expired or was revoked**, every command fails with one line: "the server no longer accepts this machine's token … run 'somememos login …' to ask for a new one". Run `somememos login` again and approve it again. An agent that sees this message should stop and ask you, not retry. `somememos logout` forgets the token on the machine; only you can revoke it on the server.
+
+**Who did what.** Every change on a server with sign-in records the client that made it: `somememos log` shows "(by Hermes on the Mac mini)", and `log --client "Hermes on the Mac mini"` (or `history --client`) shows only that client's changes.
+
+The token is never printed, not even in error messages, and never written into a brain or working folder.
 
 ## Why `somememos read` and not `cat`
 
@@ -93,3 +109,4 @@ An agent that reads whatever the hot list shows it will push those notes further
 - **No release download**, so a cloud session needs the bundle supplied by hand (above).
 - **No packaged skill**, only the pasted guide.
 - **No MCP server**: agents without a shell can't use a brain yet.
+- **A machine's name in the approval page is what it claims**: check the code, not just the name.

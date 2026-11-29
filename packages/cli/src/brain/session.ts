@@ -9,22 +9,23 @@
 // Where the brain is: `--brain <dir>` or SOMEMEMOS_BRAIN, else the nearest
 // folder at or above the working directory holding `.somememos/config.json`;
 // that file says which mode (a remote working folder's has `"mode":
-// "remote"`). With no such folder, SOMEMEMOS_SERVER, SOMEMEMOS_BRAIN_ID and
-// SOMEMEMOS_TOKEN select remote mode with no files at all; its working
+// "remote"`). With no such folder, SOMEMEMOS_SERVER and SOMEMEMOS_BRAIN_ID,
+// with SOMEMEMOS_TOKEN or a token `somememos login` stored for that server,
+// select remote mode with no working-folder files at all; its working
 // folder is SOMEMEMOS_WORKDIR, else ~/somememos/<brain id>.
 
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { type engine as engineApi, markdown } from '@somememos/core';
 import { type Context } from '../context.js';
-import { createRemoteClient, type RemoteClient } from '../remote/client.js';
+import { checkTokenExpiry, openClient } from '../remote/auth.js';
+import { type RemoteClient } from '../remote/client.js';
 import {
+  type Credential,
   ENV,
   type RemoteTarget,
   envRemoteConfigured,
   envTarget,
   envWorkFolder,
-  insecureAllowed,
-  resolveToken,
   sidecarKind,
 } from '../remote/config.js';
 import { type RemoteEngine, createRemoteEngine } from '../remote/engine.js';
@@ -58,6 +59,8 @@ export interface Session {
 export interface RemoteSession {
   readonly target: RemoteTarget;
   readonly client: RemoteClient;
+  /** The token and where it came from (never printed). */
+  readonly credential: Credential;
   readonly engine: RemoteEngine;
   readonly folder: WorkFolder;
   /** True when the folder has a config file (`connect`); false in environment-only mode. */
@@ -112,7 +115,7 @@ export function locateBrain(ctx: Context, explicit?: string): BrainLocation {
     return { mode: 'remote', root, target: envTarget(ctx.env, root), connected: false };
   }
   throw new BrainNotFoundError(
-    `no brain found in ${resolve(ctx.cwd)} or any folder above it; run 'somememos init' to create one, pass --brain <dir>, or for a brain on a server set ${ENV.server}, ${ENV.brainId} and ${ENV.token} (see 'somememos help setup')`,
+    `no brain found in ${resolve(ctx.cwd)} or any folder above it; run 'somememos init' to create one, pass --brain <dir>, or for a brain on a server set ${ENV.server} and ${ENV.brainId}, with ${ENV.token} or after 'somememos login' (see 'somememos help setup')`,
   );
 }
 
@@ -146,14 +149,12 @@ export function openRemote(
   ctx: Context,
   location: Extract<BrainLocation, { mode: 'remote' }>,
 ): RemoteSession {
-  const token = resolveToken(ctx.env, location.target.tokenFile, ctx.cwd);
   const timeout = Number(ctx.env.SOMEMEMOS_TIMEOUT_MS);
-  const client = createRemoteClient({
+  const { client, credential } = openClient(ctx, {
     server: location.target.server,
     brainId: location.target.brainId,
     clientId: location.target.clientId,
-    allowInsecure: insecureAllowed(ctx.env),
-    token,
+    tokenFile: location.target.tokenFile,
     ...(Number.isFinite(timeout) && timeout > 0 ? { timeoutMs: timeout } : {}),
   });
   const engine = createRemoteEngine(client);
@@ -161,6 +162,7 @@ export function openRemote(
   return {
     target: location.target,
     client,
+    credential,
     engine,
     folder,
     connected: location.connected,
@@ -214,6 +216,7 @@ export async function withSession<T>(
   };
   const result = await fn(session);
   if (options.remind !== false && !options.json) await remindRemote(ctx, remote);
+  await checkTokenExpiry(ctx, remote.client, remote.credential);
   return result;
 }
 
