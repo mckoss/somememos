@@ -94,6 +94,13 @@ For offline use (or local models), make a full copy and sync it:
 --name gives the folder or copy its client id (1-40 letters, digits, '.',
 '_' or '-'; default a random id), shown in history; give each device its own.
 
+connect and clone remember the folder they set up on this machine. In a
+folder they did not set up (one from a repository or an archive, or made by
+somememos 0.8.0 or earlier) commands that contact a server refuse and name
+the server the folder asks for; if it is yours, 'somememos trust' there
+approves it once. An agent that sees that refusal should stop and ask the
+owner rather than run 'somememos trust' itself.
+
 The server must be https://: the CLI refuses to send the token over plain
 http:// (anyone on the network could read it), except to this machine
 (localhost, 127.0.0.1, [::1]). On a network you trust, pass --allow-insecure

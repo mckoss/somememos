@@ -64,7 +64,7 @@ curl -X POST localhost:3000/api/brains -H 'Authorization: Bearer local-dev-token
 
 ## Status
 
-The version is in the root `package.json` (the web app shows it in its header, the CLI with `--version`). This is early software. Version 0.7 moved every brain from identity by path to permanent ids; brains from earlier versions are converted once, on first use, with the same scores ([docs/deploy.md](docs/deploy.md#upgrading-a-deployed-server-to-07-identity-by-id) for a server).
+The version is in the root `package.json` (the web app shows it in its header, the CLI with `--version`). This is early software. Version 0.7 moved every brain from identity by path to permanent ids; brains from earlier versions are converted once, on first use, with the same scores ([docs/deploy.md](docs/deploy.md#upgrading-a-deployed-server-to-07-identity-by-id) for a server). After upgrading the CLI from 0.8.0 or earlier, run `somememos trust` once in each working folder and offline copy you already have: the CLI now uses a folder's server only for folders set up or approved on this machine ([docs/cli.md](docs/cli.md#folders-set-up-on-this-machine-trust)).
 
 What works, with automated tests:
 
@@ -94,7 +94,7 @@ The design and its decisions are in [PLAN.md](PLAN.md), the task list in [IMPLEM
 - [docs/agents.md](docs/agents.md): setting up an AI agent
 - [docs/server.md](docs/server.md): the server, its API and blogs
 - [docs/deploy.md](docs/deploy.md): deploying and upgrading the server
-- [docs/security-review-2026-11-27.md](docs/security-review-2026-11-27.md) and [docs/security-review-2026-11-29.md](docs/security-review-2026-11-29.md) and [docs/security-review-2026-11-29-sign-in.md](docs/security-review-2026-11-29-sign-in.md): security reviews and what was fixed
+- [docs/security-review-2026-11-27.md](docs/security-review-2026-11-27.md) and [docs/security-review-2026-11-29.md](docs/security-review-2026-11-29.md) and [docs/security-review-2026-11-29-sign-in.md](docs/security-review-2026-11-29-sign-in.md) and [docs/security-review-2026-11-29-clients.md](docs/security-review-2026-11-29-clients.md): security reviews and what was fixed
 
 ## Development
 
