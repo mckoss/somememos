@@ -28,8 +28,9 @@
 
 import { addPendingRemote } from '../indexing/state.js';
 import * as markdown from '../markdown/index.js';
-import { createNoteRecord } from '../names/records.js';
-import { ensureFolders } from '../names/table.js';
+import { createFolderRecord, createNoteRecord, type NameRecord } from '../names/records.js';
+import { ROOT_FOLDER_ID } from '../names/ids.js';
+import { ensureFolders, type NameTable } from '../names/table.js';
 import { withoutAliases } from '../names/text.js';
 import { foldOptions } from '../storage/config.js';
 import { contentHash, utf8Length } from '../storage/content.js';
@@ -382,6 +383,34 @@ export function createSyncMethods(ctx: BrainContext) {
     };
   };
 
+  /**
+   * The record to send for a pending entry. Only a server merges, but after
+   * `resetSync` a merge another server made is pending again: it goes as the
+   * create it stood for (the object's id, with the survivor's name, in a
+   * folder the server already knows: the survivor's, or an alias of it sent
+   * earlier), so the new server merges the two itself where they clash, by
+   * its own rules. Null when there is nothing to send (a survivor with no
+   * name).
+   */
+  const recordToSend = (
+    view: NameTable,
+    record: NameRecord,
+    known: (id: string) => boolean,
+    aliasesOf: (id: string) => readonly string[],
+  ): NameRecord | null => {
+    if (record.op !== 'merge') return record;
+    const survivor = view.get(view.resolveAlias(record.into as string));
+    if (!survivor || survivor.name === null) return null;
+    if (record.object === 'folder') {
+      if (survivor.parent === null) return null;
+      const parent =
+        [survivor.parent, ...aliasesOf(survivor.parent)].find(known) ?? survivor.parent;
+      return createFolderRecord(record.id, parent, survivor.name);
+    }
+    if (record.object === 'note') return createNoteRecord(record.id, null, survivor.name);
+    return null;
+  };
+
   const prepareSync = async (options: PrepareSyncOptions = {}): Promise<PreparedSync> => {
     const limits = { ...DEFAULT_PREPARE, ...options };
     for (const [key, value] of Object.entries(limits)) {
@@ -409,9 +438,37 @@ export function createSyncMethods(ctx: BrainContext) {
       ops.push({ seq: ++seq, op: 'delete', id: d.id, baseHash: d.baseHash });
       plan.push({ seq, op: 'delete', id: d.id });
     }
-    for (const e of await pendingNames()) {
+    const pending = await pendingNames();
+    const pendingIds = new Set(pending.map((e) => e.record.id));
+    const sent = new Set<string>();
+    const known = (id: string) => id === ROOT_FOLDER_ID || sent.has(id) || !pendingIds.has(id);
+    // Aliases by the pending merges themselves: before the new server settles
+    // them, the names replay in local order, where a merge may come before
+    // the object it merges into and so be missing from the table.
+    const mergedFrom = new Map<string, string[]>();
+    for (const e of pending) {
+      if (e.record.op !== 'merge' || typeof e.record.into !== 'string') continue;
+      mergedFrom.set(e.record.into, [...(mergedFrom.get(e.record.into) ?? []), e.record.id]);
+    }
+    const aliasesOf = (id: string): string[] => {
+      const out = new Set(table.aliasesOf(id));
+      const stack = [id, ...out];
+      for (let x = stack.pop(); x !== undefined; x = stack.pop()) {
+        for (const a of mergedFrom.get(x) ?? []) {
+          if (!out.has(a)) {
+            out.add(a);
+            stack.push(a);
+          }
+        }
+      }
+      return [...out];
+    };
+    for (const e of pending) {
       if (full()) break;
-      ops.push({ seq: ++seq, op: 'name', id: e.id, time: e.time, record: e.record });
+      const record = recordToSend(table, e.record, known, aliasesOf);
+      if (record === null) continue;
+      sent.add(record.id);
+      ops.push({ seq: ++seq, op: 'name', id: e.id, time: e.time, record });
       plan.push({ seq, op: 'name', entry: e.id });
     }
     let bytes = 0;

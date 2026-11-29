@@ -86,7 +86,7 @@ describe('folder import', () => {
     expect(dangling.map((d) => d.name)).toEqual(['Quinces']);
     // The first import of an empty brain is its baseline: no activity.
     const status = await call<engine.EngineStatus>(svc, 'status');
-    expect(status.events.edit + status.events.mention).toBe(0);
+    expect(status.activity.total).toBe(0);
     svc.close();
   });
 

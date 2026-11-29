@@ -108,4 +108,38 @@ describe('resetSync', () => {
     expect(await paths(b)).toEqual(await paths(a));
     for (const x of [a, b]) expect((await x.engine.prepareSync()).request.ops).toEqual([]);
   });
+
+  it('sends a merge another server made as the create it stood for', async () => {
+    // Two devices make the same folder (and the same dangling target) before
+    // either syncs: the first server merges them. Then one device moves to a
+    // new server. Only a server merges, so the merges go as creates, and the
+    // new server merges them again by its own rules.
+    const a = device('phone');
+    const b = device('laptop');
+    for (const x of [a, b]) await x.engine.index();
+    await a.engine.saveNote('memos/shared/one.md', '# One\n\n[[some idea]]\n');
+    await b.engine.saveNote('memos/shared/two.md', '# Two\n\n[[some idea]]\n');
+    const one = new ModelSyncServer({ roles: ROLES, now: a.now });
+    await runSync(a.engine, (r) => one.handle(r));
+    await runSync(b.engine, (r) => one.handle(r));
+    await runSync(a.engine, (r) => one.handle(r));
+    const merges = (await b.stores.events.names()).filter((e) => e.record.op === 'merge');
+    expect(merges.length).toBeGreaterThan(0);
+
+    await b.engine.resetSync();
+    const two = new ModelSyncServer({ roles: ROLES, now: b.now });
+    const prepared = await b.engine.prepareSync();
+    expect(prepared.request.ops.some((o) => o.op === 'name' && o.record.op === 'merge')).toBe(
+      false,
+    );
+    const r = await runSync(b.engine, (q) => two.handle(q));
+    expect(r.conflicts).toEqual([]);
+    expect(placed(two)).toEqual(placed(one));
+    expect(two.table.unplacedNotes().map((e) => e.name)).toEqual(['some idea']);
+    expect((await b.engine.syncStatus()).pending.names).toBe(0);
+    expect((await b.engine.noteTitles()).map((t) => t.path)).toEqual([
+      'memos/shared/one.md',
+      'memos/shared/two.md',
+    ]);
+  });
 });

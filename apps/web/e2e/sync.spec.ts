@@ -77,8 +77,8 @@ test('a device uploads, another downloads; an edit with its message reaches the 
   const server = await serverStatus(brainId);
   expect(bStatus.notes.total).toBe(aStatus.notes.total);
   expect(server.notes.total).toBe(aStatus.notes.total);
-  expect(bStatus.events).toEqual(aStatus.events);
-  expect(server.events).toEqual(aStatus.events);
+  expect(bStatus.activity).toEqual(aStatus.activity);
+  expect(server.activity).toEqual(aStatus.activity);
   // The download was paged (the test server sends 10 mutations a page).
   const bView = await syncCall(b.page, 'status');
   expect(bView.brainId).toBe(brainId);
@@ -117,8 +117,8 @@ test('a device uploads, another downloads; an edit with its message reaches the 
   await expectSynced(b.page);
   const afterA = await status(a);
   const afterB = await status(b.page);
-  expect(afterB.events).toEqual(afterA.events);
-  expect((await serverStatus(brainId)).events).toEqual(afterA.events);
+  expect(afterB.activity).toEqual(afterA.activity);
+  expect((await serverStatus(brainId)).activity).toEqual(afterA.activity);
   await clientGo(b.page, `/note/${path}`);
   await expect(b.page.getByText('Added a line from device one')).toBeVisible();
 
@@ -273,7 +273,7 @@ test('a rename and a delete reach the other device', async ({ browser, page }, i
   expect(onB).toContain(to);
   expect(onB).not.toContain(from);
   expect(onB).not.toContain(gone);
-  expect((await status(b.page)).events).toEqual((await status(a)).events);
+  expect((await status(b.page)).activity).toEqual((await status(a)).activity);
   await b.context.close();
 });
 
@@ -440,12 +440,6 @@ test('connecting to a different brain than before asks first; disconnect keeps t
   page,
 }, info) => {
   test.skip(info.project.name !== 'desktop', 'one viewport is enough');
-  // KNOWN CORE BUG (milestone I): `Engine.resetSync` forgets the sync state
-  // but leaves this copy's name entries accepted, so the first sync with the
-  // second brain sends every note's text and no name for it: the server
-  // stores the notes unplaced and counts none. Remove this line once core
-  // re-sends the names after a reset.
-  test.fail(true, 'core: resetSync does not re-send name entries to a different brain');
   const first = uniqueBrainId(info, 'first');
   const second = uniqueBrainId(info, 'second');
   await importBrain(page);
