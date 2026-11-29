@@ -105,6 +105,8 @@ Collected while Mike was away overnight (from 2026-11-27). None of these blocked
     - Notes stay untyped: a note is a diary entry, a post, a source or a memo only because of the folder it is in. The New screen will ask for the folder and tell you what that folder gives you.
     - The guidance folders (`AGENTS.md`, `preferences/`, `skills/`) are created by `somememos init` for a new second brain, and offered (never made unasked) in the web app and for an existing one. `CLAUDE.md` as a second name of `AGENTS.md` is left for you to add with `somememos ln`.
     - Whether creating a memo should weigh more than an ordinary edit needs a new `create` event kind and an experiment. Not started.
+    - "New folder here" does not make an empty folder yet: it asks for the name and takes you to the New screen, and the folder is made with its first note. Making an empty folder needs one more engine operation (IMPLEMENTATION.md B.6).
+    - A folder can be deleted from Browse only when it is empty. Say if you want "delete this folder and everything in it".
 
 25. **Trusted folders in the CLI: a change you will notice** (PLAN.md section 8, "Trusted folders"; from the security review of the CLI and web app).
     - The review showed that a folder prepared by someone else, such as a cloned repository, could make the CLI send your token to another server, or use your login to copy private notes into that folder. Agents run inside other people's repositories, so I am having it fixed properly.

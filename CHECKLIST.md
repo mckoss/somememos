@@ -86,7 +86,7 @@ Decided with Mike on 28 November: PLAN.md section 4, "Identity"; tasks in IMPLEM
     - [x] A second, independent look at the CLI and web app's sign-in code (7 findings, 3 medium, all in how the CLI trusts a folder's settings)
     - [x] Fix them: trusted folders, `somememos trust`, and the smaller findings (merged on the branch, for v0.9.0)
     - [ ] Mike: the Google OAuth client, then switch production to accounts mode and check it there
-- [~] Milestone B (asked for on 29 November; the outline call, `somememos tree` and the guidance role are done, the Browse and New screens are being built): a Browse tree of the whole second brain with rename, move and delete on each row; a new note starts from a folder; `somememos tree`; the guidance folders (`AGENTS.md`, `preferences/`, `skills/`). Starts when the web app's sign-in work lands.
+- [x] Milestone B (v0.9.0): the Browse tree with rename, move and delete on each row; a new note starts from a folder; `somememos tree`; the guidance folders offered on Browse; the bottom bar is Search, Browse, Hot, New, More. Left: making an empty folder (B.6).
 - [ ] Notes over 2 MB: the name syncs without the text (found while finishing 0.7.0)
 - [ ] Milestone G: the `guide` role, `preferences/` and `skills/` (backlog)
 
