@@ -33,7 +33,7 @@ import { ensureFolders } from '../names/table.js';
 import { withoutAliases } from '../names/text.js';
 import { foldOptions } from '../storage/config.js';
 import { contentHash, utf8Length } from '../storage/content.js';
-import { foldPending } from '../storage/fold.js';
+import { foldWithNames } from '../storage/fold.js';
 import {
   REJECT_REASONS,
   type AppendResult,
@@ -191,7 +191,13 @@ export function createSyncMethods(ctx: BrainContext) {
       records.length > 0
         ? await stores.events.appendChanges(records, { now: at })
         : { appended: 0, duplicates: 0 };
-    await foldPending(stores.events, stores.scores, foldOptions(ctx.config));
+    await foldWithNames(
+      stores.events,
+      stores.scores,
+      stores.indexMeta,
+      (await ctx.names()).table,
+      foldOptions(ctx.config),
+    );
     return { events: appendedEvents, changes: appendedChanges, skipped };
   };
 

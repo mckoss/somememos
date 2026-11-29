@@ -23,6 +23,17 @@
 // against the cursor. So the result is a function of the set of events, never
 // of their arrival order. With a window of 0 none of this runs.
 //
+// Merged ids (PLAN.md section 4: the server merges two replicas' dangling
+// targets for one name, the later an alias of the first). Events logged
+// against the alias keep its id: the log is append-only. With `resolve`, each
+// event counts for the note its item resolves to, so the survivor's scores
+// hold both histories, folded as one item: one burst rule over both ids (two
+// edits within the window, one under each id, count once), combined per kind
+// and half-life with logsumexp, unweighted. A merge is a change of `resolve`,
+// so it refolds the whole log (`foldWithNames`), as the burst rule needs:
+// the result is a function of the events and the merges, never of the order
+// they arrived in. An alias keeps no scores of its own.
+//
 // Within a batch, contributions to the same score are summed with
 // `timescore.combineAll` before they are combined into the stored score with
 // `timescore.combine`. So incremental folding and a full rebuild agree to
@@ -31,6 +42,7 @@
 import { HALF_LIVES } from '../timescore/halfLives.js';
 import { EVENT_KINDS, type EventKind } from '../timescore/kinds.js';
 import { combineAll, eventScore } from '../timescore/timescore.js';
+import type { NameView } from '../names/table.js';
 import { assertValidBurstWindow, burstDecision, burstKey, countBursts } from './burst.js';
 import {
   BurstWindowMismatchError,
@@ -39,6 +51,7 @@ import {
   type EventLog,
   type HalfLives,
   type LogEntry,
+  type MetaStore,
   type NoteId,
   type ScoreOp,
   type ScoreStore,
@@ -78,6 +91,13 @@ export interface FoldPendingOptions {
    * the canonical batch (its ops are per item, not per event).
    */
   readonly canonical?: boolean;
+  /**
+   * The note an event's item counts for (an alias's survivor; see the top of
+   * this file). Default: the item itself. Folding with a different `resolve`
+   * than the stored scores were folded with needs a canonical refold
+   * (`foldWithNames` does that).
+   */
+  readonly resolve?: (item: NoteId) => NoteId;
 }
 
 export interface FoldResult {
@@ -155,13 +175,14 @@ function plainBatch(
   entries: readonly LogEntry[],
   halfLives: HalfLives,
   names: readonly string[],
+  resolve: (item: NoteId) => NoteId,
 ): BatchPlan {
   const ops: ScoreOp[] = [];
   const pending = new Contributions(halfLives, names);
   let events = 0;
   for (const entry of entries) {
     if (!isEvent(entry)) continue;
-    pending.add(entry.item, entry.kind, entry.time);
+    pending.add(resolve(entry.item), entry.kind, entry.time);
     events++;
   }
   pending.flush(ops);
@@ -181,9 +202,10 @@ async function canonicalBatch(
   window: number,
   halfLives: HalfLives,
   names: readonly string[],
+  resolve: (item: NoteId) => NoteId,
 ): Promise<BatchPlan> {
   const all = await log.readAfter(0);
-  const events = all.filter(isEvent);
+  const events = all.filter(isEvent).map((e) => ({ ...e, item: resolve(e.item) }));
   const counted =
     window > 0
       ? countBursts(
@@ -219,12 +241,14 @@ async function canonicalBatch(
  * last counted event (it arrived late, through sync or an import).
  */
 async function incrementalBurstBatch(
-  entries: readonly LogEntry[],
+  raw: readonly LogEntry[],
   scores: ScoreStore,
   window: number,
   halfLives: HalfLives,
   names: readonly string[],
+  resolve: (item: NoteId) => NoteId,
 ): Promise<BatchPlan | 'refold'> {
+  const entries = raw.map((e) => (isEvent(e) ? { ...e, item: resolve(e.item) } : e));
   const state = new Map<string, number>(); // burstKey -> last counted time
   const items = [...new Set(entries.filter(isEvent).map((e) => e.item))];
   if (items.length > 0) {
@@ -292,6 +316,7 @@ export async function foldPending(
   }
   const maxRetries = options.maxConflictRetries ?? 1000;
   const names = Object.keys(halfLives);
+  const resolve = options.resolve ?? ((item: NoteId) => item);
 
   let events = 0;
   let batches = 0;
@@ -321,7 +346,7 @@ export async function foldPending(
     let batch: BatchPlan | 'refold';
     let reset = false;
     if (canonical) {
-      batch = await canonicalBatch(log, window, halfLives, names);
+      batch = await canonicalBatch(log, window, halfLives, names, resolve);
       reset = true;
     } else {
       const entries = await log.readAfter(state.cursor, { limit: batchSize });
@@ -338,8 +363,8 @@ export async function foldPending(
       }
       batch =
         window > 0
-          ? await incrementalBurstBatch(entries, scores, window, halfLives, names)
-          : plainBatch(entries, halfLives, names);
+          ? await incrementalBurstBatch(entries, scores, window, halfLives, names, resolve)
+          : plainBatch(entries, halfLives, names, resolve);
     }
     if (batch === 'refold') {
       canonical = true;
@@ -388,4 +413,46 @@ export async function rebuildScores(
 ): Promise<FoldResult> {
   const result = await foldPending(log, scores, { ...options, canonical: true });
   return { ...result, rebuilt: true };
+}
+
+/** Derived meta: the merges the stored scores were folded with (`foldWithNames`). */
+export const META_FOLD_ALIASES = 'fold.aliases';
+
+/** The note merges a view holds, as one string: alias:survivor, sorted. */
+function mergesOf(view: NameView): string {
+  return view
+    .aliases()
+    .filter((a) => a.object === 'note')
+    .map((a) => `${a.id}:${view.resolveAlias(a.id)}`)
+    .sort()
+    .join(',');
+}
+
+/**
+ * Folds the log with each event counting for the note its item resolves to
+ * in `view` (see the top of this file), recording in `indexMeta` (derived
+ * meta, cleared with the scores) which merges the scores hold. When the
+ * merges changed since, the whole log is refolded canonically. `canonical`
+ * in `options` refolds in any case.
+ */
+export async function foldWithNames(
+  log: EventLog,
+  scores: ScoreStore,
+  indexMeta: MetaStore,
+  view: NameView,
+  options: FoldPendingOptions = {},
+): Promise<FoldResult> {
+  const merges = mergesOf(view);
+  const stored = (await indexMeta.get(META_FOLD_ALIASES)) ?? '';
+  const state = await scores.foldState();
+  // Scores with nothing folded yet hold no merges, whatever was recorded.
+  const changed = merges !== stored && state.cursor > 0;
+  const resolve = (item: NoteId) => view.resolveAlias(item);
+  const result = await foldPending(log, scores, {
+    ...options,
+    resolve,
+    ...(changed ? { canonical: true } : {}),
+  });
+  if (merges !== stored) await indexMeta.set(META_FOLD_ALIASES, merges);
+  return changed ? { ...result, rebuilt: true } : result;
 }

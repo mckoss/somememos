@@ -66,7 +66,7 @@ import {
   type NoteTextStore,
   type TextEntry,
 } from '../storage/content.js';
-import { foldPending, rebuildScores } from '../storage/fold.js';
+import { foldWithNames } from '../storage/fold.js';
 import type { LogInput, NoteId, NoteLink, NoteRecord, NoteRole, Stores } from '../storage/types.js';
 import { unixNow } from '../storage/validate.js';
 import {
@@ -730,7 +730,10 @@ async function indexChanges(
   let folded = { events: 0 };
   if (rebuild) {
     // Refold inside the transaction, so no reader sees the scores half rebuilt.
-    const f = await rebuildScores(stores.events, stores.scores, foldOptions(config));
+    const f = await foldWithNames(stores.events, stores.scores, indexMeta, names, {
+      ...foldOptions(config),
+      canonical: true,
+    });
     folded = { events: f.events };
   }
 
@@ -791,7 +794,13 @@ export async function runIndexPass(opts: IndexPassOptions): Promise<IndexSummary
   // The pass has indexed those notes and committed: they are no longer pending.
   if (hasPending) await clearPendingRemote(stores.meta, pendingRemote);
 
-  const fold = await foldPending(stores.events, stores.scores, foldOptions(config));
+  const fold = await foldWithNames(
+    stores.events,
+    stores.scores,
+    stores.indexMeta,
+    opts.names,
+    foldOptions(config),
+  );
   return {
     ...result,
     warnings: [...notes, ...result.warnings],

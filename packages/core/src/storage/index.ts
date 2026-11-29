@@ -92,7 +92,9 @@ export {
   DEFAULT_FOLD_BATCH_SIZE,
   type FoldPendingOptions,
   type FoldResult,
+  META_FOLD_ALIASES,
   foldPending,
+  foldWithNames,
   rebuildScores,
 } from './fold.js';
 export {

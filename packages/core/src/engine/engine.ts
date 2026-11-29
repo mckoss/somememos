@@ -33,7 +33,7 @@ import {
   type V1Change,
   type V1LogEntry,
 } from '../storage/convert-v1.js';
-import { foldPending } from '../storage/fold.js';
+import { foldWithNames } from '../storage/fold.js';
 import type {
   ChangeInput,
   EventInput,
@@ -650,7 +650,13 @@ export function createEngine(options: EngineOptions): Engine {
             client: ctx.config.clientId,
           };
           await stores.events.append([event], { now: time });
-          await foldPending(stores.events, stores.scores, foldOptions(ctx.config));
+          await foldWithNames(
+            stores.events,
+            stores.scores,
+            stores.indexMeta,
+            (await ctx.names()).table,
+            foldOptions(ctx.config),
+          );
           recorded = true;
         }
         const names = await ctx.names();
@@ -1289,7 +1295,13 @@ export function createEngine(options: EngineOptions): Engine {
         await ctx.refreshNames();
         await ctx.syncWorking();
         await ctx.pass();
-        const f = await foldPending(stores.events, stores.scores, foldOptions(ctx.config));
+        const f = await foldWithNames(
+          stores.events,
+          stores.scores,
+          stores.indexMeta,
+          (await ctx.names()).table,
+          foldOptions(ctx.config),
+        );
         return {
           log: appendedLog,
           names: appendedNames,
