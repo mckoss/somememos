@@ -20,7 +20,7 @@
 //   SOMEMEMOS_ALLOWED_EMAILS   optional: comma-separated addresses; only they may sign in.
 //   SOMEMEMOS_OWNER_EMAIL      optional: the account with this verified address adopts
 //                              the brains a single-user server left (no owner).
-//   SOMEMEMOS_LIMIT_NOTES, SOMEMEMOS_LIMIT_NAME_RECORDS, SOMEMEMOS_LIMIT_BYTES,
+//   SOMEMEMOS_LIMIT_BRAINS, SOMEMEMOS_LIMIT_NOTES, SOMEMEMOS_LIMIT_NAME_RECORDS, SOMEMEMOS_LIMIT_BYTES,
 //   SOMEMEMOS_LIMIT_REQUESTS, SOMEMEMOS_LIMIT_AUTH_REQUESTS   per-account limits and the
 //                              per-address limit of the sign-in endpoints (`DEFAULT_LIMITS`).
 //   SOMEMEMOS_OIDC_ISSUER      TEST ONLY: an OpenID Connect issuer in place of Google's
@@ -43,6 +43,8 @@ export interface OidcConfig {
 
 /** Limits per account (accounts mode), and of the unauthenticated sign-in endpoints per address. */
 export interface Limits {
+  /** Second brains per account. */
+  readonly brains: number;
   /** Notes with text, over all the account's brains. */
   readonly notes: number;
   /** Accepted name records (creates, renames, moves, deletes), over all the account's brains. */
@@ -56,6 +58,7 @@ export interface Limits {
 }
 
 export const DEFAULT_LIMITS: Limits = Object.freeze({
+  brains: 100,
   notes: 100_000,
   nameRecords: 1_000_000,
   bytes: 5 * 1024 * 1024 * 1024,
@@ -64,6 +67,7 @@ export const DEFAULT_LIMITS: Limits = Object.freeze({
 });
 
 const LIMIT_VARS: readonly (readonly [keyof Limits, string])[] = [
+  ['brains', 'SOMEMEMOS_LIMIT_BRAINS'],
   ['notes', 'SOMEMEMOS_LIMIT_NOTES'],
   ['nameRecords', 'SOMEMEMOS_LIMIT_NAME_RECORDS'],
   ['bytes', 'SOMEMEMOS_LIMIT_BYTES'],

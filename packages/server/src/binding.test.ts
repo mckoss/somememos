@@ -371,6 +371,15 @@ describePg('storage errors and limits', () => {
     );
     expect(more.body.error.code).toBe('limit-exceeded');
 
+    const brains = await accountsServer({ limits: { brains: 2 } });
+    const b2 = await brains.signIn(ADA); // main
+    expect((await brains.api('POST', '/api/brains', { session: b2 }, { id: 'two' })).status).toBe(
+      201,
+    );
+    const three = await brains.api('POST', '/api/brains', { session: b2 }, { id: 'three' });
+    expect(three.status).toBe(403);
+    expect(three.body.error.code).toBe('limit-exceeded');
+
     const rpm = await accountsServer({ limits: { requestsPerMinute: 3 } });
     const r = await rpm.signIn(ADA);
     const statuses = [];

@@ -305,7 +305,7 @@ A request with an `Authorization` header is judged by it alone: a bad token neve
 
 ### Limits
 
-Per account, over all its brains, each configurable ([deploy.md](deploy.md#variables)): notes with text (default 100,000), accepted name records (1,000,000), bytes of note text (5 GiB) and API requests per minute (600). A request that would take the account over a limit it grows is refused whole with 403 `limit-exceeded` and changes nothing; changes that do not grow a quantity still work at the limit. Over the request rate: 429 `rate-limited` with `Retry-After`. The sign-in endpoints that need no credential (`/auth/google`, its callback, `/auth/device`, `POST /api/auth/device`; and, counted apart, `POST /api/auth/device/token`) are limited per address (default 30 a minute each): 429 `too-many-requests` with `Retry-After`. Codes typed on the approval page that name nothing are limited to 10 per 10 minutes per account and per address (then a 429 page). Rates are counted per server process. Single-user mode has none of these limits.
+Per account, over all its brains, each configurable ([deploy.md](deploy.md#variables)): second brains (default 100), notes with text (100,000), accepted name records (1,000,000), bytes of note text (5 GiB) and API requests per minute (600). A request that would take the account over a limit it grows is refused whole with 403 `limit-exceeded` and changes nothing; changes that do not grow a quantity still work at the limit. Over the request rate: 429 `rate-limited` with `Retry-After`. The sign-in endpoints that need no credential (`/auth/google`, its callback, `/auth/device`, `POST /api/auth/device`; and, counted apart, `POST /api/auth/device/token`) are limited per address (default 30 a minute each): 429 `too-many-requests` with `Retry-After`. Codes typed on the approval page that name nothing are limited to 10 per 10 minutes per account and per address (then a 429 page). Rates are counted per server process. Single-user mode has none of these limits.
 
 ### Sign-in pages
 
@@ -402,7 +402,7 @@ A device code is good for 10 minutes and one token. Polls are limited per addres
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | The Google OAuth client. Both set: accounts mode; neither: single-user mode; one alone: misconfigured (503). |
 | `SOMEMEMOS_ALLOWED_EMAILS` | Optional, comma-separated addresses: only they can sign in. |
 | `SOMEMEMOS_OWNER_EMAIL` | Optional, one address: the account with this verified address adopts the brains a single-user server left. |
-| `SOMEMEMOS_LIMIT_NOTES`, `SOMEMEMOS_LIMIT_NAME_RECORDS`, `SOMEMEMOS_LIMIT_BYTES`, `SOMEMEMOS_LIMIT_REQUESTS`, `SOMEMEMOS_LIMIT_AUTH_REQUESTS` | The limits above (positive integers): 100000, 1000000, 5368709120, 600 (per minute per account), 30 (per minute per address). |
+| `SOMEMEMOS_LIMIT_BRAINS`, `SOMEMEMOS_LIMIT_NOTES`, `SOMEMEMOS_LIMIT_NAME_RECORDS`, `SOMEMEMOS_LIMIT_BYTES`, `SOMEMEMOS_LIMIT_REQUESTS`, `SOMEMEMOS_LIMIT_AUTH_REQUESTS` | The limits above (positive integers): 100, 100000, 1000000, 5368709120, 600 (per minute per account), 30 (per minute per address). |
 | `SOMEMEMOS_OIDC_ISSUER` | **Test only.** An OpenID Connect issuer in place of Google's (`https://accounts.google.com`), such as the stub in [packages/server/src/oidc-stub.testing.ts](../packages/server/src/oidc-stub.testing.ts); `http` is allowed only for `localhost`. The start-up log warns while it is set. Never set it in production. |
 
 ## Blogs

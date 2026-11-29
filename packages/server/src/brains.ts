@@ -357,6 +357,22 @@ export class BrainService {
         if ((taken.rowCount ?? 0) > 0) id = newId('b_');
       } else id = newId('b_');
       if (id !== name) await this.lock(client, id);
+      if (owner !== OWNER_ID && this.options.limits) {
+        // One account creates one brain at a time, so the count holds.
+        await this.lock(client, `${owner}/`);
+        const { rows } = await client.query<{ n: string }>(
+          'SELECT count(*) AS n FROM server_brains WHERE owner_id = $1',
+          [owner],
+        );
+        const max = this.options.limits.brains;
+        if (Number(rows[0]?.n ?? 0) >= max) {
+          throw new HttpError(
+            403,
+            'limit-exceeded',
+            `this account has reached its limit of ${max} second brains; nothing was changed`,
+          );
+        }
+      }
       const repo = new BrainRepo(this.repoDir(id));
       if (repo.exists() && (await repo.head()) !== null) {
         throw new BrainError(

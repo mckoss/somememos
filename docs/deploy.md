@@ -35,6 +35,7 @@ The Postgres service runs the Postgres 16 image (`ghcr.io/railwayapp-templates/p
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | for accounts mode | The Google OAuth client ([below](#accounts-mode-sign-in-with-google)). Both set: accounts mode. Neither: single-user mode. One alone: the configuration is invalid. |
 | `SOMEMEMOS_ALLOWED_EMAILS` | no | Accounts mode: comma-separated addresses; only they can sign in. Unset: anyone with a Google account. |
 | `SOMEMEMOS_OWNER_EMAIL` | no | Accounts mode: the account with this verified address adopts the brains a single-user server left. |
+| `SOMEMEMOS_LIMIT_BRAINS` | no | Accounts mode: second brains per account (default 100). |
 | `SOMEMEMOS_LIMIT_NOTES` | no | Accounts mode: notes with text per account, over all its brains (default 100000). |
 | `SOMEMEMOS_LIMIT_NAME_RECORDS` | no | Accounts mode: accepted name records (creates, renames, moves, deletes) per account (default 1000000). |
 | `SOMEMEMOS_LIMIT_BYTES` | no | Accounts mode: bytes of note text per account (default 5368709120, 5 GiB). |
@@ -79,7 +80,7 @@ Optionally set `SOMEMEMOS_ALLOWED_EMAILS` for a private server, and `SOMEMEMOS_O
 
 **Back to single-user mode:** unset the Google variables and set `SOMEMEMOS_TOKEN`. The server then reaches only brains without an account; brains an account owns (including adopted ones) are unreachable until accounts mode is on again. Nothing is deleted.
 
-**Limits.** Each account is limited to 100,000 notes, 1,000,000 name records and 5 GiB of note text over all its brains, and 600 API requests a minute; the sign-in endpoints allow 30 requests a minute per address. A request over a limit is refused whole and changes nothing. Change them with the `SOMEMEMOS_LIMIT_*` variables. Request rates are counted per server process, so with several processes the effective rate is that many times higher.
+**Limits.** Each account is limited to 100 second brains, 100,000 notes, 1,000,000 name records and 5 GiB of note text over all its brains, and 600 API requests a minute; the sign-in endpoints allow 30 requests a minute per address. A request over a limit is refused whole and changes nothing. Change them with the `SOMEMEMOS_LIMIT_*` variables. Request rates are counted per server process, so with several processes the effective rate is that many times higher.
 
 **Testing.** `SOMEMEMOS_OIDC_ISSUER` points the server at another issuer, such as the stub in `packages/server/src/oidc-stub.testing.ts` that the tests and the Playwright sync suite use. It is for tests only: never set it on a real server.
 
