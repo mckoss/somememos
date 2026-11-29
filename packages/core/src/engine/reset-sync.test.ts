@@ -112,10 +112,11 @@ describe('resetSync', () => {
 
   describe('an edit on one copy and a delete on the other, after both reset', () => {
     // Both copies start over with a new, empty server. The delete then goes
-    // by name only (no copy has a base any more), so the server holds no text
-    // to check the edit against: the edit must still be taken as racing the
-    // delete, and kept as a conflict copy on both, never dropped and never
-    // left on one copy only.
+    // by name only (no copy has a base any more), and the laptop sends the
+    // note as new, so the server takes the text for a note it holds deleted.
+    // The phone, which deleted it, deletes that text too when it is the text
+    // it removed; a version it never had (the laptop's edit) is kept first as
+    // a conflict copy on both, never dropped and never left on one copy only.
     const setUp = async () => {
       const phone = device('phone');
       const laptop = device('laptop');
@@ -143,17 +144,62 @@ describe('resetSync', () => {
       return conflicts;
     };
 
-    it('keeps the edit as a conflict copy when the delete arrives first', async () => {
-      const { phone, laptop, two } = await setUp();
-      await laptop.engine.saveNote('memos/basil.md', '# Basil\n\nsow in spring, water daily\n');
-      await phone.engine.deleteNote('memos/basil.md');
-      expect(await settle(two, phone, laptop)).toBe(1);
-      const paths = await texts(laptop);
-      expect(paths).toHaveLength(1);
-      expect(paths[0]).toMatch(/^memos\/basil\.conflict-laptop-/);
-      expect(await texts(phone)).toEqual(paths);
-      const copy = await phone.engine.readNote(paths[0] as string, { record: false });
-      expect(copy.text).toBe('# Basil\n\nsow in spring, water daily\n');
+    it('keeps the edit as a conflict copy, whichever copy syncs first', async () => {
+      for (const order of ['phone first', 'laptop first']) {
+        const { phone, laptop, two } = await setUp();
+        await laptop.engine.saveNote('memos/basil.md', '# Basil\n\nsow in spring, water daily\n');
+        await phone.engine.deleteNote('memos/basil.md');
+        await settle(two, ...(order === 'phone first' ? [phone, laptop] : [laptop, phone]));
+        const paths = await texts(phone);
+        expect(paths, order).toHaveLength(1);
+        expect(paths[0], order).toMatch(/^memos\/basil\.conflict-phone-/);
+        expect(await texts(laptop), order).toEqual(paths);
+        for (const x of [phone, laptop]) {
+          const copy = await x.engine.readNote(paths[0] as string, { record: false });
+          expect(copy.text, order).toBe('# Basil\n\nsow in spring, water daily\n');
+        }
+        expect(two.texts.size, order).toBe(1);
+      }
+    });
+
+    it('deletes the text the delete removed, whichever copy sends it again', async () => {
+      // The laptop sends the note unchanged: that is the text the phone
+      // deleted, so it is deleted everywhere, with no conflict copy.
+      for (const order of ['laptop first', 'phone first']) {
+        const { phone, laptop, two } = await setUp();
+        await phone.engine.deleteNote('memos/basil.md');
+        const copies = order === 'laptop first' ? [laptop, phone] : [phone, laptop];
+        expect(await settle(two, ...copies), order).toBe(0);
+        for (const x of [phone, laptop]) expect(await texts(x), order).toEqual([]);
+        expect(two.texts.size, order).toBe(0);
+      }
+    });
+
+    it('does the same for a delete made before "Compare again" on the same server', async () => {
+      for (const edited of [false, true]) {
+        const phone = device('phone');
+        const laptop = device('laptop');
+        for (const x of [phone, laptop]) await x.engine.index();
+        await phone.engine.saveNote('memos/basil.md', '# Basil\n\nsow in spring\n');
+        const one = new ModelSyncServer({ roles: ROLES, now: phone.now });
+        for (const x of [phone, laptop]) await runSync(x.engine, (r) => one.handle(r));
+        await phone.engine.deleteNote('memos/basil.md');
+        if (edited) {
+          await laptop.engine.saveNote('memos/basil.md', '# Basil\n\nsow in spring, water daily\n');
+          await runSync(laptop.engine, (r) => one.handle(r));
+        }
+        await phone.engine.resetSync();
+        await settle(one, phone, laptop);
+        const paths = await texts(phone);
+        expect(await texts(laptop)).toEqual(paths);
+        if (edited) {
+          expect(paths).toHaveLength(1);
+          expect(paths[0]).toMatch(/^memos\/basil\.conflict-phone-/);
+        } else {
+          expect(paths).toEqual([]);
+          expect(one.texts.size).toBe(0);
+        }
+      }
     });
 
     it('ends in step when the edit names a dangling target the server merges', async () => {
@@ -177,9 +223,7 @@ describe('resetSync', () => {
         await stored(phone),
       );
       expect(await texts(phone)).toEqual(await texts(laptop));
-      expect((await texts(phone)).some((p) => p.startsWith('memos/basil.conflict-laptop-'))).toBe(
-        true,
-      );
+      expect((await texts(phone)).some((p) => p.startsWith('memos/basil.conflict-'))).toBe(true);
       for (const x of [phone, laptop])
         expect((await x.engine.prepareSync()).request.ops).toEqual([]);
     });

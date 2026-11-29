@@ -49,6 +49,7 @@ import type {
 } from '../storage/types.js';
 import { newId } from '../storage/validate.js';
 import { folderPathProblem } from '../sync/protocol.js';
+import { updateRemoved } from '../sync/state.js';
 import { BrainContext, nameError, pathCovers, type EngineOptions } from './context.js';
 import { localDate } from './dates.js';
 import { buildTree, treeDepth } from './tree.js';
@@ -868,6 +869,11 @@ export function createEngine(options: EngineOptions): Engine {
         // Its only text is on another device, which would lose it unseen.
         if (await ctx.isAbsent(found.id)) throw ctx.absentError(found.notePath, 'delete');
         const current = table.get(found.id);
+        // Which text this delete removed, for a sync that sends it by name only.
+        // The version last indexed (in a working folder, the one committed).
+        const removed =
+          (await stores.notes.getNote(found.id))?.contentHash ?? (await ctx.storedHash(found.id));
+        if (removed !== null) await updateRemoved(stores.meta, { [found.id]: removed });
         await ctx.removeText(found.id);
         await ctx.appendNames(
           [deleteRecord(current as NonNullable<typeof current>)],

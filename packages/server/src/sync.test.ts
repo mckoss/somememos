@@ -281,12 +281,13 @@ describePg('sync, protocol 2', () => {
   );
 
   it(
-    'takes an edit to a note deleted by name only (after a reset) as stale',
+    'keeps an edit to a note deleted by name only (after a reset) as a conflict copy',
     { timeout: TIMEOUT },
     async () => {
       // Both copies move to a new, empty brain. The phone's delete goes by name
-      // only, so the server holds no text to check the laptop's edit against;
-      // the edit is still a conflict, kept by the laptop as a conflict copy.
+      // only, and the laptop sends the note as new: the server takes the text
+      // for a note it holds deleted. The phone never had that version, so it
+      // keeps it as a conflict copy before its delete takes the text.
       const server = await testServer();
       await createBrain(server, 'first');
       await createBrain(server, 'second');
@@ -302,23 +303,21 @@ describePg('sync, protocol 2', () => {
       server.now.tick();
       await b.engine.saveNote('memos/basil.md', '# Basil\n\nsow in spring, water daily\n');
       await a.engine.deleteNote('memos/basil.md');
-      expect((await coreEngine.runSync(a.engine, toSecond)).conflicts).toEqual([]);
-      const prepared = await b.engine.prepareSync();
-      const response = await toSecond(prepared.request);
-      expect(response.results.find((r) => r.status !== 'duplicate')).toMatchObject({
-        status: 'conflict',
-        currentHash: null,
-      });
-      const outcome = await b.engine.applySync(prepared, response);
-      const kept = outcome.conflicts[0]?.conflictPath as string;
-      expect(kept).toMatch(/^memos\/basil\.conflict-laptop-/);
-      for (let i = 0; i < 2; i++) {
-        for (const c of [b, a]) await coreEngine.runSync(c.engine, toSecond);
+      for (let i = 0; i < 3; i++) {
+        for (const c of [a, b]) {
+          expect((await coreEngine.runSync(c.engine, toSecond)).conflicts).toEqual([]);
+        }
       }
+      const paths = (await a.engine.noteTitles()).map((t) => t.path);
+      expect(paths).toHaveLength(1);
+      expect(paths[0]).toMatch(/^memos\/basil\.conflict-phone-/);
       for (const c of [a, b]) {
-        expect((await c.engine.noteTitles()).map((t) => t.path)).toEqual([kept]);
-        expect(await clientText(c, kept)).toBe('# Basil\n\nsow in spring, water daily\n');
+        expect((await c.engine.noteTitles()).map((t) => t.path)).toEqual(paths);
+        expect(await clientText(c, paths[0] as string)).toBe(
+          '# Basil\n\nsow in spring, water daily\n',
+        );
       }
+      await expectConverged(server, 'second', [a, b]);
     },
   );
 

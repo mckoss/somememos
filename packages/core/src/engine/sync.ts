@@ -60,7 +60,14 @@ import {
   type SyncResponse,
 } from '../sync/protocol.js';
 import { SyncResponseSchema, issueMessage, parseWith } from '../sync/schema.js';
-import { clearSyncState, readSyncState, writeSyncState, type SyncState } from '../sync/state.js';
+import {
+  clearSyncState,
+  readRemoved,
+  readSyncState,
+  updateRemoved,
+  writeSyncState,
+  type SyncState,
+} from '../sync/state.js';
 import {
   ConfigChangedError,
   ConfigConflictError,
@@ -705,12 +712,22 @@ export function createSyncMethods(ctx: BrainContext) {
     const waiting: NoteId[] = [];
     let skipped = 0;
     let took = 0;
+    const removed = await readRemoved(stores.meta);
+    const forget: Record<NoteId, null> = {};
+    for (const op of sentOps) {
+      const r = results.get(op.seq);
+      if (op.op === 'delete' && (r?.status === 'applied' || r?.status === 'duplicate')) {
+        forget[op.id] = null;
+      }
+    }
     for (const note of response.notes) {
       if (handled.has(note.id)) continue;
       const path = table.path(note.id);
       // Text the server still holds for a note deleted here (its delete went
       // by name only, as after a reset, with no base to delete the text by):
       // not taken back; its delete goes next round, against the server's hash.
+      // A version this copy never had (another copy's edit, sent before this
+      // delete arrived) is kept first, as a conflict copy.
       if (
         path === null &&
         'text' in note &&
@@ -718,10 +735,19 @@ export function createSyncMethods(ctx: BrainContext) {
         table.get(note.id)?.object === 'note' &&
         (await ctx.storedHash(note.id)) === null
       ) {
+        const mine = removed[note.id];
+        if (mine !== undefined && mine !== note.hash) {
+          if ((await contentHash(note.text)) !== note.hash) {
+            throw new EngineError('invalid-argument', 'a note from sync does not match its hash');
+          }
+          await keepCopy(note.id, note.text);
+        }
         bases[note.id] = note.hash;
+        forget[note.id] = null;
         waiting.push(note.id);
         continue;
       }
+      if (!('text' in note)) forget[note.id] = null;
       const ok =
         path === null ? !ctx.working && !ctx.isExcludedObject(table, note.id) : acceptsPath(path);
       if (!ok) {
@@ -808,6 +834,7 @@ export function createSyncMethods(ctx: BrainContext) {
       if ((await ctx.text.stat(copy)) !== undefined) conflictCopies[copy] = original;
     }
 
+    await updateRemoved(stores.meta, forget);
     await writeSyncState(stores.meta, {
       ...(await readSyncState(stores.meta)),
       since: response.mutation,

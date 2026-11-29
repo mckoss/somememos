@@ -29,9 +29,8 @@
 //     it moves, renames or deletes is excluded): `rejected`, `excluded`;
 //   - anything else the table refuses: `rejected`, `invalid`.
 // - `write` ops: applied when `baseHash` is the note's current hash (null:
-//   no text) and the note is placed; the same text again is `duplicate`;
-//   otherwise `conflict` with the current hash and text (a note with no
-//   folder was deleted, so a write to it is an edit racing that delete). A write to an existing `source` note is `rejected`,
+//   no text); the same text again is `duplicate`; otherwise `conflict` with the
+//   current hash and text. A write to an existing `source` note is `rejected`,
 //   `source-immutable`; to an excluded note (or an alias or link of one),
 //   `rejected`, `excluded`, with no text or hash.
 // - `delete` ops: the same base check; deleting text that is already gone is
@@ -401,11 +400,7 @@ export class ModelSyncServer {
     const curHash = cur?.hash ?? null;
     if (op.op === 'write') {
       if (cur && cur.text === op.text) return { seq: op.seq, status: 'duplicate', hash: cur.hash };
-      // A note with no folder here was deleted by another replica (a copy only
-      // writes a note it holds placed, after its own names in the request): an
-      // edit racing a delete, refused as stale even when the delete took no
-      // text with it (after a reset), so the copy keeps its text as a conflict copy.
-      if (op.baseHash !== curHash || path === null) {
+      if (op.baseHash !== curHash) {
         failed.add(op.id);
         return { seq: op.seq, status: 'conflict', ...current };
       }
