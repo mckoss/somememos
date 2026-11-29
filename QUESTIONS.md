@@ -118,4 +118,5 @@ Collected while Mike was away overnight (from 2026-11-27). None of these blocked
     - It applies to names made or changed in the web app and by `somememos mv`. Existing names are never changed, and an imported note with spaces in its name keeps working.
     - **Open: notes that agents create by writing files.** An agent can write `memos/My Note.md` straight into a working folder. Should `somememos commit` refuse such a new file, or only warn? I will make it warn until you say.
     - `AGENTS`, `CLAUDE`, `GEMINI`, `SKILL` and `README` are allowed in capitals, because tools look for those names.
+    - **A side effect to know about:** with slug names, a link reads as the slug. If a note says `[[Compost Tea]]` and you then write that note, it is named `compost-tea` and the link shows as `[[compost-tea]]`. To keep prose reading naturally you would write `[[compost-tea|Compost Tea]]`. Say if you want links to show a note's first heading instead of its name; that is a larger change to how links are shown.
 
