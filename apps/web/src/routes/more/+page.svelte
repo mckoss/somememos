@@ -9,6 +9,8 @@
   import ImportPanel from '#lib/components/ImportPanel.svelte';
   import RolesEditor, { rolesToText, type RolesText } from '#lib/components/RolesEditor.svelte';
   import SyncPanel from '#lib/components/SyncPanel.svelte';
+  import TokenMaker from '#lib/components/TokenMaker.svelte';
+  import { auth, loadMe } from '#lib/ui/auth.svelte.ts';
   import { brain, changed, host } from '#lib/ui/brain.svelte.ts';
   import { errorMessage } from '#lib/ui/errors.ts';
   import { formatBytes, plural, relativeTime } from '#lib/ui/format.ts';
@@ -16,6 +18,13 @@
   import { syncState } from '#lib/ui/sync.svelte.ts';
   import { setTheme, theme, type ThemeChoice } from '#lib/ui/theme.svelte.ts';
   import { APP_VERSION } from '#lib/version.ts';
+
+  // Accounts mode: what the signed-in owner can do besides sync (clients, tokens).
+  $effect(() => {
+    void loadMe();
+  });
+  const accounts = $derived(auth.me?.mode === 'accounts');
+  const signedIn = $derived(accounts && auth.me?.signedIn === true && auth.me.via === 'session');
 
   let status = $state<engine.EngineStatus | null>(null);
   let statusError = $state<string | null>(null);
@@ -265,6 +274,9 @@
   <a href="#import">Import</a>
   <a href="#sync">Sync</a>
   {#if syncState.view?.connected}<a href="#blog">Blog</a>{/if}
+  {#if accounts}<a href={resolve('/clients')}>Clients</a>{/if}
+  {#if signedIn}<a href="#access">Give a machine access</a>{/if}
+  <a href={resolve('/changes')}>Change log</a>
   <a href="#roles">Folder roles</a>
   <a href="#storage">Storage</a>
   <a href="#log">Event log</a>
@@ -283,6 +295,13 @@
     <h2 id="sync-h">Sync</h2>
     <SyncPanel />
   </section>
+
+  {#if signedIn}
+    <section id="access" class="card" aria-labelledby="access-h">
+      <h2 id="access-h">Give a machine access</h2>
+      <TokenMaker />
+    </section>
+  {/if}
 
   {#if syncState.view?.connected}
     <section id="blog" class="card" aria-labelledby="blog-h">
