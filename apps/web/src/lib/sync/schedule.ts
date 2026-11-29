@@ -350,6 +350,8 @@ export function indicatorFor(state: {
   readonly conflicts: number;
   readonly pendingNotes: number;
   readonly pendingChanges: number;
+  /** Notes too large to sync, which stay on this device: worth a look, not an error. */
+  readonly tooLarge?: number;
 }): SyncIndicator {
   if (!state.connected) return 'off';
   if (state.running) return 'syncing';
@@ -358,5 +360,6 @@ export function indicatorFor(state: {
   // A server error that keeps coming back is worth a look; one or two is not.
   if (state.failures >= 3) return 'attention';
   if (state.pendingNotes + state.pendingChanges > 0 || state.failures > 0) return 'waiting';
+  if ((state.tooLarge ?? 0) > 0) return 'notice';
   return 'synced';
 }

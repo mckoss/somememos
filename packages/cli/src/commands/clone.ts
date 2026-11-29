@@ -120,8 +120,11 @@ Output: one summary line, then one line per conflict. With --json: {server,
 brainId, rounds, mutation, pushed: {ops, applied, duplicates, events,
 changes}, received: {names, notes, events, changes}, conflicts: [{id, path,
 status, reason, conflictId, conflictPath}], waiting: [{id, path}], config:
-"in-step"|"pushed"|"pulled", tooLarge: [{id, path}], renamed}.
-A note too large to sync (over 2 MB) stays in this copy, and sync names it.
+"in-step"|"pushed"|"pulled", tooLarge: [{id, path, bytes}], renamed}.
+A note too large to sync (over 2 MB) stays in this copy, and sync and status
+name it with its size. Other copies get its name but not its text: there,
+read says its text is not on that device, and saving or deleting it is
+refused.
 
 An offline copy made with somememos 0.6 or earlier (protocol 1) cannot sync
 after it is upgraded: sync says how to start a fresh copy.
@@ -143,13 +146,30 @@ export interface SyncRecord {
   waiting: engine.NoteName[];
   /** The shared config: unchanged, this copy's change sent, or the server's taken. */
   config: engine.ConfigStep;
-  /** Notes too large to sync: they stay in this copy only. */
-  tooLarge: engine.NoteName[];
+  /** Notes too large to sync, with their sizes in bytes: they stay in this copy only. */
+  tooLarge: (engine.NoteName & { bytes: number })[];
   /** True when the server's names reordered this copy's own (files were respelled). */
   renamed: boolean;
 }
 
 const SYNC_MAX_MB = coreSync.SYNC_LIMITS.maxNoteBytes / (1024 * 1024);
+
+/** A size in bytes as megabytes, one decimal ("2.4 MB"). */
+export function megabytes(bytes: number): string {
+  return `${(bytes / 1_000_000).toFixed(1)} MB`;
+}
+
+/** The warning for notes too large to sync, which stay in this copy (sync and status print it). */
+export function tooLargeLine(
+  notes: readonly { id: string; path: string | null; bytes: number }[],
+  display: (path: string) => string,
+): string {
+  const one = notes.length === 1;
+  const list = notes
+    .map((n) => `${n.path === null ? n.id : display(n.path)} (${megabytes(n.bytes)})`)
+    .join(', ');
+  return `${plural(notes.length, 'note')} too large to sync (over ${SYNC_MAX_MB} MB) ${one ? 'stays' : 'stay'} in this copy only: ${list}; other copies see ${one ? 'its' : 'their'} name${one ? '' : 's'} but not ${one ? 'its' : 'their'} text; split ${one ? 'it' : 'them'} to sync`;
+}
 
 /**
  * The shared config's side of sync for an offline copy (core's
@@ -324,7 +344,10 @@ export async function syncWithServer(
     conflicts: result.conflicts,
     waiting: await named(result.waiting),
     config: result.config ?? 'in-step',
-    tooLarge: await named(result.tooLarge),
+    tooLarge: (await named(result.tooLarge.map((t) => t.id))).map((n, i) => ({
+      ...n,
+      bytes: result.tooLarge[i]?.bytes ?? 0,
+    })),
     renamed: result.outcomes.some((o) => o.renamed),
   };
 }
@@ -504,10 +527,9 @@ export const syncCommand: Command = {
           );
         }
         if (record.tooLarge.length > 0) {
-          const one = record.tooLarge.length === 1;
           warn(
             ctx,
-            `${plural(record.tooLarge.length, 'note')} too large to sync (over ${SYNC_MAX_MB} MB) ${one ? 'stays' : 'stay'} in this copy only: ${record.tooLarge.map((n) => (n.path === null ? n.id : brain.displayPath(n.path))).join(', ')}; split ${one ? 'it' : 'them'} to sync`,
+            tooLargeLine(record.tooLarge, (p) => brain.displayPath(p)),
           );
         }
       }

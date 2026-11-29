@@ -14,7 +14,7 @@
   import { brain, changed, formerName, host, skipNextRead } from '#lib/ui/brain.svelte.ts';
   import { clearDraft, draftKey } from '#lib/ui/storage.ts';
   import { syncState } from '#lib/ui/sync.svelte.ts';
-  import { errorCode, errorMessage } from '#lib/ui/errors.ts';
+  import { errorCode, errorMessage, errorPath } from '#lib/ui/errors.ts';
   import { relativeTime } from '#lib/ui/format.ts';
   import { isPublished, setPublished } from '#lib/ui/frontmatter.ts';
   import { encodeNotePath, splitPath } from '#lib/ui/paths.ts';
@@ -39,6 +39,8 @@
   );
   let error = $state<string | null>(null);
   let missing = $state(false);
+  /** The note has a name here but its text is not on this device (`text-absent`): its path. */
+  let absent = $state<string | null>(null);
   let actionError = $state<string | null>(null);
   let actionInfo = $state<string | null>(null);
 
@@ -71,6 +73,7 @@
       shown = id - 1;
       note = null;
       missing = false;
+      absent = null;
       error = null;
       actionError = null;
       actionInfo = null;
@@ -91,6 +94,7 @@
         note = view;
         history = log;
         missing = false;
+        absent = null;
         error = null;
       } catch (e) {
         if (!current()) return;
@@ -108,7 +112,8 @@
         shown = id;
         note = null;
         missing = errorCode(e) === 'not-found';
-        error = missing ? null : errorMessage(e);
+        absent = errorCode(e) === 'text-absent' ? (errorPath(e) ?? p) : null;
+        error = missing || absent !== null ? null : errorMessage(e);
       }
     })();
   });
@@ -331,6 +336,24 @@
   <a class="button primary" href={resolve('/edit/[...path]', { path: encodeNotePath(path) })}>
     Write it
   </a>
+{:else if absent !== null}
+  <h1 class="page-title">{splitPath(absent).name.replace(/\.md$/i, '')}</h1>
+  <p class="page-intro"><code data-testid="note-path">{absent}</code></p>
+  <div class="notice" role="status" data-testid="note-absent">
+    <p>
+      <strong>This note’s text isn’t on this device.</strong> Its name came through sync, but its text
+      didn’t.
+    </p>
+    <p>
+      A note over 2 MB doesn’t sync: it stays on the device that has it. Open it there, or split it
+      into smaller notes so they sync. If it isn’t that large, its text hasn’t arrived yet; it comes
+      with the next sync.
+    </p>
+    <p>
+      It can’t be edited or deleted here, because this device has never had its text. Renaming or
+      moving it works, and the other device follows.
+    </p>
+  </div>
 {:else if error}
   <p class="notice error" role="alert">{error}</p>
 {:else if note}

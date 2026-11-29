@@ -2097,8 +2097,200 @@ export function describeEngineConformance(
         const big = `# Big\n\n${'pebble '.repeat(Math.ceil(SYNC_LIMITS.maxNoteBytes / 7) + 1)}\n`;
         const large = await b.engine.saveNote('memos/big.md', big);
         const result = await runSync(b.engine, (r) => server.handle(r));
-        expect(result.tooLarge).toEqual([large.id]);
+        const bytes = new TextEncoder().encode(big).length;
+        expect(result.tooLarge).toEqual([{ id: large.id, bytes }]);
         expect([...server.texts.keys()]).toEqual([small.id]);
+        // Status names it with its size; it is not counted as waiting to be pushed.
+        const status = await b.engine.syncStatus();
+        expect(status.tooLarge).toEqual([{ id: large.id, path: 'memos/big.md', bytes }]);
+        expect(status.pending.notes).toBe(0);
+      });
+
+      describe('a note whose text is not on this device', () => {
+        /** Generated filler over the sync limit (invented, no words of any note). */
+        const bigText = (word: string) =>
+          `# Big\n\n${word} ${'pebble '.repeat(Math.ceil(SYNC_LIMITS.maxNoteBytes / 7) + 1)}\n`;
+        /** Two replicas on one model server; `a` holds a note too large to sync. */
+        const twoWithBigNote = async () => {
+          const a = await brain(configWith(ROLES, 'phone'));
+          const b = await brain(configWith(ROLES, 'laptop'));
+          const server = new ModelSyncServer({ roles: ROLES, now: a.clock });
+          const send = (r: unknown) => server.handle(r);
+          for (const x of [a, b]) await x.engine.index();
+          await a.engine.saveNote('memos/small.md', '# Small\n\nmarigold\n');
+          const big = await a.engine.saveNote('memos/big.md', bigText('quartzite'));
+          if (big.status !== 'saved') throw new Error('not saved');
+          await runSync(a.engine, send);
+          await runSync(b.engine, send);
+          return { a, b, server, send, id: big.id };
+        };
+
+        it(
+          'is never read as empty, and is never saved, restored or deleted there',
+          { timeout },
+          async () => {
+            const { a, b, server, send, id } = await twoWithBigNote();
+            // The server holds the name and no text.
+            expect(server.table.path(id)).toBe('memos/big.md');
+            expect(server.texts.has(id)).toBe(false);
+            // Reading says so plainly, by path or by id.
+            await expect(code(b.engine.readNote('memos/big.md'))).resolves.toBe('text-absent');
+            await expect(code(b.engine.readNote(id))).resolves.toBe('text-absent');
+            const error = await b.engine.readNote('memos/big.md').catch((e: unknown) => e);
+            expect((error as EngineError).message).toMatch(/not on this device/);
+            expect((error as EngineError).message).toMatch(/over 2 MB/);
+            expect((error as EngineError).path).toBe('memos/big.md');
+            // No version of a text this copy never had: save, restore, delete.
+            for (const attempt of [
+              () => b.engine.saveNote('memos/big.md', '# Big\n\nmine\n'),
+              () => b.engine.saveNote('memos/big.md', '# Big\n\nmine\n', { baseHash: null }),
+              () => b.engine.saveNote(id, '# Big\n'),
+              () => b.engine.saveStored(id, '# Big\n'),
+              () => b.engine.deleteNote('memos/big.md'),
+            ]) {
+              await expect(code(attempt())).resolves.toBe('text-absent');
+            }
+            // Nothing the other copy tried reaches the server.
+            await runSync(b.engine, send);
+            expect(server.texts.has(id)).toBe(false);
+            expect(server.table.path(id)).toBe('memos/big.md');
+            const status = await b.engine.status();
+            expect(status.absent).toEqual([{ id, path: 'memos/big.md', file: false }]);
+            expect(status.missing).toEqual([]);
+            expect(status.uncommitted).toEqual([]);
+            // The outline marks it; search and the activation lists leave it out.
+            const tree = await b.engine.tree();
+            const memos = tree.root.entries?.find((e) => e.kind === 'folder') as TreeFolder;
+            expect(memos.entries?.find((e) => e.id === id)).toMatchObject({
+              kind: 'note',
+              path: 'memos/big.md',
+              absent: true,
+            });
+            expect(memos.entries?.find((e) => e.id !== id && e.kind === 'note')).not.toHaveProperty(
+              'absent',
+            );
+            expect((await b.engine.search('quartzite')).results).toEqual([]);
+            for (const mode of ['hot', 'trending', 'neglected', 'all'] as const) {
+              const listed = (await b.engine.list(mode)).results.map((r) => r.item);
+              expect(listed, mode).not.toContain(id);
+            }
+            // Events about it still arrived: an event is an event.
+            expect((await b.entries()).some((e) => e.item === id && e.kind === 'edit')).toBe(true);
+            // The owner is told, and has nothing else waiting.
+            const owner = await a.engine.syncStatus();
+            expect(owner.tooLarge.map((t) => [t.id, t.path])).toEqual([[id, 'memos/big.md']]);
+            expect(owner.pending.notes).toBe(0);
+            expect((await a.engine.status()).absent).toEqual([]);
+          },
+        );
+
+        it(
+          'can be renamed there by name, and arrives whole once it is small enough',
+          { timeout },
+          async () => {
+            const { a, b, send, id } = await twoWithBigNote();
+            const moved = await b.engine.move('memos/big.md', 'memos/boulder.md');
+            expect(moved.to).toBe('memos/boulder.md');
+            await expect(code(b.engine.readNote('memos/boulder.md'))).resolves.toBe('text-absent');
+            await runSync(b.engine, send);
+            await runSync(a.engine, send);
+            // The owner follows the rename and keeps its text.
+            const mine = await a.engine.readNote('memos/boulder.md', { record: false });
+            expect(mine.id).toBe(id);
+            expect(mine.text).toContain('quartzite');
+            // Split down to size, it syncs, and the other copy reads it.
+            await a.engine.saveNote('memos/boulder.md', '# Boulder\n\nquartzite, now short\n');
+            const result = await runSync(a.engine, send);
+            expect(result.tooLarge).toEqual([]);
+            await runSync(b.engine, send);
+            expect((await b.engine.readNote('memos/boulder.md', { record: false })).text).toBe(
+              '# Boulder\n\nquartzite, now short\n',
+            );
+            expect((await b.engine.status()).absent).toEqual([]);
+            expect((await b.engine.search('quartzite')).results.map((r) => r.item)).toEqual([id]);
+          },
+        );
+
+        it('is the same when a sync stopped between a name and its text', { timeout }, async () => {
+          const a = await brain(configWith(ROLES, 'phone'));
+          const b = await brain(configWith(ROLES, 'laptop'));
+          const server = new ModelSyncServer({ roles: ROLES, now: a.clock });
+          const send = (r: unknown) => server.handle(r);
+          for (const x of [a, b]) await x.engine.index();
+          const saved = await a.engine.saveNote('memos/fern.md', '# Fern\n\nfronds\n');
+          if (saved.status !== 'saved') throw new Error('not saved');
+          // Rounds of one op each, stopped before the round that sends the text.
+          for (;;) {
+            const prepared = await a.engine.prepareSync({ maxOps: 1 });
+            if (prepared.request.ops.some((op) => op.op === 'write')) break;
+            await a.engine.applySync(prepared, await server.handle(prepared.request));
+          }
+          expect(server.table.path(saved.id)).toBe('memos/fern.md');
+          await runSync(b.engine, send);
+          await expect(code(b.engine.readNote('memos/fern.md'))).resolves.toBe('text-absent');
+          await expect(code(b.engine.saveNote('memos/fern.md', '# Fern\n'))).resolves.toBe(
+            'text-absent',
+          );
+          expect((await b.engine.status()).absent.map((x) => x.id)).toEqual([saved.id]);
+          // The copy that made it is missing nothing.
+          expect((await a.engine.status()).absent).toEqual([]);
+          await runSync(a.engine, send);
+          await runSync(b.engine, send);
+          expect((await b.engine.readNote('memos/fern.md', { record: false })).text).toBe(
+            '# Fern\n\nfronds\n',
+          );
+          expect((await b.engine.status()).absent).toEqual([]);
+        });
+
+        it(
+          'a working folder never takes a file at its path for its text, and keeps it as a conflict copy',
+          { timeout },
+          async () => {
+            const { a, b, server, send, id } = await twoWithBigNote();
+            const files = b.files;
+            if (!files) return;
+            // Not missing: it never had a file here, so new files are still picked up.
+            await files.write('memos/new.md', '# New\n', { mtime: b.tick() });
+            const index = await b.engine.index();
+            expect(index.missing).toEqual([]);
+            expect(index.adopted.map((x) => x.path)).toEqual(['memos/new.md']);
+            // A file made at its path is not its text.
+            await files.write('memos/big.md', '# Big\n\nwritten here\n', { mtime: b.tick() });
+            await b.engine.index();
+            await expect(code(b.engine.readNote('memos/big.md'))).resolves.toBe('text-absent');
+            const status = await b.engine.status();
+            expect(status.absent).toEqual([{ id, path: 'memos/big.md', file: true }]);
+            expect(status.uncommitted.map((n) => n.path)).toEqual(['memos/new.md']);
+            const committed = await b.engine.commit({ message: 'update all' });
+            expect(committed.refused).toEqual([{ id, path: 'memos/big.md' }]);
+            expect(committed.change?.notes).not.toContain(id);
+            await expect(code(b.engine.commit({ paths: ['memos/big.md'] }))).resolves.toBe(
+              'text-absent',
+            );
+            const prepared = await b.engine.prepareSync();
+            expect(prepared.request.ops.some((op) => op.op !== 'name' && op.id === id)).toBe(false);
+            await runSync(b.engine, send);
+            expect(server.texts.has(id)).toBe(false);
+            // The owner splits it: the text arrives, and the file made here is kept beside it.
+            await a.engine.saveNote('memos/big.md', '# Big\n\nquartzite, short now\n');
+            await runSync(a.engine, send);
+            await runSync(b.engine, send);
+            expect(await files.read('memos/big.md')).toBe('# Big\n\nquartzite, short now\n');
+            const tree = await b.engine.tree();
+            const copies = (tree.root.entries ?? [])
+              .flatMap((e) => (e.kind === 'folder' ? (e.entries ?? []) : []))
+              .filter((e) => e.kind === 'note' && /^big\.conflict-laptop-/.test(e.name));
+            expect(copies).toHaveLength(1);
+            const copy = copies[0] as { path: string };
+            expect(await files.read(copy.path)).toBe('# Big\n\nwritten here\n');
+            expect((await b.engine.status()).absent).toEqual([]);
+            // The copy is an ordinary note, pushed like any other.
+            await runSync(a.engine, send);
+            expect((await a.engine.readNote(copy.path, { record: false })).text).toBe(
+              '# Big\n\nwritten here\n',
+            );
+          },
+        );
       });
 
       it(

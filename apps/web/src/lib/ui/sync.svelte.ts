@@ -90,6 +90,7 @@ export const INDICATOR_LABEL: Record<SyncView['indicator'], string> = {
   synced: 'Synced',
   syncing: 'Syncing…',
   waiting: 'Changes waiting',
+  notice: 'Too large to sync',
   offline: 'Offline',
   attention: 'Needs attention',
 };

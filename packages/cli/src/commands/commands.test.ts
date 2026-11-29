@@ -453,6 +453,7 @@ describe('commit', () => {
       'committed',
       'created',
       'index',
+      'refused',
       'remaining',
     ]);
     expect(Object.keys(record.change).sort()).toEqual(
@@ -486,6 +487,7 @@ describe('status', () => {
     const record = await json<Record<string, unknown>>(['status']);
     expect(Object.keys(record).sort()).toEqual(
       [
+        'absent',
         'activity',
         'changes',
         'clientId',

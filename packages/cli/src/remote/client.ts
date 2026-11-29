@@ -23,6 +23,7 @@ const ENGINE_CODES: ReadonlySet<string> = new Set<engine.EngineErrorCode>([
   'cycle',
   'not-empty',
   'unknown-file',
+  'text-absent',
 ]);
 
 /** A failure talking to the server: unreachable, refused, or an error it answered with. */

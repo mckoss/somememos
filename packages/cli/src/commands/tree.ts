@@ -37,13 +37,15 @@ ${GLOBAL_OPTIONS_HELP}
 Output: one line per entry, indented two spaces per level, folders first,
 then notes and second names by name:
   <folder>/  <role>  <N> notes [(<M> here)]
-  <note>.md  [<role>]  <title>
+  <note>.md  [<role>]  <title>  [(text not on this device)]
   <name>.md -> <path of its note>  (second name)
-(here: notes directly inside, when some are deeper). A note's role is shown
+(here: notes directly inside, when some are deeper; "text not on this
+device": its name came through sync but its text did not, as for a note
+over 2 MB, which stays on the device that has it). A note's role is shown
 only when it differs from its folder's; its title only when it differs from
 its file name other than by case. With --json: {namesRevision, root}, where
 a folder is {kind: "folder", id, name, path, role, notes, total, folders,
-entries}, a note {kind: "note", id, name, path, role, title} and a second
+entries}, a note {kind: "note", id, name, path, role, title, absent?} and a second
 name {kind: "link", id, name, path, target, targetPath, broken, title, role};
 entries is null below the depth limit; --folders leaves notes and second
 names out of it too.
@@ -117,6 +119,7 @@ export function formatTree(view: engine.TreeView): string[] {
         ) {
           parts.push(e.title.replace(/\s+/g, ' '));
         }
+        if (e.absent) parts.push('(text not on this device)');
         lines.push(parts.join('  '));
       } else {
         lines.push(

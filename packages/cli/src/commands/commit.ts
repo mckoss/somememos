@@ -42,6 +42,12 @@ missing at the same time (it may have been renamed with another tool): then
 both are only reported, and naming the new file here commits it as a new
 note. Renames go through 'somememos mv'; deletes through 'somememos rm'.
 
+A file at the path of a note whose text never reached this copy (its name
+came through sync; a note over 2 MB stays on the device that has it) is
+never committed: this copy never had the text it would replace. Commit warns
+and leaves the file alone, and naming only such a file fails. When the
+note's text arrives, the file is kept beside it as a conflict copy.
+
 Names of notes and folders are lower-case words joined by hyphens
 (sweet-basil.md). A new note or folder with another kind of name is still
 committed, with a warning that says the name 'somememos mv' would accept.
@@ -65,7 +71,8 @@ ${GLOBAL_OPTIONS_HELP}
 
 Output: the change and its notes, one per line. With --json: {committed,
 change: {id, time, client, message, op, notes, conflictOf, paths} | null,
-remaining: [{id, path}], created: [{id, path}], index}. notes are permanent
+remaining: [{id, path}], created: [{id, path}], refused: [{id, path}],
+index}. notes are permanent
 note ids; paths are their paths now.
 In remote mode: {committed, saved: [{path, hash, created, change}],
 unchanged, conflicts: [{path, serverCopy, instruction}], failed: [{path,
@@ -208,6 +215,12 @@ export const commitCommand: Command = {
         const { missing, unknown } = result.index;
         for (const line of unmatchedLines(missing, unknown, brain.displayPath)) {
           printError(ctx, line);
+        }
+        for (const n of result.refused) {
+          warn(
+            ctx,
+            `not committed: ${n.path === null ? n.id : brain.displayPath(n.path)} is a note whose text is not on this device (its name came through sync); this device never had the text your file would replace. The file stays as it is, and becomes a conflict copy when the note's text arrives; move it to another name to keep it as a note of its own`,
+          );
         }
       }
       let change: CommitRecord['change'] = null;

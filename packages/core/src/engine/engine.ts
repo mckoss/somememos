@@ -81,6 +81,7 @@ import {
   type MoveOptions,
   type MoveResult,
   type NameEntryView,
+  type NoteAbsence,
   type NoteName,
   type NoteTitle,
   type NoteView,
@@ -495,6 +496,11 @@ export function createEngine(options: EngineOptions): Engine {
     }
     const role = ctx.roleOf(path);
     const currentStored = createRecords.length > 0 ? undefined : await ctx.loadStored(id);
+    // A note whose text never reached this device is never saved over here:
+    // that would make a version of a text this device has not seen.
+    if (currentStored === undefined && createRecords.length === 0 && (await ctx.isAbsent(id))) {
+      throw ctx.absentError(path, 'save');
+    }
     const currentHash = currentStored === undefined ? null : await contentHash(currentStored);
     let stored: string;
     let dangling: NameRecord[] = [];
@@ -660,6 +666,7 @@ export function createEngine(options: EngineOptions): Engine {
         const role = ctx.roleOf(found.notePath);
         const stored = await ctx.loadStored(found.id);
         if (stored === undefined) {
+          if (await ctx.isAbsent(found.id)) throw ctx.absentError(found.notePath, 'read');
           throw new EngineError('not-found', `no text for ${found.path}`, found.path);
         }
         const hash = await contentHash(stored);
@@ -858,6 +865,8 @@ export function createEngine(options: EngineOptions): Engine {
         }
         if (found.notePath === null) throw new EngineError('not-found', `no note at ${ref}`, ref);
         ctx.roleOf(found.notePath);
+        // Its only text is on another device, which would lose it unseen.
+        if (await ctx.isAbsent(found.id)) throw ctx.absentError(found.notePath, 'delete');
         const current = table.get(found.id);
         await ctx.removeText(found.id);
         await ctx.appendNames(
@@ -984,12 +993,14 @@ export function createEngine(options: EngineOptions): Engine {
           start = entry.id;
         }
         const notes = new Map((await stores.notes.listNotes()).map((n) => [n.id, n]));
+        const absent = new Set((await ctx.findAbsent()).keys());
         const root = buildTree(
           {
             view: table,
             notes,
             config: ctx.config.roles,
             isExcluded: (id) => ctx.isExcludedObject(table, id),
+            absent,
           },
           start,
           depth,
@@ -1191,11 +1202,24 @@ export function createEngine(options: EngineOptions): Engine {
             .map((id) => noteName(table, id))
             .sort(byPath);
           const created = index.adopted.map((a) => noteName(table, a.id)).sort(byPath);
+          // Files over notes whose text never reached this device: never committed.
+          const refused: NoteName[] = [];
+          for (const id of await ctx.absentRecorded()) {
+            const path = table.path(id);
+            if (path === null || (await ctx.strayFile(id)) === undefined) continue;
+            if (filters.length > 0 && !filters.some((f) => pathCovers(f, path))) continue;
+            refused.push(noteName(table, id));
+          }
+          refused.sort(byPath);
           if (selected.length === 0) {
-            return { committed: false, change: null, remaining, created, index };
+            const only = refused[0];
+            if (only && filters.length > 0 && created.length === 0) {
+              throw ctx.absentError(only.path as string, 'save');
+            }
+            return { committed: false, change: null, remaining, created, refused, index };
           }
           const change = await ctx.recordChange(selected, opts.message);
-          return { committed: true, change, remaining, created, index };
+          return { committed: true, change, remaining, created, refused, index };
         }),
       ),
 
@@ -1253,14 +1277,25 @@ export function createEngine(options: EngineOptions): Engine {
           .sort(byPath);
         let unknown: string[] = [];
         let missing: { id: NoteId; path: string }[] = [];
+        let absentFound: Map<NoteId, string>;
         if (ctx.working) {
           const scan = await ctx.working.scan();
           unknown = scan.unknown.filter((p) => {
             const role = ctx.roleAt(p);
             return role !== null && role !== 'excluded';
           });
-          missing = scan.missing.filter((m) => ctx.roleAt(m.path) !== 'excluded');
+          absentFound = await ctx.findAbsent(scan.missing);
+          missing = scan.missing.filter(
+            (m) => ctx.roleAt(m.path) !== 'excluded' && !absentFound.has(m.id),
+          );
+        } else {
+          absentFound = await ctx.findAbsent();
         }
+        const absent: NoteAbsence[] = [];
+        for (const [id, path] of absentFound) {
+          absent.push({ id, path, file: (await ctx.strayFile(id)) !== undefined });
+        }
+        absent.sort(byPath);
         const pending = (await stores.events.names()).filter((e) => e.state === 'pending').length;
         const events = await stores.events.countByKind();
         const activity = { read: events.read, edit: events.edit, mention: events.mention };
@@ -1275,6 +1310,7 @@ export function createEngine(options: EngineOptions): Engine {
           uncommitted,
           unknown,
           missing,
+          absent,
           names: {
             revision: head,
             working: ctx.working ? await ctx.working.revision() : null,

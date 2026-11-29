@@ -80,7 +80,7 @@ What has not been done or tested:
 - **Only Chromium has been tested.** Safari 16.4+ and Firefox 114+ should work but are untested.
 - **There is no release download** of the CLI; install from a clone or build the one-file bundle.
 - **Single user only:** access is a token set in the server's environment. No accounts, no sign-in.
-- **A note over 2 MB** stays on the device that has it; other copies see its name with no text.
+- **A note over 2 MB does not sync:** it stays on the device that has it, which says so (`somememos status` and `sync`, the web app's sync details). Other devices get its name only: they say its text is not on that device and refuse to edit or delete it there.
 - **Not built yet:** an MCP server, a packaged agent skill, a screen for blog settings, images on blog pages, redirects from a renamed post's old address.
 - The weight of a read is unmeasured, because imported history contains no reads.
 

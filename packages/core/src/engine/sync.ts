@@ -84,6 +84,7 @@ import {
   type SyncConflict,
   type SyncOutcome,
   type SyncStatus,
+  type TooLargeNote,
 } from './types.js';
 
 /** The message of the change record that keeps a conflict copy; `conflictOf` names the original. */
@@ -360,10 +361,26 @@ export function createSyncMethods(ctx: BrainContext) {
     return out;
   };
 
+  /** The size of a note's stored form when it is over the sync limit; null otherwise. */
+  const oversize = async (id: NoteId): Promise<number | null> => {
+    const entry = await ctx.text.stat(id);
+    // Rendered and stored forms differ only in how links are spelled.
+    if (entry !== undefined && entry.size <= SYNC_LIMITS.maxNoteBytes / 2) return null;
+    const text = await ctx.loadStored(id, false);
+    if (text === undefined) return null;
+    const size = utf8Length(text);
+    return size > SYNC_LIMITS.maxNoteBytes ? size : null;
+  };
+
   const syncStatus = async (): Promise<SyncStatus> => {
     const state = await readSyncState(stores.meta);
     const { deletes, writes } = await textChanges(state);
     const { table } = await ctx.names();
+    const tooLarge: (TooLargeNote & { path: string })[] = [];
+    for (const w of writes) {
+      const bytes = await oversize(w.id);
+      if (bytes !== null) tooLarge.push({ id: w.id, path: w.path, bytes });
+    }
     let events = 0;
     for (const e of await stores.events.readAfter(state.pushedEventSeq)) {
       if (e.kind !== 'name' && !ctx.isExcludedObject(table, e.item)) events++;
@@ -376,10 +393,11 @@ export function createSyncMethods(ctx: BrainContext) {
       lastSyncAt: state.lastSyncAt,
       pending: {
         names: (await pendingNames()).length,
-        notes: deletes.length + writes.length,
+        notes: deletes.length + writes.length - tooLarge.length,
         events,
         changes: (await changesAfter(state.pushedChangeSeq)).length,
       },
+      tooLarge,
     };
   };
 
@@ -425,7 +443,7 @@ export function createSyncMethods(ctx: BrainContext) {
 
     const ops: SyncOp[] = [];
     const plan: PreparedSync['ops'][number][] = [];
-    const tooLarge: NoteId[] = [];
+    const tooLarge: TooLargeNote[] = [];
     let more = false;
     let seq = 0;
     const full = () => {
@@ -478,7 +496,7 @@ export function createSyncMethods(ctx: BrainContext) {
       if (text === undefined) continue;
       const size = utf8Length(text);
       if (size > SYNC_LIMITS.maxNoteBytes) {
-        tooLarge.push(w.id);
+        tooLarge.push({ id: w.id, bytes: size });
         continue;
       }
       if (bytes > 0 && bytes + size > limits.maxEditBytes) {
@@ -718,6 +736,12 @@ export function createSyncMethods(ctx: BrainContext) {
         } else if (mine === base) {
           if ((await contentHash(note.text)) !== note.hash) {
             throw new EngineError('invalid-argument', 'a note from sync does not match its hash');
+          }
+          // A file made here over a note whose text had not arrived was never
+          // its text: it is kept beside it, as a conflict copy.
+          const stray = await ctx.strayFile(note.id);
+          if (stray !== undefined && (await contentHash(stray)) !== note.hash) {
+            await keepCopy(note.id, stray);
           }
           await writeRemote(note.id, note.text, note.hash);
           bases[note.id] = note.hash;
@@ -966,8 +990,8 @@ export interface RunSyncResult {
   readonly conflicts: SyncConflict[];
   readonly waiting: NoteId[];
   readonly outcomes: SyncOutcome[];
-  /** Notes too large to sync (`sync.SYNC_LIMITS.maxNoteBytes`): they stay on this copy only. */
-  readonly tooLarge: NoteId[];
+  /** Notes too large to sync (`sync.SYNC_LIMITS.maxNoteBytes`), with their sizes: they stay on this copy only. */
+  readonly tooLarge: TooLargeNote[];
   /** What the shared-config step did; null when the sync ran without one. */
   readonly config: ConfigStep | null;
 }
@@ -997,12 +1021,12 @@ export async function runSync(
   const current = typeof engine === 'function' ? engine : () => engine;
   let step: ConfigStep | null = config ? await syncSharedConfig(config) : null;
   const outcomes: SyncOutcome[] = [];
-  const tooLarge = new Set<string>();
+  const tooLarge = new Map<NoteId, number>();
   let adopted = 0;
   let round = 0;
   while (round < maxRounds) {
     const prepared = await current().prepareSync(prepare);
-    for (const p of prepared.tooLarge) tooLarge.add(p);
+    for (const p of prepared.tooLarge) tooLarge.set(p.id, p.bytes);
     let response: SyncResponse;
     try {
       response = await send(prepared.request);
@@ -1025,7 +1049,9 @@ export async function runSync(
         conflicts: outcomes.flatMap((o) => o.conflicts),
         waiting: outcome.waiting,
         outcomes,
-        tooLarge: [...tooLarge].sort(),
+        tooLarge: [...tooLarge]
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([id, bytes]) => ({ id, bytes })),
         config: step,
       };
     }

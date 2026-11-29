@@ -161,6 +161,7 @@ It never sends scores or the index: each copy computes its own from the same eve
 - **The access token.** It stays on the device that holds it.
 - **Unsaved drafts** in the web app's editor.
 - **Blog settings**, which live only on the server.
+- **The text of a note over 2 MB.** It stays on the device that has it, which lists it (CLI `status` and `sync`, the web app's sync details). Its name syncs, so other devices know the note is there, but they never show it as empty: reading it says its text is not on this device, and saving or deleting it there is refused, since that device never had the text it would replace. Search and the Hot, Trending and Neglected lists on those devices leave it out. Split it into smaller notes to sync it.
 
 A note changed on two devices at once is a conflict. Nothing is overwritten: the server's version keeps the name, and the other version is kept beside it as `name.conflict-<client>-<date>.md` until someone merges it. The table above lists the other cases.
 
