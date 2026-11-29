@@ -117,6 +117,11 @@ export interface CloneRemote {
   readonly server: string;
   readonly brainId: string;
   readonly tokenFile: string | null;
+  /**
+   * On a server with sign-in: the account this copy belongs to, pinned at its
+   * first sync. A token of another account never syncs it.
+   */
+  readonly account?: { readonly id: string; readonly email: string } | null;
 }
 
 /** What `.somememos/config.json` in `dir` is: a local brain, a remote working folder, or absent. */
@@ -266,16 +271,25 @@ export function readCloneRemote(brainRoot: string): CloneRemote | null {
     !BRAIN_ID.test(value.brainId) ||
     (value.tokenFile !== undefined &&
       value.tokenFile !== null &&
-      (typeof value.tokenFile !== 'string' || !isAbsolute(value.tokenFile)))
+      (typeof value.tokenFile !== 'string' || !isAbsolute(value.tokenFile))) ||
+    (value.account !== undefined &&
+      value.account !== null &&
+      (!isObject(value.account) ||
+        typeof value.account.id !== 'string' ||
+        typeof value.account.email !== 'string'))
   ) {
     throw new CommandError(
-      `${path} must be {"server": "<url>", "brainId": "<id>", "tokenFile"?: "<absolute path>"}`,
+      `${path} must be {"server": "<url>", "brainId": "<id>", "tokenFile"?: "<absolute path>", "account"?: {"id", "email"}}`,
     );
   }
+  const account = isObject(value.account)
+    ? { id: value.account.id as string, email: value.account.email as string }
+    : null;
   return {
     server: normalizeServerUrl(value.server),
     brainId: value.brainId,
     tokenFile: typeof value.tokenFile === 'string' ? value.tokenFile : null,
+    ...(account ? { account } : {}),
   };
 }
 
@@ -285,6 +299,7 @@ export function writeCloneRemote(brainRoot: string, remote: CloneRemote): string
     server: remote.server,
     brainId: remote.brainId,
     ...(remote.tokenFile ? { tokenFile: remote.tokenFile } : {}),
+    ...(remote.account ? { account: { id: remote.account.id, email: remote.account.email } } : {}),
   });
   return path;
 }

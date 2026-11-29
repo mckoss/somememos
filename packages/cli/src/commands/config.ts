@@ -26,7 +26,7 @@ import { openClient } from '../remote/auth.js';
 import { readCloneRemote, type CloneRemote } from '../remote/config.js';
 import { createRemoteEngine, type RemoteEngine } from '../remote/engine.js';
 import type { Brain } from '../brain/index.js';
-import { cloneConfigSync, configConflictError } from './clone.js';
+import { checkCloneAccount, cloneConfigSync, configConflictError } from './clone.js';
 import type { Command } from './types.js';
 
 const usage = `Usage: somememos config [pull | push]
@@ -206,6 +206,8 @@ export const configCommand: Command = {
         );
       }
       const server = serverOf(ctx, brain, remote);
+      // Never pull from or push to another account's brain.
+      await checkCloneAccount(brain, remote, server.client);
       const shared = cloneConfigSync(brain, server);
       const view = await server.getConfig();
       let step: engine.ConfigStep;

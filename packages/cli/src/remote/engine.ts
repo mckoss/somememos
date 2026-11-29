@@ -17,6 +17,7 @@
 
 import { type engine, storage, sync as coreSync, type sync } from '@somememos/core';
 import { CommandError } from '../brain/output.js';
+import type { AttributedChange, ClientRef } from './attribution.js';
 import { type RemoteClient, RemoteError, SYNC_TIMEOUT_MS, encodeNotePath } from './client.js';
 
 type Engine = engine.Engine;
@@ -43,6 +44,8 @@ export interface RemoteNoteVersion {
   readonly time: number;
   readonly client: string;
   readonly message: string;
+  /** Accounts mode: the authenticated client that made it (null: before accounts mode, or the server). */
+  readonly by?: ClientRef | null;
 }
 
 /** A change of the note's name (`NoteNameChange`): a rename or move is a name change, never a version. */
@@ -52,6 +55,7 @@ export interface RemoteNameChange {
   readonly path: string | null;
   readonly time: number;
   readonly client: string;
+  readonly by?: ClientRef | null;
 }
 
 export interface RemoteNoteHistory {
@@ -74,7 +78,12 @@ export interface RemoteEngine extends Engine {
   forgetBrainInfo(): void;
   /** `GET …/names?since=`: the name entries the server accepted after `since`. */
   namesSince(since: number): Promise<sync.NamesResponse>;
-  history(id: string, limit?: number): Promise<RemoteNoteHistory>;
+  /** A note's versions; `client` (a `c_…` id, accounts mode) keeps only that client's. */
+  history(id: string, limit?: number, client?: string): Promise<RemoteNoteHistory>;
+  /** The change log with `by` on each change (accounts mode); `client` (a `c_…` id) keeps only that client's. */
+  changeLog(
+    options: engine.LogOptions & { readonly client?: string },
+  ): Promise<{ changes: AttributedChange[] }>;
   restore(
     id: string,
     commit: string,
@@ -226,20 +235,20 @@ export function createRemoteEngine(client: RemoteClient): RemoteEngine {
         'the local-mode commit',
         'somememos commit sends the working folder’s edited files instead',
       ),
-    log: async (options = {}) =>
-      (
-        await client.brain<{ changes: engine.ChangeView[] }>('GET', 'log', {
-          query: {
-            note: options.note,
-            op: options.op,
-            q: options.query,
-            since: options.since,
-            until: options.until,
-            limit: options.limit,
-            all: options.all,
-          },
-        })
-      ).changes,
+    log: async (options = {}) => (await remote.changeLog(options)).changes,
+    changeLog: (options) =>
+      client.brain<{ changes: AttributedChange[] }>('GET', 'log', {
+        query: {
+          note: options.note,
+          op: options.op,
+          q: options.query,
+          since: options.since,
+          until: options.until,
+          limit: options.limit,
+          all: options.all,
+          client: options.client,
+        },
+      }),
     status: () => client.brain('GET', 'status'),
     noteTitles: async () =>
       (await client.brain<{ notes: engine.NoteTitle[] }>('GET', 'titles')).notes,
@@ -271,7 +280,8 @@ export function createRemoteEngine(client: RemoteClient): RemoteEngine {
       }
       return parsed.value;
     },
-    history: (id, limit) => client.brain('GET', note(id, '/history'), { query: { limit } }),
+    history: (id, limit, only) =>
+      client.brain('GET', note(id, '/history'), { query: { limit, client: only } }),
     restore: (id, commit, options = {}) =>
       client.brain('POST', note(id, '/restore'), {
         body: {

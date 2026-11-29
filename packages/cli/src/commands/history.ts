@@ -17,6 +17,7 @@ import {
 import type { Brain, RemoteSession, Session } from '../brain/index.js';
 import type { Context } from '../context.js';
 import { EXIT_OK, UsageError } from '../context.js';
+import { AUTH_CLIENT_ID, clientLabel, madeBy } from '../remote/attribution.js';
 import { checkTokenExpiry, openClient } from '../remote/auth.js';
 import { RemoteError } from '../remote/client.js';
 import { type CloneRemote, readCloneRemote } from '../remote/config.js';
@@ -29,7 +30,7 @@ import { formatLocalTime } from './log.js';
 import { oneLineText, parseLimit, resolveNotePath } from './shared.js';
 import type { Command } from './types.js';
 
-const historyUsage = `Usage: somememos history <path or note id> [--limit N]
+const historyUsage = `Usage: somememos history <path or note id> [--limit N] [--client <name or id>]
 
 List a note's versions on the server, newest first: when, which commit,
 which client, and the change's message. A note keeps its id for life, so its
@@ -41,14 +42,20 @@ working folder (see 'somememos help setup') or in an offline copy made with
 
 Options:
   -n, --limit <N>  At most N versions (default 50)
+  --client <name or id>  Only versions made by this client: its name on the
+                   Clients page (any case), its client id (c_…), or a copy id
 
 ${GLOBAL_OPTIONS_HELP}
 
 Output: one line per version:
   <YYYY-MM-DD HH:MM>  <commit>  <client>  <message>
 with "(deleted)" on a version that deleted it, and "[<path>]" when the note
-had another path at that version. Times are local. With --json: {id, path,
-versions: [{path, mutation, commit, hash, time, client, message}]}.
+had another path at that version. Times are local. <client> is the client's
+name on a server with sign-in (the client that made the change, as the
+Clients page names it now), else the copy id. With --json: {id, path,
+versions: [{path, mutation, commit, hash, time, client, message, by?}],
+names}; by is {id, name} on a server with sign-in (null for versions from
+before it).
 
 Examples:
   somememos history memos/compost-tea.md
@@ -127,7 +134,7 @@ async function online<T>(what: string, fn: () => Promise<T>): Promise<T> {
 }
 
 export function formatVersion(session: Session, path: string, v: RemoteNoteVersion): string {
-  const parts = [formatLocalTime(v.time), v.commit.slice(0, 12), v.client];
+  const parts = [formatLocalTime(v.time), v.commit.slice(0, 12), clientLabel(v)];
   let message = oneLineText(v.message.split('\n')[0] ?? '', 100) || '(no message)';
   if (v.hash === null) message += ' (deleted)';
   if (v.path !== null && v.path !== path) message += ` [${session.displayPath(v.path)}]`;
@@ -142,7 +149,7 @@ export const historyCommand: Command = {
   async run(args, ctx) {
     const { values, positionals, globals } = parseCommandArgs(
       args,
-      { limit: { type: 'string', short: 'n' } },
+      { limit: { type: 'string', short: 'n' }, client: { type: 'string' } },
       { allowPositionals: true },
     );
     if (globals.help) {
@@ -155,11 +162,30 @@ export const historyCommand: Command = {
     return withSession(ctx, brainOptions(globals), async (session) => {
       const server = needsServer(ctx, session, 'history');
       const ref = await noteRef(server, session, positionals[0] as string);
-      const history = await online('history', () => server.engine.history(ref.id, limit));
+      const only = values.client?.trim() || undefined;
+      if (values.client !== undefined && only === undefined) {
+        throw new UsageError('--client needs a client name or id');
+      }
+      const serverSide = only !== undefined && AUTH_CLIENT_ID.test(only);
+      let history = await online('history', () =>
+        server.engine.history(
+          ref.id,
+          only === undefined || serverSide ? limit : 1000,
+          serverSide ? only : undefined,
+        ),
+      );
+      if (only !== undefined && !serverSide) {
+        history = {
+          ...history,
+          versions: history.versions.filter((v) => madeBy(v, only)).slice(0, limit),
+          ...(history.names ? { names: history.names.filter((n) => madeBy(n, only)) } : {}),
+        };
+      }
       const path = ref.path ?? history.path ?? ref.id;
       emit(ctx, globals.json, history, (h) =>
         h.versions.map((v) => formatVersion(session, path, v)),
       );
+      await server.expiry?.();
       return EXIT_OK;
     });
   },
