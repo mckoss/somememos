@@ -212,8 +212,27 @@ describePg(
         const rj = await cli(work, [...args, '--json']);
         expect(JSON.parse(rj.stdout), `${args.join(' ')} --json`).toEqual(JSON.parse(lj.stdout));
       }
+      // The outline: the same text, and the same JSON but for the names
+      // revision (the local revision here, the server's mutation number there).
+      for (const args of [['tree'], ['tree', 'memos', '--depth', '1'], ['tree', '--folders']]) {
+        const l = await ok(local, args);
+        const r = await ok(work, args);
+        expect(r.stdout, args.join(' ')).toBe(l.stdout);
+        expect(l.stdout).toContain('memos/  memo  ');
+        const lj = await json<{ namesRevision: number; root: unknown }>(local, args);
+        const rj = await json<{ namesRevision: number; root: unknown }>(work, args);
+        expect(rj.root, `${args.join(' ')} --json`).toEqual(lj.root);
+      }
+      expect(JSON.stringify(await json(work, ['tree']))).not.toContain(EXCLUDED_FOLDER);
       // Same usage errors and exit codes.
-      for (const args of [['search'], ['hot', 'words'], ['log', '--limit', 'x']]) {
+      for (const args of [
+        ['search'],
+        ['hot', 'words'],
+        ['log', '--limit', 'x'],
+        ['tree', '--depth', 'x'],
+        ['tree', `${EXCLUDED_FOLDER}`],
+        ['tree', 'memos/no-such-folder'],
+      ]) {
         expect((await cli(work, args)).code).toBe((await cli(local, args)).code);
       }
 

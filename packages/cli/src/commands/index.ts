@@ -16,6 +16,7 @@ import { logCommand } from './log.js';
 import { readCommand } from './read.js';
 import { searchCommand } from './search.js';
 import { statusCommand } from './status.js';
+import { treeCommand } from './tree.js';
 import type { Command } from './types.js';
 
 export type { Command } from './types.js';
@@ -33,6 +34,7 @@ export const commands: readonly Command[] = [
   hotCommand,
   trendingCommand,
   neglectedCommand,
+  treeCommand,
   readCommand,
   commitCommand,
   rmCommand,

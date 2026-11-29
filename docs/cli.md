@@ -293,6 +293,7 @@ Run `somememos help <command>` (or `somememos <command> --help`) for the full he
 | `hot` | Notes ranked by recent activity (the week half-life). |
 | `trending` | Notes whose activity is rising, as a pace against their usual rate. |
 | `neglected` | Notes that were important over a year and have gone quiet. |
+| `tree [folder]` | The second brain as an outline: folders with their role and note counts, notes with titles, second names marked; `--depth`, `--folders`, `--empty`. Excluded folders never appear. Logs nothing. |
 | `read <path>` | Print a note exactly and record a read (`--no-record` to skip the read). |
 | `commit [-m msg] [paths…]` | Record the changes since the last commit, with your reason. |
 | `rm <path>` | Delete a note, a link or an empty folder, recording a change. |
@@ -318,6 +319,28 @@ Run `somememos help <command>` (or `somememos <command> --help`) for the full he
 More examples, continuing on the example brain after the walkthrough above:
 
 ```
+$ somememos tree --depth 2
+second brain  35 notes
+  diary/  dated  17 notes
+    2026/  dated  17 notes
+  memos/  memo  14 notes
+    beekeeping/  memo  4 notes
+    boatbuilding/  memo  1 note
+    cartography/  memo  3 notes
+    orchard/  memo  1 note
+    sourdough/  memo  2 notes
+    telescope/  memo  3 notes
+  sources/  source  4 notes
+    sourdough/  source  2 notes
+    telescope/  source  2 notes
+
+$ somememos tree memos/beekeeping
+memos/beekeeping/  memo  4 notes
+  frame-log.md  Frame Log
+  frame-plan.md  Frame Mistakes
+  propolis-basics.md  Propolis Basics
+  smoker-reading.md  Smoker Reading
+
 $ somememos trending --limit 3
 (not written yet) candy-board  pace 4.13x
 memos/beekeeping/propolis-basics.md  Propolis Basics  pace 2.78x
