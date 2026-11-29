@@ -1,6 +1,6 @@
 // `somememos status`: what the brain holds, what is uncommitted, and the config in effect.
 
-import type { engine, storage } from '@somememos/core';
+import type { engine, storage, timescore } from '@somememos/core';
 import {
   GLOBAL_OPTIONS_HELP,
   brainOptions,
@@ -60,7 +60,10 @@ export interface StatusRecord {
   notes: { total: number } & Record<storage.NoteRole, number>;
   sections: number;
   dangling: number;
+  /** Log entries by kind, name records included. */
   events: Record<storage.LogKind, number>;
+  /** Activity events only (reads, edits, mentions) and their total: what "no activity" means. */
+  activity: Record<timescore.EventKind, number> & { total: number };
   changes: number;
   /** Notes changed and not committed, with their paths. */
   uncommitted: engine.NoteName[];
