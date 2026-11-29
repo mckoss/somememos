@@ -144,7 +144,9 @@ A server on another sync protocol (one side not yet updated) is refused plainly:
 
 Sync keeps devices in step through a server you run: your notes, their names, and the activity behind Hot, Trending and Neglected. It is optional. The server is always the one the app was loaded from.
 
-In **More → Sync**:
+A server runs in one of two modes ([server.md](server.md#accounts-mode)). A server for a single person uses an **access token**, as below. A server with **accounts** has you sign in with Google instead; see [Signing in](#signing-in-accounts-mode). The app asks the server which mode it is in, and shows only what applies.
+
+In **More → Sync** (single-user mode):
 
 1. Enter the **access token** (from whoever runs the server; see [deploy.md](deploy.md#variables)) and choose Continue. The token stays on this device, in the app's own storage, and is shown masked afterwards.
 2. Choose **which second brain** to sync with: one of the second brains on the server, or **A new second brain on the server** with a name.
@@ -171,6 +173,7 @@ A small indicator in the header shows the state. When the device isn't connected
 | Changes waiting | Notes, renames or activity recorded here haven't been sent yet. |
 | Offline | The device has no connection; changes will be sent when it does. |
 | Needs attention | Something needs you: a conflict to resolve, a refused token (automatic sync stops until you enter a new one under "New access token"), an upgrade waiting for you, or repeated failures. More → Sync gives the detail. |
+| Sign in again | Accounts mode: this browser's sign-in has ended (it was revoked, or unused for 30 days). Automatic sync stops; choose **Sign in again** in More → Sync, and it carries on where it left off. |
 
 **Disconnect…** removes the token from the device and stops syncing; your notes stay.
 
@@ -186,6 +189,28 @@ Nothing is lost. The server takes changes in the order they arrive, and More →
 - A change to a **source** (which can't change once it exists), or into an **excluded** folder, is refused; this device's version is kept as a note of its own where one was made.
 - A note or folder **the server can't keep where it is** (a name too long or with characters a synced path can't carry, or a folder with no role) is refused with a message saying so; rename or move it and it syncs at the next try.
 - **A server behind this device** (restored from a backup, or recreated) stops automatic sync with a message and **Compare again**, which sends this device's notes afresh; nothing is deleted.
+
+## Signing in (accounts mode)
+
+On a server with accounts, **More → Sync** shows **Sign in with Google** in place of the access-token field. Signing in is needed only to sync: signed out, and offline, the app works exactly as before. You come back to the page you were on.
+
+- Once signed in, Sync lists **your** second brains (the first, `main`, is made at your first sign-in) and the same create, download and combine steps follow. Sync then goes with this browser's sign-in; the app keeps no token. More → Sync shows who you are signed in as.
+- **Sign out…** stops syncing on this browser and signs out. Your notes stay on the device, readable by whoever uses this browser; More → Start over removes them.
+- **A second brain on a device belongs to one account.** If someone else signs in on this browser, nothing is synced: the indicator says Needs attention, and More → Sync names the account the notes belong to, with **Sign in as …** and **Disconnect this device…** (which keeps the notes here and sends nothing). Connecting the device's notes to another account is refused; start over first to use it with that account.
+- If the server says this device's copy is tied to another sign-in of your account that is still active (for example, from before this browser's cookies were cleared), More → Sync says so; revoke that older sign-in on the Clients page.
+
+### Clients
+
+A **client** is anything that can reach your second brains: each browser you sign in with, and each agent or other machine you gave access. **More → Clients** lists them, newest first: name, kind, when approved, when and from which address last used, when it expires (a token in its last 14 days says "Expires soon"; an expired one says so), what it last changed and the copy ids it uses. This browser is marked. Each has **Rename…**, **Renew…** (tokens: 30, 90 or 365 days from today) and **Revoke…**, which asks first and cuts off access at once. No client can renew itself.
+
+### Giving a machine access
+
+- **With `somememos login`** on the machine ([cli.md](cli.md)): it shows a code and an address. Open the address signed in, check that the code matches, name the client (for example "Hermes on the Mac mini"), choose how long its token works (30, 90 or 365 days; 90 is chosen) and **Approve**, or **Refuse** a request you didn't start. The page says the name the machine gave itself is unverified, and where the request came from.
+- **A token to copy:** **More → Give a machine access** takes a name and an expiry and shows the token once, with **Copy** and a warning that it won't be shown again. **Done** forgets it.
+
+### Who made each change
+
+**More → Change log** lists every change recorded on this device, newest first. On a server with accounts, each change says which client made it ("by Hermes", "by This browser"), and **Made by** filters by client; a note's **History** does the same. The names come from the server whenever the device syncs and are kept on the device, so they show offline. A change whose client this device hasn't learned (one made before signing in, say) shows "Unknown client" with the end of its id.
 
 ## Storage and "Keep my data"
 
