@@ -79,3 +79,30 @@ describePg('the allowed list and session lifetime (finding 2)', () => {
     expect(loadServerConfig({ ...env, SOMEMEMOS_SESSION_MAX_DAYS: '0' }).ok).toBe(false);
   });
 });
+
+describePg('copy ids on the Clients page (finding 3)', () => {
+  it("lists each client's copy ids, so the owner can see which client holds which copy", async () => {
+    const s = await accountsServer();
+    const ada = await s.signIn(ADA);
+    const laptop = await s.deviceToken(ada, 'laptop');
+    const sync = (token: string, client: string) =>
+      s.api('POST', '/api/brains/main/sync', { token }, { since: 0, client });
+    expect((await sync(laptop, 'laptop-copy')).status).toBe(200);
+    expect((await sync(laptop, 'laptop-clone')).status).toBe(200);
+    const list = await s.api('GET', '/api/clients', { session: ada });
+    const byName = Object.fromEntries(
+      list.body.clients.map((c: { name: string; copies: string[] }) => [c.name, c.copies]),
+    );
+    expect(byName).toEqual({ laptop: ['laptop-clone', 'laptop-copy'], Browser: [] });
+    // Revoking the client is the remedy for a copy id held by the wrong client: the copy passes on.
+    const agent = await s.deviceToken(ada, 'agent');
+    expect((await sync(agent, 'laptop-copy')).status).toBe(403);
+    const id = list.body.clients.find((c: { name: string }) => c.name === 'laptop').id;
+    await s.api('POST', `/api/clients/${id}/revoke`, { session: ada });
+    expect((await sync(agent, 'laptop-copy')).status).toBe(200);
+    const after = await s.api('GET', '/api/clients', { session: ada });
+    expect(after.body.clients.find((c: { name: string }) => c.name === 'agent').copies).toEqual([
+      'laptop-copy',
+    ]);
+  });
+});

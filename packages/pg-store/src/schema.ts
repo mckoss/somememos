@@ -560,6 +560,12 @@ ALTER TABLE note_versions ADD COLUMN auth_client text COLLATE "C";
 CREATE INDEX changes_auth_client ON changes (brain_id, auth_client) WHERE auth_client IS NOT NULL;
 `;
 
+// From the security review of sign-in (docs/security-review-2026-11-29-sign-in.md).
+// - The Clients API lists each client's copy ids (by client).
+const ACCOUNTS_REVIEW = `
+CREATE INDEX client_copies_client ON client_copies (client_id);
+`;
+
 /** Every migration, in order. Append only. */
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: 'initial', sql: INITIAL },
@@ -569,6 +575,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 5, name: 'config-revision', sql: CONFIG_REVISION },
   { version: 6, name: 'identity', sql: IDENTITY },
   { version: 7, name: 'accounts', sql: ACCOUNTS },
+  { version: 8, name: 'accounts-review', sql: ACCOUNTS_REVIEW },
 ];
 
 /** The derived tables of a brain, in an order safe to delete from. */

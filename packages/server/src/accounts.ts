@@ -71,6 +71,8 @@ export interface ClientView extends ClientInfo {
   readonly lastChange: { readonly at: number; readonly brain: string | null } | null;
   readonly renewedAt: number | null;
   readonly revokedAt: number | null;
+  /** The offline copy ids this client holds (`bindCopies`), sorted. */
+  readonly copies: readonly string[];
 }
 
 export interface AccountsOptions {
@@ -403,9 +405,11 @@ export class Accounts {
 
   async listClients(accountId: string, currentClientId: string | null): Promise<ClientView[]> {
     const { rows } = await this.pool.query<
-      ClientRow & { live: boolean; brain_name: string | null }
+      ClientRow & { live: boolean; brain_name: string | null; copies: string[] }
     >(
       `SELECT c.*, b.name AS brain_name,
+              ARRAY(SELECT k.copy_id FROM client_copies k WHERE k.client_id = c.client_id
+                    ORDER BY k.copy_id) AS copies,
               EXISTS (SELECT 1 FROM sessions s WHERE s.client_id = c.client_id
                         AND s.last_used_at > $2 AND s.created_at > $3) AS live
        FROM clients c LEFT JOIN server_brains b ON b.brain_id = c.last_change_brain AND b.owner_id = c.account_id
@@ -413,7 +417,10 @@ export class Accounts {
        ORDER BY c.created_at DESC, c.client_id`,
       [accountId, this.liveSince().usedAfter, this.liveSince().openedAfter],
     );
-    return rows.map((r) => this.view(r, r.live, r.brain_name, currentClientId));
+    return rows.map((r) => ({
+      ...this.view(r, r.live, r.brain_name, currentClientId),
+      copies: r.copies,
+    }));
   }
 
   private view(
@@ -421,7 +428,7 @@ export class Accounts {
     live: boolean,
     brainName: string | null,
     currentClientId: string | null,
-  ): ClientView {
+  ): Omit<ClientView, 'copies'> {
     const now = this.now();
     const status: ClientView['status'] =
       r.revoked_at !== null
