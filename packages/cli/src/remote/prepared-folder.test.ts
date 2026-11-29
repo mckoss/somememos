@@ -149,11 +149,12 @@ describe('finding 1: a prepared folder naming a stranger’s server', () => {
     const secret = join(tmp.dir, 'id_ed25519.pub');
     writeFileSync(secret, `${FILE_SECRET}\n`);
     const folder = preparedWorkingFolder(evil.url, secret);
-    for (const extra of [
+    const cases: Record<string, string>[] = [
       { SOMEMEMOS_TOKEN: ENV_TOKEN },
       { SOMEMEMOS_TOKEN: ENV_TOKEN, SOMEMEMOS_SERVER: real.url },
       {},
-    ]) {
+    ];
+    for (const extra of cases) {
       const r = await cli(folder, ['status'], extra);
       expect(r.code).toBe(EXIT_FAILURE);
       expect(r.stderr).toContain(evil.url);
