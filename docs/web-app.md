@@ -196,7 +196,7 @@ On a server with accounts, **More → Sync** shows **Sign in with Google** in pl
 
 - Once signed in, Sync lists **your** second brains (the first, `main`, is made at your first sign-in) and the same create, download and combine steps follow. Sync then goes with this browser's sign-in; the app keeps no token. More → Sync shows who you are signed in as.
 - **Sign out…** stops syncing on this browser and signs out. Your notes stay on the device, readable by whoever uses this browser; More → Start over removes them.
-- **A second brain on a device belongs to one account.** If someone else signs in on this browser, nothing is synced: the indicator says Needs attention, and More → Sync names the account the notes belong to, with **Sign in as …** and **Disconnect this device…** (which keeps the notes here and sends nothing). Connecting the device's notes to another account is refused; start over first to use it with that account.
+- **A second brain on a device belongs to one account.** If someone else signs in on this browser, nothing is synced: the indicator says Needs attention, and More → Sync names the account the notes belong to, with **Sign in as …** and **Disconnect this device…** (which keeps the notes here and sends nothing). Connecting the device's notes to another account is refused; start over first to use it with that account. The app checks who is signed in before every sync, and every sync request also names the account the notes belong to, so the server refuses it too if another account signed in in the meantime.
 - If the server says this device's copy is tied to another sign-in of your account that is still active (for example, from before this browser's cookies were cleared), More → Sync says so; revoke that older sign-in on the Clients page.
 
 ### Clients
@@ -206,11 +206,11 @@ A **client** is anything that can reach your second brains: each browser you sig
 ### Giving a machine access
 
 - **With `somememos login`** on the machine ([cli.md](cli.md)): it shows a code and an address. Open the address signed in, check that the code matches, name the client (for example "Hermes on the Mac mini"), choose how long its token works (30, 90 or 365 days; 90 is chosen) and **Approve**, or **Refuse** a request you didn't start. The page says the name the machine gave itself is unverified, and where the request came from.
-- **A token to copy:** **More → Give a machine access** takes a name and an expiry and shows the token once, with **Copy** and a warning that it won't be shown again. **Done** forgets it.
+- **A token to copy:** **More → Give a machine access** takes a name and an expiry and shows the token once, with **Copy** and a warning that it won't be shown again. **Done** forgets it, and so does leaving the page (closing it, going to another site, or the back button: a page the browser keeps for Back never shows it again) or leaving the page hidden for ten minutes, so copy it first. The app's pages are never cached (`Cache-Control: no-store`).
 
 ### Who made each change
 
-**More → Change log** lists every change recorded on this device, newest first. On a server with accounts, each change says which client made it ("by Hermes", "by This browser"), and **Made by** filters by client; a note's **History** does the same. The names come from the server whenever the device syncs and are kept on the device, so they show offline. A change whose client this device hasn't learned (one made before signing in, say) shows "Unknown client" with the end of its id.
+**More → Change log** lists every change recorded on this device, newest first. On a server with accounts, each change says which client made it ("by Hermes", "by This browser"), and **Made by** filters by client; a note's **History** does the same. The names come from the server whenever the device syncs and are kept on the device, so they show offline. Each change is credited to the client the server says made it, kept per change: a copy id can pass to another client once its first one is revoked, so the app never names a change by whoever holds its copy id now. A change whose client this device hasn't learned yet (one made before signing in, or one not synced since) shows "Unknown client" with the end of its id.
 
 ## Storage and "Keep my data"
 

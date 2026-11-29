@@ -350,6 +350,12 @@ export interface ClientLabels {
   /** Its client on the server, when known. */
   readonly selfClient: string | null;
   readonly labels: Readonly<Record<string, ClientLabel>>;
+  /**
+   * Who made each change, as the server's change log says (`by`): change id
+   * to the client id, or null for a change the server attributes to no
+   * client of the account (from before sign-in). Absent: not known yet.
+   */
+  readonly changes?: Readonly<Record<string, string | null>>;
   /** Unix seconds of the last fetch; null if never. */
   readonly fetchedAt: number | null;
 }

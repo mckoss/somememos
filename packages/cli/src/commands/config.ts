@@ -23,7 +23,8 @@ import {
 import type { Context } from '../context.js';
 import { EXIT_OK, UsageError } from '../context.js';
 import { openClient } from '../remote/auth.js';
-import { readCloneRemote, type CloneRemote } from '../remote/config.js';
+import type { TrustEntry } from '../remote/trust.js';
+import { cloneOrigin, readCloneRemote, type CloneRemote } from '../remote/config.js';
 import { createRemoteEngine, type RemoteEngine } from '../remote/engine.js';
 import type { Brain } from '../brain/index.js';
 import { checkCloneAccount, cloneConfigSync, configConflictError } from './clone.js';
@@ -72,14 +73,18 @@ interface ConfigRecord {
   config: coreSync.SharedConfig;
 }
 
-function serverOf(ctx: Context, brain: Brain, remote: CloneRemote): RemoteEngine {
-  const { client } = openClient(ctx, {
+function serverOf(
+  ctx: Context,
+  brain: Brain,
+  remote: CloneRemote,
+): { engine: RemoteEngine; trust: TrustEntry | null } {
+  const { client, credential } = openClient(ctx, {
     server: remote.server,
     brainId: remote.brainId,
     clientId: brain.config.clientId,
-    tokenFile: remote.tokenFile,
+    origin: cloneOrigin(brain.root, remote),
   });
-  return createRemoteEngine(client);
+  return { engine: createRemoteEngine(client), trust: credential.trust };
 }
 
 function describe(r: ConfigRecord): string[] {
@@ -133,7 +138,7 @@ async function showCopy(ctx: Context, brain: Brain, json: boolean): Promise<void
   const key = coreSync.sharedConfigKey(brain.config);
   let server: coreSync.ConfigView | null;
   try {
-    server = await serverOf(ctx, brain, remote).getConfig();
+    server = await serverOf(ctx, brain, remote).engine.getConfig();
   } catch {
     server = null;
   }
@@ -205,9 +210,9 @@ export const configCommand: Command = {
           `config ${action} works in an offline copy made with somememos clone; this brain has no server`,
         );
       }
-      const server = serverOf(ctx, brain, remote);
+      const { engine: server, trust } = serverOf(ctx, brain, remote);
       // Never pull from or push to another account's brain.
-      await checkCloneAccount(brain, remote, server.client);
+      await checkCloneAccount(ctx, brain, remote, server.client, trust);
       const shared = cloneConfigSync(brain, server);
       const view = await server.getConfig();
       let step: engine.ConfigStep;

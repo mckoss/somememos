@@ -23,6 +23,7 @@ import { CommandError } from '../brain/output.js';
 import { UsageError } from '../context.js';
 import { SIDECAR_DIR } from '../store/open.js';
 import { type StoredLogin, storedLogin } from './credentials.js';
+import { type FolderAsk, type TrustEntry, requireTrusted } from './trust.js';
 
 export const CONFIG_FILE = 'config.json';
 export const MANIFEST_FILE = 'manifest.json';
@@ -315,11 +316,13 @@ export function writeCloneRemote(brainRoot: string, remote: CloneRemote): string
 export function envRemoteConfigured(env: Env): boolean {
   if (!env[ENV.server] || !env[ENV.brainId]) return false;
   if (env[ENV.token]) return true;
+  let server: string;
   try {
-    return storedLogin(env, normalizeServerUrl(env[ENV.server] as string)) !== null;
+    server = normalizeServerUrl(env[ENV.server] as string);
   } catch {
     return false;
   }
+  return storedLogin(env, server) !== null;
 }
 
 /**
@@ -382,42 +385,107 @@ export interface Credential {
   readonly source: CredentialSource;
   /** The stored login, when the token came from `somememos login`. */
   readonly login: StoredLogin | null;
+  /** The trusted folder's entry, when the server came from a folder. */
+  readonly trust: TrustEntry | null;
 }
 
 /**
- * The bearer token: SOMEMEMOS_TOKEN, else the token file (recorded, or
- * SOMEMEMOS_TOKEN_FILE), else the token `somememos login` stored for
- * `server`. Never printed: errors name the variable or the file, never the
- * value.
+ * Where the server a command is about to contact came from (client security
+ * review, findings 1 and 2):
+ *
+ * - `folder`: a working folder's config or an offline copy's remote.json:
+ *   the folder's word, honoured only for a folder on this user's trusted
+ *   list with the same settings (./trust.ts);
+ * - `env`: SOMEMEMOS_SERVER (environment-only mode);
+ * - `argument`: the command line (connect, clone, login, sync --server),
+ *   with its --token-file.
+ */
+export type ServerOrigin =
+  | { readonly kind: 'folder'; readonly root: string; readonly ask: FolderAsk }
+  | { readonly kind: 'env' }
+  | { readonly kind: 'argument'; readonly tokenFile: string | null };
+
+/** The folder origin of a working folder's config. */
+export function workingFolderOrigin(root: string, target: RemoteTarget): ServerOrigin {
+  return {
+    kind: 'folder',
+    root,
+    ask: {
+      kind: 'working',
+      server: target.server,
+      brainId: target.brainId,
+      tokenFile: target.tokenFile,
+    },
+  };
+}
+
+/** What an offline copy's remote.json asks for. */
+export function cloneAsk(remote: CloneRemote): FolderAsk {
+  return {
+    kind: 'clone',
+    server: remote.server,
+    brainId: remote.brainId,
+    tokenFile: remote.tokenFile,
+  };
+}
+
+/** The folder origin of an offline copy's remote.json. */
+export function cloneOrigin(root: string, remote: CloneRemote): ServerOrigin {
+  return { kind: 'folder', root, ask: cloneAsk(remote) };
+}
+
+/** SOMEMEMOS_SERVER, normalized, or null when unset. */
+export function envServer(env: Env): string | null {
+  const given = env[ENV.server];
+  return given ? normalizeServerUrl(given) : null;
+}
+
+/**
+ * The bearer token for a request to `server`, by where the server came from
+ * (`ServerOrigin`):
+ *
+ * - A folder must be trusted, with the same settings, before anything is
+ *   read (`requireTrusted` throws otherwise).
+ * - SOMEMEMOS_TOKEN (and SOMEMEMOS_TOKEN_FILE) go only to SOMEMEMOS_SERVER
+ *   when that is set; a folder that names another server is refused. With
+ *   SOMEMEMOS_SERVER unset they go to a trusted folder's server or one
+ *   given on the command line.
+ * - A token file is the trusted entry's (the path recorded when the folder
+ *   was set up or trusted), the command line's, or SOMEMEMOS_TOKEN_FILE.
+ * - Else the token `somememos login` stored for `server`.
+ *
+ * Never printed: errors name the variable or the file, never the value.
  */
 export function resolveCredential(
   env: Env,
-  tokenFile: string | null,
   cwd: string,
-  server?: string,
+  server: string,
+  origin: ServerOrigin,
 ): Credential {
+  const trust = origin.kind === 'folder' ? requireTrusted(env, origin.root, origin.ask) : null;
   const fromEnv = env[ENV.token]?.trim();
-  if (fromEnv) return { token: fromEnv, source: 'env', login: null };
-  const file =
-    tokenFile ?? (env[ENV.tokenFile] ? resolve(cwd, env[ENV.tokenFile] as string) : null);
-  if (file) return { token: readTokenFile(file), source: 'file', login: null };
-  if (server !== undefined) {
-    const login = storedLogin(env, server);
-    if (login) return { token: login.token, source: 'login', login };
+  const envFile = env[ENV.tokenFile];
+  const pinned = envServer(env);
+  const envAllowed = pinned === null || pinned === server;
+  const envName = fromEnv ? ENV.token : ENV.tokenFile;
+  if (!envAllowed && origin.kind === 'folder' && (fromEnv || envFile)) {
+    throw new CommandError(
+      `this folder uses the server ${server}, but ${ENV.server} is ${pinned}, and ${envName} is sent only to ${ENV.server}; nothing was sent. Run this from a folder of ${pinned}, or unset ${ENV.server} and ${envName} to use this folder's own token`,
+    );
   }
+  if (fromEnv && envAllowed) return { token: fromEnv, source: 'env', login: null, trust };
+  const recorded = trust ? trust.tokenFile : origin.kind === 'argument' ? origin.tokenFile : null;
+  const file = recorded ?? (envFile && envAllowed ? resolve(cwd, envFile) : null);
+  if (file) return { token: readTokenFile(file), source: 'file', login: null, trust };
+  const login = storedLogin(env, server);
+  if (login) return { token: login.token, source: 'login', login, trust };
+  const skipped =
+    !envAllowed && (fromEnv || envFile)
+      ? ` (${envName} is set, but it is sent only to ${ENV.server}, ${pinned})`
+      : '';
   throw new CommandError(
-    `no token: set ${ENV.token} (or pass --token-file <path> to connect or clone), or for a server with sign-in run 'somememos login${server === undefined ? '' : ` ${server}`}' to ask the brain's owner for one`,
+    `no token for ${server}${skipped}: set ${ENV.token} (or pass --token-file <path> to connect or clone), or for a server with sign-in run 'somememos login ${server}' to ask the brain's owner for one`,
   );
-}
-
-/** The bearer token alone (see `resolveCredential`). */
-export function resolveToken(
-  env: Env,
-  tokenFile: string | null,
-  cwd: string,
-  server?: string,
-): string {
-  return resolveCredential(env, tokenFile, cwd, server).token;
 }
 
 function readTokenFile(file: string): string {

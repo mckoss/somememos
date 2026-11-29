@@ -102,6 +102,8 @@ form + .muted { margin: 1rem 0 0; }
 }
 .notice { border-radius: var(--radius-sm); padding: 0.75rem 1rem; background: var(--warn-soft); color: var(--warn-text); }
 .notice.error { background: var(--danger-soft); color: var(--danger); }
+.asked { font-size: 1.1rem; padding: 0.6rem 0.75rem; background: var(--surface-2); border-radius: var(--radius-sm); }
+.asked .address { font-family: var(--font-mono); font-size: 1.15rem; }
 form { display: grid; gap: 1rem; margin: 0; }
 .field { display: grid; gap: 0.25rem; }
 label, legend { font-weight: 600; font-size: 0.9rem; }
@@ -249,8 +251,20 @@ export function codeEntryPage(status = 200, problem: string | null = null): Resp
 const ago = (seconds: number) =>
   seconds < 90 ? 'just now' : `${Math.round(seconds / 60)} minutes ago`;
 
-/** The approval form: who is asking, a name for the client, the expiry, approve or refuse. */
-export function approvalPage(request: DeviceRequest, now: number, email: string): Response {
+/**
+ * The approval form: who is asking, a name for the client, the expiry,
+ * approve or refuse. `approver` is the address the server sees this page's
+ * request come from; when the login was asked from another address, a plain
+ * warning says so (client security review, finding 3: a server that relays
+ * a login asks from its own address, not the owner's machine).
+ */
+export function approvalPage(
+  request: DeviceRequest,
+  now: number,
+  email: string,
+  approver: string,
+): Response {
+  const elsewhere = request.requestedFrom !== approver;
   const days = TOKEN_DAYS.map(
     (d) =>
       `<label for="days-${d}"><input type="radio" id="days-${d}" name="days" value="${d}"${d === DEFAULT_TOKEN_DAYS ? ' checked' : ''}> ${d} days</label>`,
@@ -259,9 +273,14 @@ export function approvalPage(request: DeviceRequest, now: number, email: string)
     200,
     'Approve a device',
     `<p>A machine asks to read and change your second brains as <strong>${escapeHtml(email)}</strong>.</p>
-<dl class="facts">
+<p class="asked" data-testid="asked-from">Asked from <strong class="address">${escapeHtml(request.requestedFrom)}</strong>, ${ago(now - request.createdAt)}</p>
+${
+  elsewhere
+    ? `<p class="notice error" data-testid="asked-elsewhere">This request was made from another address (${escapeHtml(request.requestedFrom)}) than the one you are using now (${escapeHtml(approver)}). That is expected if you ran <code>somememos login</code> on another machine or network; if you did not, refuse: someone may be passing a login on to keep its token.</p>
+`
+    : ''
+}<dl class="facts">
 <div><dt>Code</dt><dd class="code">${escapeHtml(request.userCode)}</dd></div>
-<div><dt>Asked from</dt><dd>${escapeHtml(request.requestedFrom)}, ${ago(now - request.createdAt)}</dd></div>
 <div class="wide"><dt>It calls itself</dt><dd><strong><bdi>${escapeHtml(request.machine)}</bdi></strong> <span class="unverified">unverified: the machine named itself</span></dd></div>
 </dl>
 <p class="notice">Approve only a request you started yourself: you just ran <code>somememos login</code> on that machine, and it shows this same code. If not, refuse.</p>

@@ -500,7 +500,7 @@ describePg(
       const none = await cli(work, ['hot'], { SOMEMEMOS_TOKEN: undefined });
       expect(none.code).toBe(EXIT_FAILURE);
       expect(none.stderr.trim().split('\n')).toHaveLength(1);
-      expect(none.stderr).toMatch(/no token: set SOMEMEMOS_TOKEN/);
+      expect(none.stderr).toMatch(/no token for .*: set SOMEMEMOS_TOKEN/);
 
       const cwd = newDir('nowhere');
       mkdirSync(cwd);

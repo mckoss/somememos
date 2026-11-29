@@ -20,7 +20,7 @@ import { EXIT_OK, UsageError } from '../context.js';
 import { AUTH_CLIENT_ID, clientLabel, madeBy } from '../remote/attribution.js';
 import { checkTokenExpiry, openClient } from '../remote/auth.js';
 import { RemoteError } from '../remote/client.js';
-import { type CloneRemote, readCloneRemote } from '../remote/config.js';
+import { type CloneRemote, cloneOrigin, readCloneRemote } from '../remote/config.js';
 import { type RemoteEngine, type RemoteNoteVersion, createRemoteEngine } from '../remote/engine.js';
 import { names, sync as coreSync } from '@somememos/core';
 import { syncWithServer } from './clone.js';
@@ -43,7 +43,8 @@ working folder (see 'somememos help setup') or in an offline copy made with
 Options:
   -n, --limit <N>  At most N versions (default 50)
   --client <name or id>  Only versions made by this client: its name on the
-                   Clients page (any case), its client id (c_…), or a copy id
+                   Clients page (any case) or its client id (c_…); copy:<id>
+                   for the copy id a version carries
 
 ${GLOBAL_OPTIONS_HELP}
 
@@ -109,8 +110,9 @@ function needsServer(ctx: Context, session: Session, what: string): VersionServe
     server: remote.server,
     brainId: remote.brainId,
     clientId: brain.config.clientId,
-    tokenFile: remote.tokenFile,
+    origin: cloneOrigin(brain.root, remote),
   });
+  if (credential.trust?.account) client.pinAccount(credential.trust.account.id);
   return {
     engine: createRemoteEngine(client),
     remote: null,

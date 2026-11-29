@@ -16,6 +16,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { engine } from '@somememos/core';
+import { terminalField } from '../brain/output.js';
 import { SIDECAR_DIR } from '../store/open.js';
 import { writeJsonFile } from './config.js';
 import type { RemoteEngine } from './engine.js';
@@ -81,27 +82,34 @@ export function attribute(
   });
 }
 
+/** The prefix that names a copy id in `--client copy:<id>`. */
+export const COPY_PREFIX = 'copy:';
+
 /**
  * Whether a change was made by the client `arg` names: its client id
- * (`c_…`), its name (any case), or the copy id the record carries.
+ * (`c_…`) or its name (any case), both from the server's `by`; or, as
+ * `copy:<id>`, the copy id the record carries. A bare copy id never
+ * matches (client security review, finding 5): a copy id is chosen by the
+ * copy and passes to another client once its first is revoked, so a copy id
+ * that equals a client's name must not pass for that client.
  */
 export function madeBy(
   record: { readonly client: string; readonly by?: ClientRef | null },
   arg: string,
 ): boolean {
-  if (record.client === arg) return true;
+  if (arg.startsWith(COPY_PREFIX)) return record.client === arg.slice(COPY_PREFIX.length);
   const by = record.by;
   if (!by) return false;
   return by.id === arg || (by.name !== null && by.name.toLowerCase() === arg.toLowerCase());
 }
 
-/** How a change's client is shown: its name, else its client id, else the copy id. */
+/** How a change's client is shown: its name, else its client id, else the copy id (one terminal-safe field). */
 export function clientLabel(record: {
   readonly client: string;
   readonly by?: ClientRef | null;
 }): string {
-  if (record.by) return record.by.name ?? record.by.id;
-  return record.client;
+  if (record.by) return terminalField(record.by.name ?? record.by.id);
+  return terminalField(record.client);
 }
 
 /**

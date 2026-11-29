@@ -16,7 +16,7 @@ import {
   insecureAllowed,
   normalizeServerUrl,
   parseWorkFolderConfig,
-  resolveToken,
+  resolveCredential,
   sidecarKind,
   writeWorkFolderConfig,
 } from './config.js';
@@ -258,16 +258,20 @@ describe('working-folder config', () => {
   });
 
   it('reads the token from the environment or a file outside the folder, and never names it', () => {
-    expect(resolveToken({ SOMEMEMOS_TOKEN: ` ${TOKEN} ` }, null, tmp.dir)).toBe(TOKEN);
+    const S = 'https://brain.example.com';
+    const env = { HOME: tmp.dir };
+    const token = (e: Record<string, string>, tokenFile: string | null) =>
+      resolveCredential({ ...env, ...e }, tmp.dir, S, { kind: 'argument', tokenFile }).token;
+    expect(token({ SOMEMEMOS_TOKEN: ` ${TOKEN} ` }, null)).toBe(TOKEN);
     const file = join(tmp.dir, 'token');
     writeFileSync(file, `${TOKEN}\n`);
-    expect(resolveToken({}, file, tmp.dir)).toBe(TOKEN);
-    expect(resolveToken({ SOMEMEMOS_TOKEN_FILE: 'token' }, null, tmp.dir)).toBe(TOKEN);
-    expect(() => resolveToken({}, null, tmp.dir)).toThrow(/no token: set SOMEMEMOS_TOKEN/);
+    expect(token({}, file)).toBe(TOKEN);
+    expect(token({ SOMEMEMOS_TOKEN_FILE: 'token' }, null)).toBe(TOKEN);
+    expect(() => token({}, null)).toThrow(/no token for .*: set SOMEMEMOS_TOKEN/);
     writeFileSync(file, `${TOKEN} extra\n`);
     let message = '';
     try {
-      resolveToken({}, file, tmp.dir);
+      token({}, file);
     } catch (e) {
       message = (e as Error).message;
     }

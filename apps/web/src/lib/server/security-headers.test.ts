@@ -24,4 +24,21 @@ describe('withSecurityHeaders', () => {
     expect(response.headers.get('location')).toBe('https://example.com/elsewhere');
     expect(response.headers.get('x-content-type-options')).toBe('nosniff');
   });
+
+  it('keeps the app’s own pages out of every cache, and leaves others alone', () => {
+    const page = withSecurityHeaders(
+      new Response('<p>hi</p>', { headers: { 'content-type': 'text/html; charset=utf-8' } }),
+    );
+    expect(page.headers.get('cache-control')).toBe('no-store');
+    const blog = withSecurityHeaders(
+      new Response('<p>post</p>', {
+        headers: { 'content-type': 'text/html', 'cache-control': 'public, max-age=60' },
+      }),
+    );
+    expect(blog.headers.get('cache-control')).toBe('public, max-age=60');
+    const asset = withSecurityHeaders(
+      new Response('x', { headers: { 'content-type': 'text/css' } }),
+    );
+    expect(asset.headers.get('cache-control')).toBeNull();
+  });
 });
