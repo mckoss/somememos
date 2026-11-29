@@ -2,9 +2,10 @@
 // section 8, "Sign-in and client tokens"): one file for the user, outside
 // every brain and working folder, readable by the owner only.
 //
-//   $SOMEMEMOS_CONFIG_DIR, else $XDG_CONFIG_HOME/somememos, else
-//   ~/.config/somememos; the file is credentials.json (mode 0600, in a
-//   folder of mode 0700).
+//   $SOMEMEMOS_CONFIG_DIR (absolute), else $XDG_CONFIG_HOME/somememos (when
+//   absolute), else ~/.config/somememos; the file is credentials.json (mode
+//   0600, in a folder of mode 0700; ./config-dir.ts checks both and holds
+//   the lock around every change).
 //
 // It maps each server (its normalized URL) to the token the owner approved
 // for it, the client the token belongs to and when it expires. The file
@@ -15,11 +16,16 @@
 //
 // Nothing here prints a token; errors name the file, never its content.
 
-import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
 import { CommandError } from '../brain/output.js';
+import {
+  checkConfigDir,
+  configDir,
+  readPrivateFile,
+  withConfigLock,
+  writePrivateFile,
+} from './config-dir.js';
 
 type Env = Readonly<Record<string, string | undefined>>;
 
@@ -62,9 +68,7 @@ interface CredentialsFile {
 
 /** The folder of the credentials file. */
 export function credentialsDir(env: Env): string {
-  if (env.SOMEMEMOS_CONFIG_DIR) return resolve(env.SOMEMEMOS_CONFIG_DIR);
-  if (env.XDG_CONFIG_HOME) return join(resolve(env.XDG_CONFIG_HOME), 'somememos');
-  return join(env.HOME || homedir(), '.config', 'somememos');
+  return configDir(env);
 }
 
 export function credentialsPath(env: Env): string {
@@ -95,15 +99,9 @@ function validLogin(value: unknown): value is StoredLogin {
 
 function read(env: Env): CredentialsFile {
   const path = credentialsPath(env);
-  let text: string;
-  try {
-    text = readFileSync(path, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { servers: {}, tokenStatus: {} };
-    throw new CommandError(
-      `cannot read ${path}: ${(error as NodeJS.ErrnoException).code ?? 'error'}`,
-    );
-  }
+  if (!checkConfigDir(credentialsDir(env), false)) return { servers: {}, tokenStatus: {} };
+  const text = readPrivateFile(path);
+  if (text === undefined) return { servers: {}, tokenStatus: {} };
   let value: unknown;
   try {
     value = JSON.parse(text);
@@ -138,28 +136,16 @@ function read(env: Env): CredentialsFile {
   return { servers, tokenStatus };
 }
 
-/** Writes the file atomically, readable and writable by the owner only. */
+/** Writes the file atomically, readable and writable by the owner only (call under the lock). */
 function write(env: Env, file: CredentialsFile): string {
   const path = credentialsPath(env);
-  const dir = dirname(path);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try {
-    chmodSync(dir, 0o700);
-  } catch {
-    // A folder we cannot chmod (not ours): the file itself is still 0600.
-  }
-  const tmp = `${path}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-  try {
-    writeFileSync(tmp, `${JSON.stringify(file, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-    chmodSync(tmp, 0o600);
-    renameSync(tmp, path);
-  } catch (error) {
-    rmSync(tmp, { force: true });
-    throw new CommandError(
-      `cannot write ${path}: ${(error as NodeJS.ErrnoException).code ?? 'error'}`,
-    );
-  }
+  writePrivateFile(path, `${JSON.stringify(file, null, 2)}\n`);
   return path;
+}
+
+/** Reads, changes and writes the file under the configuration folder's lock. */
+function update<T>(env: Env, change: (file: CredentialsFile) => T): T {
+  return withConfigLock(credentialsDir(env), () => change(read(env)));
 }
 
 /** The stored login for `server` (a normalized URL), or null. */
@@ -174,9 +160,10 @@ export function storedLogins(env: Env): Readonly<Record<string, StoredLogin>> {
 
 /** Stores (or replaces) the login for `server`; returns the file's path. */
 export function saveLogin(env: Env, server: string, login: StoredLogin): string {
-  const file = read(env);
-  file.servers[server] = login;
-  return write(env, file);
+  return update(env, (file) => {
+    file.servers[server] = login;
+    return write(env, file);
+  });
 }
 
 /** Updates a stored login's expiry after the server confirmed it (no-op when the token changed meanwhile). */
@@ -188,21 +175,23 @@ export function updateLoginExpiry(
   clientName: string,
   checkedAt: number,
 ): void {
-  const file = read(env);
-  const login = file.servers[server];
-  if (!login || login.token !== token) return;
-  file.servers[server] = { ...login, expiresAt, clientName, checkedAt };
-  write(env, file);
+  update(env, (file) => {
+    const login = file.servers[server];
+    if (!login || login.token !== token) return;
+    file.servers[server] = { ...login, expiresAt, clientName, checkedAt };
+    write(env, file);
+  });
 }
 
 /** Removes the login for `server`; the removed login, or null when there was none. */
 export function removeLogin(env: Env, server: string): StoredLogin | null {
-  const file = read(env);
-  const login = file.servers[server] ?? null;
-  if (!login) return null;
-  delete file.servers[server];
-  write(env, file);
-  return login;
+  return update(env, (file) => {
+    const login = file.servers[server] ?? null;
+    if (!login) return null;
+    delete file.servers[server];
+    write(env, file);
+    return login;
+  });
 }
 
 /** The key of a token's status: a hash of the server and the token, never the token. */
@@ -225,9 +214,10 @@ export function writeTokenStatus(
   status: TokenStatus,
 ): void {
   try {
-    const file = read(env);
-    file.tokenStatus[tokenStatusKey(server, token)] = status;
-    write(env, file);
+    update(env, (file) => {
+      file.tokenStatus[tokenStatusKey(server, token)] = status;
+      write(env, file);
+    });
   } catch {
     // a cache never fails a command
   }
