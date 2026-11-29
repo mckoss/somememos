@@ -33,8 +33,9 @@ The Postgres service runs the Postgres 16 image (`ghcr.io/railwayapp-templates/p
 | `SOMEMEMOS_DATA_DIR` | with `DATABASE_URL` | Absolute path of the directory holding the brains' repositories; on a persistent volume. |
 | `SOMEMEMOS_TOKEN` | single-user mode, with `DATABASE_URL` | Bearer token(s), comma-separated. Each is a raw token of at least 24 characters, or `sha256:<64 hex digits>`, the SHA-256 of one, so the raw token need not be stored in the environment. Ignored in accounts mode (the start-up log says so). |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | for accounts mode | The Google OAuth client ([below](#accounts-mode-sign-in-with-google)). Both set: accounts mode. Neither: single-user mode. One alone: the configuration is invalid. |
-| `SOMEMEMOS_ALLOWED_EMAILS` | no | Accounts mode: comma-separated addresses; only they can sign in. Unset: anyone with a Google account. |
+| `SOMEMEMOS_ALLOWED_EMAILS` | no | Accounts mode: comma-separated addresses; only they can sign in, and only their accounts' sessions and tokens are accepted (taking an address off cuts its account off at the next deploy; its data stays). Unset: anyone with a Google account. |
 | `SOMEMEMOS_OWNER_EMAIL` | no | Accounts mode: the account with this verified address adopts the brains a single-user server left. |
+| `SOMEMEMOS_SESSION_MAX_DAYS` | no | Accounts mode: days a browser session lasts from sign-in, however much it is used (default 180). |
 | `SOMEMEMOS_LIMIT_BRAINS` | no | Accounts mode: second brains per account (default 100). |
 | `SOMEMEMOS_LIMIT_NOTES` | no | Accounts mode: notes with text per account, over all its brains (default 100000). |
 | `SOMEMEMOS_LIMIT_NAME_RECORDS` | no | Accounts mode: accepted name records (creates, renames, moves, deletes) per account (default 1000000). |

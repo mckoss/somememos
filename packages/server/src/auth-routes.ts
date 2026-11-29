@@ -49,8 +49,6 @@ import { normalizeUserCode, sameSecret } from './secrets.js';
 export const SIGN_IN_COOKIE = 'somememos_signin';
 /** The second brain every account gets at its first sign-in. */
 export const FIRST_BRAIN = 'main';
-/** The session cookie's lifetime in the browser; the server ends idle sessions itself. */
-const SESSION_COOKIE_SECONDS = 400 * 24 * 3600;
 
 export interface AuthRoutesOptions {
   readonly mode: AuthMode;
@@ -296,7 +294,8 @@ export class AuthRoutes {
     });
     headers.append(
       'set-cookie',
-      cookie(url, SESSION_COOKIE, session, { maxAge: SESSION_COOKIE_SECONDS }),
+      // The browser keeps it as long as the session can last; the server ends idle ones itself.
+      cookie(url, SESSION_COOKIE, session, { maxAge: this.accounts.sessionMaxSeconds }),
     );
     headers.set('location', pending.returnTo);
     headers.set('cache-control', 'no-store');

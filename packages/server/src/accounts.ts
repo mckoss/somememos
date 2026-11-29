@@ -6,8 +6,9 @@
 // - An account is its OpenID Connect subject id; its address and display
 //   name are updated at each sign-in and never identify it.
 // - A browser that signs in becomes a client of kind `browser` with one
-//   session. The session ends after `SESSION_IDLE_SECONDS` without use or at
-//   sign-out (which also revokes that browser client).
+//   session. The session ends after `SESSION_IDLE_SECONDS` without use,
+//   `sessionMaxSeconds` after it was opened (180 days by default) whatever
+//   its use, or at sign-out (which also revokes that browser client).
 // - A client of kind `token` holds one bearer token, handed out once, with
 //   an expiry the owner chose (30, 90 or 365 days). Only the owner, signed
 //   in, can rename, renew or revoke a client; no client can extend itself.
@@ -22,6 +23,8 @@ import { digest, newId, newSecret, newUserCode, normalizeUserCode } from './secr
 
 /** A session ends after this long without use (30 days). */
 export const SESSION_IDLE_SECONDS = 30 * 24 * 3600;
+/** A session ends this long after it was opened, however much it is used (180 days). */
+export const DEFAULT_SESSION_MAX_SECONDS = 180 * 24 * 3600;
 /** A sign-in must come back within this long (10 minutes). */
 export const SIGN_IN_SECONDS = 600;
 /** A device code is good for this long (10 minutes). */
@@ -73,6 +76,8 @@ export interface ClientView extends ClientInfo {
 export interface AccountsOptions {
   readonly pool: pg.Pool;
   readonly now: () => number;
+  /** A session's absolute lifetime, in seconds (default `DEFAULT_SESSION_MAX_SECONDS`). */
+  readonly sessionMaxSeconds?: number;
 }
 
 interface ClientRow {
@@ -172,10 +177,19 @@ export interface DeviceRequest {
 export class Accounts {
   private readonly pool: pg.Pool;
   private readonly now: () => number;
+  /** A session's absolute lifetime, in seconds. */
+  readonly sessionMaxSeconds: number;
 
   constructor(options: AccountsOptions) {
     this.pool = options.pool;
     this.now = options.now;
+    this.sessionMaxSeconds = options.sessionMaxSeconds ?? DEFAULT_SESSION_MAX_SECONDS;
+  }
+
+  /** A live session was last used after `usedAfter` and opened after `openedAfter`. */
+  private liveSince(): { usedAfter: number; openedAfter: number } {
+    const now = this.now();
+    return { usedAfter: now - SESSION_IDLE_SECONDS, openedAfter: now - this.sessionMaxSeconds };
   }
 
   private async tx<T>(fn: (c: pg.PoolClient) => Promise<T>): Promise<T> {
@@ -298,18 +312,24 @@ export class Accounts {
       ClientRow & {
         session_hash: Buffer;
         last_session_use: string;
+        session_opened: string;
         email: string;
         display_name: string | null;
       }
     >(
-      `SELECT s.session_hash, s.last_used_at AS last_session_use, c.*, a.email, a.display_name
+      `SELECT s.session_hash, s.last_used_at AS last_session_use, s.created_at AS session_opened,
+              c.*, a.email, a.display_name
        FROM sessions s JOIN clients c USING (client_id) JOIN accounts a ON a.account_id = s.account_id
        WHERE s.session_hash = $1`,
       [hash],
     );
     const row = rows[0];
     if (!row || !timingSafeEqual(row.session_hash, hash)) return null;
-    if (row.revoked_at !== null || Number(row.last_session_use) + SESSION_IDLE_SECONDS <= now) {
+    if (
+      row.revoked_at !== null ||
+      Number(row.last_session_use) + SESSION_IDLE_SECONDS <= now ||
+      Number(row.session_opened) + this.sessionMaxSeconds <= now
+    ) {
       await this.pool.query('DELETE FROM sessions WHERE session_hash = $1', [hash]);
       return null;
     }
@@ -386,11 +406,12 @@ export class Accounts {
       ClientRow & { live: boolean; brain_name: string | null }
     >(
       `SELECT c.*, b.name AS brain_name,
-              EXISTS (SELECT 1 FROM sessions s WHERE s.client_id = c.client_id AND s.last_used_at > $2) AS live
+              EXISTS (SELECT 1 FROM sessions s WHERE s.client_id = c.client_id
+                        AND s.last_used_at > $2 AND s.created_at > $3) AS live
        FROM clients c LEFT JOIN server_brains b ON b.brain_id = c.last_change_brain AND b.owner_id = c.account_id
        WHERE c.account_id = $1 AND (c.kind = 'browser' OR c.token_hash IS NOT NULL)
        ORDER BY c.created_at DESC, c.client_id`,
-      [accountId, this.now() - SESSION_IDLE_SECONDS],
+      [accountId, this.liveSince().usedAfter, this.liveSince().openedAfter],
     );
     return rows.map((r) => this.view(r, r.live, r.brain_name, currentClientId));
   }
@@ -733,10 +754,11 @@ export class Accounts {
               (c.revoked_at IS NOT NULL
                OR (c.kind = 'token' AND (c.expires_at IS NULL OR c.expires_at <= $3))
                OR (c.kind = 'browser' AND NOT EXISTS (
-                     SELECT 1 FROM sessions s WHERE s.client_id = c.client_id AND s.last_used_at > $4))) AS passes
+                     SELECT 1 FROM sessions s WHERE s.client_id = c.client_id
+                       AND s.last_used_at > $4 AND s.created_at > $5))) AS passes
        FROM client_copies k JOIN clients c USING (client_id)
        WHERE k.owner_id = $1 AND k.copy_id = ANY($2::text[])`,
-      [accountId, ids, now, now - SESSION_IDLE_SECONDS],
+      [accountId, ids, now, this.liveSince().usedAfter, this.liveSince().openedAfter],
     );
     const others = rows.filter((r) => r.client_id !== client.id);
     if (others.some((r) => !r.passes)) throw mismatch();

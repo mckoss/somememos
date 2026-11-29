@@ -57,9 +57,17 @@ export function cookieOf(request: Request, name: string): string | null {
 /**
  * Accounts mode: a client token in the `Authorization` header, else the
  * session cookie. A request with an `Authorization` header is judged by it
- * alone (a bad token never falls back to a cookie).
+ * alone (a bad token never falls back to a cookie). With `allowedEmails`
+ * (`SOMEMEMOS_ALLOWED_EMAILS`), an account whose address is not on the list
+ * is refused on every request, by session or token alike: taking an address
+ * off the list cuts its account off at once, and putting it back restores it.
  */
-export function accountsAuthorizer(accounts: Accounts): Authorizer {
+export function accountsAuthorizer(
+  accounts: Accounts,
+  allowedEmails: readonly string[] | null = null,
+): Authorizer {
+  const allowed = (account: AccountInfo) =>
+    allowedEmails === null || allowedEmails.includes(account.email.toLowerCase());
   return {
     async authorize(request, info = {}) {
       const address = info.clientAddress ?? 'unknown';
@@ -67,12 +75,14 @@ export function accountsAuthorizer(accounts: Accounts): Authorizer {
         const token = bearerToken(request);
         if (token === null) return null;
         const found = await accounts.tokenClient(token, address);
-        return found ? { userId: found.account.id, via: 'token', ...found } : null;
+        return found && allowed(found.account)
+          ? { userId: found.account.id, via: 'token', ...found }
+          : null;
       }
       const cookie = cookieOf(request, SESSION_COOKIE);
       if (cookie === null) return null;
       const found = await accounts.session(cookie, address);
-      return found
+      return found && allowed(found.account)
         ? { userId: found.account.id, via: 'session', account: found.account, client: found.client }
         : null;
     },

@@ -280,17 +280,17 @@ A request with an `Authorization` header is judged by it alone: a bad token neve
 
 | Cookie | Set by | Attributes | Value |
 |---|---|---|---|
-| `somememos_session` | the sign-in callback | `Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=34560000` | 32 random bytes, base64url (43 characters); stored only as its SHA-256 |
+| `somememos_session` | the sign-in callback | `Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=15552000` (the session's absolute lifetime) | 32 random bytes, base64url (43 characters); stored only as its SHA-256 |
 | `somememos_signin` | `GET /auth/google` | `Path=/auth/google; HttpOnly; SameSite=Lax; Secure; Max-Age=600` | the sign-in's `state` |
 
-`Secure` is left out only when the request is to plain-http `localhost`, `127.0.0.1` or `[::1]` (tests). A session ends after **30 days without use** (any authorized request uses it) and at sign-out; the browser may keep the cookie longer, but the server no longer accepts it. Sign-out clears the cookie (`Max-Age=0`).
+`Secure` is left out only when the request is to plain-http `localhost`, `127.0.0.1` or `[::1]` (tests). A session ends after **30 days without use** (any authorized request uses it), **180 days after sign-in** however much it is used (`SOMEMEMOS_SESSION_MAX_DAYS`), and at sign-out; the server no longer accepts its cookie after that. Sign-out clears the cookie (`Max-Age=0`).
 
 **Same origin.** A request authorized by the session cookie whose method is not `GET` or `HEAD` must carry an `Origin` header naming this site, or `Sec-Fetch-Site: same-origin`; otherwise it is refused with 403 `cross-origin`. (Every `/api/brains…` request also needs `X-Somememos-Protocol: 2`, which a cross-site page cannot send without a preflight the server never grants.) Requests with a client token are not checked this way: a bearer header is never sent by a browser on its own.
 
 ### Accounts and second brains
 
 - An account is its Google subject id. Its address (verified, required) and display name are updated at each sign-in and never identify it. Nothing else from Google is kept, and no Google token is stored.
-- `SOMEMEMOS_ALLOWED_EMAILS`, when set, lets only those addresses sign in (compared case-insensitively); anyone else gets a plain page saying the server is private.
+- `SOMEMEMOS_ALLOWED_EMAILS`, when set, lets only those addresses sign in (compared case-insensitively); anyone else gets a plain page saying the server is private. It is checked on **every request** too, against the address the account last signed in with: taking an address off the list cuts that account off at once (its sessions and tokens answer 401 `unauthorized`), and its data stays; putting the address back restores its access. There is no other way to suspend an account.
 - The first sign-in of an account creates its first second brain, named `main`, with the default folder layout.
 - Brains that a single-user server left (with no account) are unreachable in accounts mode, except that the account whose verified address equals `SOMEMEMOS_OWNER_EMAIL` adopts them at each of its sign-ins (keeping their keys, repositories and history). A left brain whose name that account already uses stays where it is.
 - The public blog is unchanged: blog slugs are unique on the whole server (they are public addresses), and the slug check (`GET …/blog/slug`) says only whether a slug is taken, never by which brain or account.
@@ -402,6 +402,7 @@ A device code is good for 10 minutes and one token. Polls are limited per addres
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | The Google OAuth client. Both set: accounts mode; neither: single-user mode; one alone: misconfigured (503). |
 | `SOMEMEMOS_ALLOWED_EMAILS` | Optional, comma-separated addresses: only they can sign in. |
 | `SOMEMEMOS_OWNER_EMAIL` | Optional, one address: the account with this verified address adopts the brains a single-user server left. |
+| `SOMEMEMOS_SESSION_MAX_DAYS` | Optional: days a browser session lasts from sign-in, however much it is used (default 180; 1 to 3650). Sessions also end after 30 days without use. |
 | `SOMEMEMOS_LIMIT_BRAINS`, `SOMEMEMOS_LIMIT_NOTES`, `SOMEMEMOS_LIMIT_NAME_RECORDS`, `SOMEMEMOS_LIMIT_BYTES`, `SOMEMEMOS_LIMIT_REQUESTS`, `SOMEMEMOS_LIMIT_AUTH_REQUESTS` | The limits above (positive integers): 100, 100000, 1000000, 5368709120, 600 (per minute per account), 30 (per minute per address). |
 | `SOMEMEMOS_OIDC_ISSUER` | **Test only.** An OpenID Connect issuer in place of Google's (`https://accounts.google.com`), such as the stub in [packages/server/src/oidc-stub.testing.ts](../packages/server/src/oidc-stub.testing.ts); `http` is allowed only for `localhost`. The start-up log warns while it is set. Never set it in production. |
 

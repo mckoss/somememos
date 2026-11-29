@@ -105,7 +105,13 @@ import {
   type RequestOptions,
   type BrainContext,
 } from './brains.js';
-import { type AuthMode, DEFAULT_LIMITS, loadServerConfig, type ServerConfig } from './config.js';
+import {
+  type AuthMode,
+  DEFAULT_LIMITS,
+  DEFAULT_SESSION_MAX_DAYS,
+  loadServerConfig,
+  type ServerConfig,
+} from './config.js';
 import { ENGINE_ERROR_STATUS, HttpError } from './errors.js';
 import { noteHistory, pastVersion } from './history.js';
 import {
@@ -247,11 +253,21 @@ export function createApp(options: AppOptions): App {
     ? new PublicBlogs({ pool: service.pool, repoDir: (id) => service.repoDir(id) })
     : null;
   const accounts =
-    mode === 'accounts' && service ? new Accounts({ pool: service.pool, now: clock }) : null;
+    mode === 'accounts' && service
+      ? new Accounts({
+          pool: service.pool,
+          now: clock,
+          sessionMaxSeconds: (config?.sessionMaxDays ?? DEFAULT_SESSION_MAX_DAYS) * 86400,
+        })
+      : null;
   const oidc = mode === 'accounts' && config?.oidc ? new OidcClient(config.oidc) : null;
   const authorizer =
     options.authorizer ??
-    (accounts ? accountsAuthorizer(accounts) : config ? tokenAuthorizer(config.tokens) : null);
+    (accounts
+      ? accountsAuthorizer(accounts, config?.allowedEmails ?? null)
+      : config
+        ? tokenAuthorizer(config.tokens)
+        : null);
   const limiter = options.limiter ?? new FailureLimiter();
   const pageSize = config?.pageSize ?? 2000;
   const requestLimiter = new WindowLimiter(limits.requestsPerMinute);
