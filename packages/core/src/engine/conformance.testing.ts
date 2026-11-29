@@ -105,14 +105,24 @@ export function describeEngineConformance(
   factory: EngineHostFactory,
   options: EngineConformanceOptions = {},
 ): void {
-  const timeout = options.timeout ?? 60_000;
+  const env =
+    (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env ?? {};
+  // `SOMEMEMOS_TEST_TIMEOUT=600000` raises the per-test timeout (ms), for high run counts.
+  const envTimeout = Number(env.SOMEMEMOS_TEST_TIMEOUT ?? Number.NaN);
+  const timeout =
+    Number.isSafeInteger(envTimeout) && envTimeout > 0 ? envTimeout : (options.timeout ?? 60_000);
   const seeds = options.seeds ?? [1, 7];
   // `SOMEMEMOS_SYNC_RUNS=500` runs the generated properties at a higher count.
-  const envRuns = Number(
-    (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env
-      .SOMEMEMOS_SYNC_RUNS ?? Number.NaN,
-  );
+  const envRuns = Number(env.SOMEMEMOS_SYNC_RUNS ?? Number.NaN);
   const runs = Number.isSafeInteger(envRuns) && envRuns > 0 ? envRuns : (options.runs ?? 12);
+  // `SOMEMEMOS_SYNC_SEED=<seed> SOMEMEMOS_SYNC_PATH=<path>` replays a counterexample
+  // fast-check reported (narrow it with `-t` to the property that found it).
+  const envSeed = Number(env.SOMEMEMOS_SYNC_SEED ?? Number.NaN);
+  const replay = {
+    numRuns: runs,
+    ...(Number.isSafeInteger(envSeed) ? { seed: envSeed } : {}),
+    ...(env.SOMEMEMOS_SYNC_PATH ? { path: env.SOMEMEMOS_SYNC_PATH } : {}),
+  };
 
   describe(`engine conformance: ${name}`, () => {
     const hosts: EngineHost[] = [];
@@ -2548,7 +2558,7 @@ export function describeEngineConformance(
                   expect(reported[i]).toBe(failed);
                 }
               }),
-              { numRuns: runs },
+              replay,
             );
           },
         );
