@@ -475,6 +475,8 @@ export class AuthRoutes {
     }
     if (path === 'auth/device/token') {
       allow('POST');
+      // Polls are limited per address apart from the other sign-in endpoints (a poll every 5 s fits).
+      this.admit(`poll:${address}`);
       const { deviceCode } = await body(request, DeviceTokenBody);
       const poll = await this.accounts.pollDevice(deviceCode);
       if (poll.status === 'approved') {

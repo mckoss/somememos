@@ -92,6 +92,8 @@ export async function startServer(options: {
   databaseUrl: string;
   dataDir: string;
   token: string;
+  /** More environment for the server (accounts mode: the Google variables and a stub issuer). */
+  env?: Readonly<Record<string, string>>;
 }): Promise<RunningServer> {
   const child: ChildProcess = spawn(process.execPath, ['build'], {
     cwd: WEB_DIR,
@@ -105,6 +107,7 @@ export async function startServer(options: {
       BODY_SIZE_LIMIT: '34M',
       // Small pages, so a first download takes several rounds (progress, paging).
       SOMEMEMOS_MAX_PAGE: '10',
+      ...options.env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
