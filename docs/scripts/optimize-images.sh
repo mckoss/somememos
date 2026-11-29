@@ -7,7 +7,7 @@ set -euo pipefail
 raw=node_modules/.cache/somememos-docs/raw
 out=docs/images
 mkdir -p "$out"
-for name in phone-import-roles phone-hot phone-browse phone-new phone-note phone-sync-plan \
+for name in phone-import-roles phone-hot phone-browse phone-new-note phone-note phone-sync-plan \
   phone-sync-connected desktop-search-breakdown desktop-browse-actions desktop-editor \
   desktop-publish; do
   convert "$raw/$name.png" -strip -colors 96 -define png:compression-level=9 "$out/$name.png"
