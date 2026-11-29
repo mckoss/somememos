@@ -98,6 +98,15 @@ describe('import helpers', () => {
     ]);
   });
 
+  it('classifies guidance for agents', () => {
+    const roles = { memo: ['memos/'], guide: ['AGENTS.md', 'preferences/', 'skills/'] };
+    const out = classifyForImport(
+      ['AGENTS.md', 'preferences/editor.md', 'skills/tidy/SKILL.md', 'memos/a.md', 'b.md'],
+      roles,
+    );
+    expect([...out.values()]).toEqual(['guide', 'guide', 'guide', 'memo', 'none']);
+  });
+
   it('treats every markdown file as a memo when no roles are declared', () => {
     expect([...classifyForImport(['a.md', 'x/b.md'], {}).values()]).toEqual(['memo', 'memo']);
   });

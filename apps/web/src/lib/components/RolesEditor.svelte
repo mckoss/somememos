@@ -21,6 +21,11 @@
       hint: 'Dated posts you can publish. Private until a post says published: true.',
     },
     {
+      role: 'guide',
+      label: 'Guidance for agents',
+      hint: 'Instructions, preferences and skills your agents read. Searchable; kept out of Hot, Trending and Neglected.',
+    },
+    {
       role: 'excluded',
       label: 'Excluded (private)',
       hint: 'Never imported, indexed, logged or shown. Use it for private folders.',

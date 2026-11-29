@@ -343,11 +343,17 @@ class BrainConnection {
     const operation = changeOperation(target, method);
     if (operation) {
       if (method === 'updateConfig' || method === 'reset') this.config = value as BrainConfig;
-      // A folder move that rewrote role patterns, or starting again from the
-      // server, changed the config in the worker.
+      // A folder move that rewrote role patterns, guide patterns added for
+      // agents, or starting again from the server, changed the config in the
+      // worker.
       const rewrote =
-        method === 'move' &&
-        ((value as { rolePatterns?: readonly unknown[] } | null)?.rolePatterns?.length ?? 0) > 0;
+        (method === 'move' &&
+          ((value as { rolePatterns?: readonly unknown[] } | null)?.rolePatterns?.length ?? 0) >
+            0) ||
+        // Adding the guidance places for agents may add guide patterns.
+        (method === 'createGuidance' &&
+          ((value as { addedPatterns?: readonly unknown[] } | null)?.addedPatterns?.length ?? 0) >
+            0);
       if (rewrote || method === 'syncRestart') {
         this.config = (await (this.local as Transport).call('host', 'config', [])) as BrainConfig;
       }

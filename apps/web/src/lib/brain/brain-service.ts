@@ -106,6 +106,7 @@ const CHANGE_METHODS: ReadonlySet<string> = new Set([
   'commit',
   'importLog',
   'ensureDiary',
+  'createGuidance',
   'index',
 ]);
 
