@@ -13,6 +13,7 @@ import { normalizeDanglingKey } from '../markdown/resolve.js';
 import { isNoteId, isObjectId } from '../names/ids.js';
 import {
   createLinkRecord,
+  createNoteRecord,
   deleteRecord,
   moveRecord,
   renameRecord,
@@ -456,11 +457,25 @@ export function createEngine(options: EngineOptions): Engine {
     if (found) {
       if (found.notePath === null) {
         // An unplaced note by id (a dangling target or a deleted note): only
-        // a path places it.
-        throw new EngineError('not-found', 'that note has no folder; save it by path', ref);
+        // a path places it, given as `placeAt` (a restore), keeping its id.
+        if (opts.placeAt === undefined) {
+          throw new EngineError('not-found', 'that note has no folder; save it by path', ref);
+        }
+        if (ctx.isExcludedObject(table, found.id)) {
+          throw new EngineError('excluded', 'that path is excluded from somememos', null);
+        }
+        path = normalizeNotePath(opts.placeAt);
+        const folders = ensureFolders(table, markdown.dirName(path), ctx.newId);
+        if (!folders.ok) throw nameError(folders.rejection, path);
+        createRecords = [
+          ...folders.records,
+          createNoteRecord(found.id, folders.folder, markdown.stripMd(markdown.baseName(path))),
+        ];
+        id = found.id;
+      } else {
+        id = found.id;
+        path = found.notePath;
       }
-      id = found.id;
-      path = found.notePath;
     } else {
       path = normalizeNotePath(ref);
       const c = ctx.createRecords(table, path);

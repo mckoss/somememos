@@ -542,8 +542,16 @@ export function createApp(options: AppOptions): App {
           await withBrain(async (ctx) => {
             const id = await noteIdOf(ctx, ref);
             const past = await pastVersion(ctx, id, commit);
+            // A deleted note comes back at its last path (else where that version had it), keeping its id.
+            const { table } = await ctx.names();
+            let placeAt: string | undefined;
+            if (table.path(id) === null) {
+              const { names: changes } = await noteHistory(ctx, id, 1000);
+              placeAt = changes.find((c) => c.path !== null)?.path ?? past.path ?? undefined;
+            }
             const opts = {
               ...(baseHash !== undefined ? { baseHash } : {}),
+              ...(placeAt !== undefined ? { placeAt } : {}),
               message: message ?? `restore to the version of ${past.commit.slice(0, 12)}`,
             };
             // A version 1 version is visible text: read it back at the current names.

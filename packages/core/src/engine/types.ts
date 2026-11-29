@@ -302,6 +302,12 @@ export interface SaveNoteOptions {
    * typed before a rename still finds its note. Default: the current names.
    */
   readonly asOf?: number;
+  /**
+   * For a note named by id that has no folder (a deleted note, a dangling
+   * target): the path to place it at, creating folders, keeping its id (a
+   * restore of a deleted note). Ignored for a placed note.
+   */
+  readonly placeAt?: string;
 }
 
 export interface ChangeOptions {
