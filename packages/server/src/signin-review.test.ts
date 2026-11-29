@@ -110,6 +110,57 @@ describePg('the client address behind a proxy (finding 4)', () => {
   });
 });
 
+describePg('cookies over https (finding 6)', () => {
+  const SITE = 'https://memos.example.test';
+
+  it('uses __Host- names over https, sends HSTS, and refuses a doubled session cookie', async () => {
+    const s = await accountsServer();
+    s.issuer.user = ADA;
+    const send = (path: string, headers: Record<string, string> = {}, init: RequestInit = {}) =>
+      s.app.handle(new Request(`${SITE}${path}`, { ...init, headers }), {
+        clientAddress: '127.0.0.1',
+      });
+    const start = await send('/auth/google?return=/');
+    expect(start.status).toBe(302);
+    const signInLine = start.headers.getSetCookie()[0] as string;
+    expect(signInLine).toMatch(/^__Host-somememos_signin=[^;]+; Path=\/; .*Secure/);
+    expect(start.headers.get('strict-transport-security')).toBe('max-age=31536000');
+    const state = setCookie(start.headers, '__Host-somememos_signin') as string;
+    const callback = new URL(await s.authorize(start.headers.get('location') as string));
+    // The plain name is not read over https.
+    const plain = await send(`${callback.pathname}${callback.search}`, {
+      cookie: `somememos_signin=${state}`,
+    });
+    expect(plain.status).toBe(400);
+    const done = await send(`${callback.pathname}${callback.search}`, {
+      cookie: `__Host-somememos_signin=${state}`,
+    });
+    expect(done.status).toBe(303);
+    const line = done.headers.getSetCookie().find((l) => l.includes('session')) as string;
+    expect(line).toMatch(
+      /^__Host-somememos_session=[^;]+; Path=\/; .*HttpOnly; SameSite=Lax; Secure/,
+    );
+    expect(line).not.toMatch(/Domain=/i);
+    const session = setCookie(done.headers, '__Host-somememos_session') as string;
+
+    const brains = (cookie: string) => send('/api/brains', { cookie, 'x-somememos-protocol': '2' });
+    expect((await brains(`__Host-somememos_session=${session}`)).status).toBe(200);
+    expect((await brains(`somememos_session=${session}`)).status).toBe(401);
+    const doubled = await brains(
+      `__Host-somememos_session=${session}; __Host-somememos_session=planted`,
+    );
+    expect(doubled.status).toBe(400);
+    expect(((await doubled.json()) as { error: { code: string } }).error.code).toBe(
+      'duplicate-cookie',
+    );
+    expect(doubled.headers.get('strict-transport-security')).toBe('max-age=31536000');
+
+    // Plain-http localhost (tests) keeps the plain names and sends no HSTS.
+    const local = await s.fetch('GET', '/api/auth/me');
+    expect(local.headers.get('strict-transport-security')).toBeNull();
+  });
+});
+
 describePg('copy ids on the Clients page (finding 3)', () => {
   it("lists each client's copy ids, so the owner can see which client holds which copy", async () => {
     const s = await accountsServer();

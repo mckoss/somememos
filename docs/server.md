@@ -267,7 +267,7 @@ PLAN.md section 8, "Sign-in and client tokens". The code is [packages/server/src
 | | Single-user mode | Accounts mode |
 |---|---|---|
 | On when | `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are both unset | both are set |
-| A request is authorized by | `Authorization: Bearer <SOMEMEMOS_TOKEN>` | a client token (`Authorization: Bearer smm_…`), or the session cookie `somememos_session` |
+| A request is authorized by | `Authorization: Bearer <SOMEMEMOS_TOKEN>` | a client token (`Authorization: Bearer smm_…`), or the session cookie (`__Host-somememos_session`) |
 | `SOMEMEMOS_TOKEN` | required | not accepted (the start-up log says so) |
 | Brains reached | every brain without an account | the authenticated account's brains only |
 | `GET /api/health` → `auth.mode` | `single` | `accounts` |
@@ -280,10 +280,10 @@ A request with an `Authorization` header is judged by it alone: a bad token neve
 
 | Cookie | Set by | Attributes | Value |
 |---|---|---|---|
-| `somememos_session` | the sign-in callback | `Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=15552000` (the session's absolute lifetime) | 32 random bytes, base64url (43 characters); stored only as its SHA-256 |
-| `somememos_signin` | `GET /auth/google` | `Path=/auth/google; HttpOnly; SameSite=Lax; Secure; Max-Age=600` | the sign-in's `state` |
+| `__Host-somememos_session` | the sign-in callback | `Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=15552000` (the session's absolute lifetime) | 32 random bytes, base64url (43 characters); stored only as its SHA-256 |
+| `__Host-somememos_signin` | `GET /auth/google` | `Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=600` | the sign-in's `state` |
 
-`Secure` is left out only when the request is to plain-http `localhost`, `127.0.0.1` or `[::1]` (tests). A session ends after **30 days without use** (any authorized request uses it), **180 days after sign-in** however much it is used (`SOMEMEMOS_SESSION_MAX_DAYS`), and at sign-out; the server no longer accepts its cookie after that. Sign-out clears the cookie (`Max-Age=0`).
+The `__Host-` prefix means a browser accepts the cookie only from this host over https, with `Path=/` and no `Domain`, so a sibling subdomain or a plain-http answer cannot plant one. On plain-http `localhost`, `127.0.0.1` or `[::1]` (tests) the cookies are named `somememos_session` and `somememos_signin`, without `Secure`; the plain names are never read over https. A request that carries the session cookie (or the sign-in cookie) more than once is refused: 400 `duplicate-cookie` (a page, on the sign-in pages). Over https in accounts mode every answer of the API and the sign-in pages carries `Strict-Transport-Security: max-age=31536000` (not for subdomains). A session ends after **30 days without use** (any authorized request uses it), **180 days after sign-in** however much it is used (`SOMEMEMOS_SESSION_MAX_DAYS`), and at sign-out; the server no longer accepts its cookie after that. Sign-out clears the cookie (`Max-Age=0`).
 
 **Same origin.** A request authorized by the session cookie whose method is not `GET` or `HEAD` must carry an `Origin` header naming this site, or `Sec-Fetch-Site: same-origin`; otherwise it is refused with 403 `cross-origin`. (Every `/api/brains…` request also needs `X-Somememos-Protocol: 2`, which a cross-site page cannot send without a preflight the server never grants.) Requests with a client token are not checked this way: a bearer header is never sent by a browser on its own.
 
@@ -313,8 +313,8 @@ Browser navigations, answered with redirects or plain HTML pages (no script, `Co
 
 | Route | Does |
 |---|---|
-| `GET /auth/google?return=<path>` | Starts a sign-in: 302 to Google's authorization address (scope `openid email profile`, PKCE `S256`, `state`, `nonce`, `prompt=select_account`) and sets `somememos_signin`. `return` is a path on this site (starting with one `/`); anything else becomes `/`. 503 page when Google cannot be reached |
-| `GET /auth/google/callback?code=&state=` | Google's redirect back. The `state` must equal the sign-in cookie and name a sign-in started here less than 10 minutes ago and not used yet; the code is exchanged with the PKCE verifier, and the ID token's issuer, audience, expiry, nonce and signature are checked. Then: 303 to the `return` path with `somememos_session` set. Otherwise a page: 400 (cancelled, a used, forged or expired sign-in, a refused ID token), 403 ("Email address not verified", or "This server is private" for an address not on the allowed list) |
+| `GET /auth/google?return=<path>` | Starts a sign-in: 302 to Google's authorization address (scope `openid email profile`, PKCE `S256`, `state`, `nonce`, `prompt=select_account`) and sets the sign-in cookie. `return` is a path on this site (starting with one `/`); anything else becomes `/`. 503 page when Google cannot be reached |
+| `GET /auth/google/callback?code=&state=` | Google's redirect back. The `state` must equal the sign-in cookie and name a sign-in started here less than 10 minutes ago and not used yet; the code is exchanged with the PKCE verifier, and the ID token's issuer, audience, expiry, nonce and signature are checked. Then: 303 to the `return` path with the session cookie set. Otherwise a page: 400 (cancelled, a used, forged or expired sign-in, a refused ID token), 403 ("Email address not verified", or "This server is private" for an address not on the allowed list) |
 | `POST /auth/sign-out` | A form for pages without script: ends the session (from this site only) and 303 to `/` |
 | `GET /auth/device?code=XXXX-XXXX` | The device approval page. Signed out: 303 to `/auth/google?return=…` and back. Without `code`: a form to type it. With a code that names no waiting request: 404 page (and counts as a guess). Otherwise the request: its code, the name the machine gave itself (marked unverified), the address it asked from and when, and a form to name the client (default: the machine's name), pick the expiry (30, 90, 365 days; 90 checked) and approve or refuse |
 | `POST /auth/device` | The owner's decision, `application/x-www-form-urlencoded`: `code`, `decision` (`approve` \| `refuse`), `name`, `days`. Signed in, from this site only (403 page otherwise). 200 page "Approved" or "Refused"; 404 page when the code no longer waits |
@@ -383,6 +383,7 @@ A device code is good for 10 minutes and one token. Polls are limited per addres
 | Status | Code | When |
 |---|---|---|
 | 400 | `authorization-pending`, `slow-down`, `access-denied`, `expired-token`, `invalid-grant` | device token polls (above) |
+| 400 | `duplicate-cookie` | the request carries the session cookie more than once (clear the site's cookies and sign in again) |
 | 401 | `unauthorized` | no valid client token or session ("sign in, or send a valid client token") |
 | 403 | `client-mismatch` | the request names a copy id or client id of another client of the account |
 | 403 | `cross-origin` | a cookie-authorized request that changes state, from another site or without `Origin` |

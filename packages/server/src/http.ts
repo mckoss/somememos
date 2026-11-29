@@ -85,7 +85,7 @@ import {
   SESSION_COOKIE,
   WindowLimiter,
   accountsAuthorizer,
-  cookieOf,
+  siteCookie,
   tokenAuthorizer,
   type Authorizer,
   type Principal,
@@ -186,6 +186,9 @@ export interface AppOptions {
   /** Where to log; default `console`. */
   readonly log?: Pick<Console, 'error' | 'info' | 'warn'>;
 }
+
+/** How long a browser keeps to https for this site once told (one year). */
+export const HSTS_SECONDS = 365 * 24 * 3600;
 
 /** The header every brain route answers with: the mutation number the response reflects. */
 export const MUTATION_HEADER = 'X-Somememos-Mutation';
@@ -815,7 +818,7 @@ export function createApp(options: AppOptions): App {
     }
   };
 
-  const handle = async (request: Request, info: RequestInfo = {}): Promise<Response> => {
+  const handleRequest = async (request: Request, info: RequestInfo = {}): Promise<Response> => {
     let url: URL;
     try {
       url = new URL(request.url);
@@ -843,7 +846,7 @@ export function createApp(options: AppOptions): App {
     const authenticate = async (optional: boolean): Promise<Principal | null> => {
       const presented =
         request.headers.has('authorization') ||
-        (mode === 'accounts' && cookieOf(request, SESSION_COOKIE) !== null);
+        (mode === 'accounts' && siteCookie(request, SESSION_COOKIE) !== null);
       if (optional && !presented) return null;
       const admission = limiter.admit(address);
       if (admission.kind === 'refuse') {
@@ -962,6 +965,24 @@ export function createApp(options: AppOptions): App {
       );
       return errorResponse(500, 'internal', 'the server failed to handle this request');
     }
+  };
+
+  /**
+   * Accounts mode over https: every answer says to use https only from now
+   * on (`Strict-Transport-Security`), so a later plain-http request, which
+   * could plant a cookie, is never made. Not for subdomains: they are not
+   * this server's to promise.
+   */
+  const handle = async (request: Request, info: RequestInfo = {}): Promise<Response> => {
+    const response = await handleRequest(request, info);
+    if (mode === 'accounts' && request.url.startsWith('https:')) {
+      try {
+        response.headers.set('strict-transport-security', `max-age=${HSTS_SECONDS}`);
+      } catch {
+        // Immutable headers: left as they are.
+      }
+    }
+    return response;
   };
 
   return {

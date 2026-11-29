@@ -29,7 +29,9 @@ import {
   type Principal,
   SESSION_COOKIE,
   type WindowLimiter,
-  cookieOf,
+  cookieName,
+  insecureLocal,
+  siteCookie,
 } from './auth.js';
 import type { BrainService } from './brains.js';
 import type { AuthMode } from './config.js';
@@ -45,7 +47,7 @@ import {
 import { body, json, readBody } from './respond.js';
 import { normalizeUserCode, sameSecret } from './secrets.js';
 
-/** The cookie that carries a sign-in's state from `/auth/google` to its callback. */
+/** The cookie that carries a sign-in's state from `/auth/google` to its callback (`__Host-` over https). */
 export const SIGN_IN_COOKIE = 'somememos_signin';
 /** The second brain every account gets at its first sign-in. */
 export const FIRST_BRAIN = 'main';
@@ -68,21 +70,15 @@ export interface AuthRoutesOptions {
   readonly log: Pick<Console, 'error' | 'info' | 'warn'>;
 }
 
-/** True when the request is to plain-http localhost (tests): cookies then go without `Secure`. */
-function insecureLocal(url: URL): boolean {
-  return url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
-}
-
-/** A `Set-Cookie` value with the attributes every cookie here has. */
-export function cookie(
-  url: URL,
-  name: string,
-  value: string,
-  options: { maxAge: number; path?: string },
-): string {
+/**
+ * A `Set-Cookie` value with the attributes every cookie here has, for cookie
+ * `name` (its plain name: `__Host-<name>` wherever it is `Secure`, which
+ * also requires `Path=/` and no `Domain`).
+ */
+export function cookie(url: URL, name: string, value: string, options: { maxAge: number }): string {
   return [
-    `${name}=${value}`,
-    `Path=${options.path ?? '/'}`,
+    `${cookieName(url, name)}=${value}`,
+    'Path=/',
     `Max-Age=${options.maxAge}`,
     'HttpOnly',
     'SameSite=Lax',
@@ -140,7 +136,7 @@ export class AuthRoutes {
 
   /** The signed-in browser of a request (session cookie), or null. */
   private async sessionOf(request: Request, address: string): Promise<Principal | null> {
-    if (!this.o.authorizer || cookieOf(request, SESSION_COOKIE) === null) return null;
+    if (!this.o.authorizer || siteCookie(request, SESSION_COOKIE) === null) return null;
     const principal = await this.o.authorizer.authorize(request, { clientAddress: address });
     return principal?.via === 'session' ? principal : null;
   }
@@ -209,10 +205,7 @@ export class AuthRoutes {
       headers: {
         location: location.href,
         'cache-control': 'no-store',
-        'set-cookie': cookie(url, SIGN_IN_COOKIE, checks.state, {
-          maxAge: 600,
-          path: '/auth/google',
-        }),
+        'set-cookie': cookie(url, SIGN_IN_COOKIE, checks.state, { maxAge: 600 }),
       },
     });
   }
@@ -222,7 +215,7 @@ export class AuthRoutes {
     // from everyone behind one proxy) cannot stop a sign-in already under way.
     this.admit(`callback:${address}`);
     const url = new URL(request.url);
-    const clearSignIn = cookie(url, SIGN_IN_COOKIE, '', { maxAge: 0, path: '/auth/google' });
+    const clearSignIn = cookie(url, SIGN_IN_COOKIE, '', { maxAge: 0 });
     const headers = new Headers({ 'set-cookie': clearSignIn });
     const invalid = () =>
       messagePage(
@@ -240,7 +233,7 @@ export class AuthRoutes {
       );
     }
     const state = url.searchParams.get('state');
-    const cookieState = cookieOf(request, SIGN_IN_COOKIE);
+    const cookieState = siteCookie(request, SIGN_IN_COOKIE);
     if (state === null || cookieState === null || !sameSecret(state, cookieState)) return invalid();
     const pending = await this.accounts.takeSignIn(state);
     if (!pending) return invalid();
@@ -310,7 +303,7 @@ export class AuthRoutes {
 
   private async signOut(request: Request, as: { location: string } | null): Promise<Response> {
     const url = new URL(request.url);
-    const value = cookieOf(request, SESSION_COOKIE);
+    const value = siteCookie(request, SESSION_COOKIE);
     const signedOut = value !== null && (await this.accounts.endSession(value));
     const clear = cookie(url, SESSION_COOKIE, '', { maxAge: 0 });
     if (as) {

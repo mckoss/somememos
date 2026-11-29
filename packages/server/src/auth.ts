@@ -13,6 +13,7 @@
 
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { AccountInfo, Accounts, ClientInfo } from './accounts.js';
+import { HttpError } from './errors.js';
 
 /**
  * The one user of a single-user server. Brains with this owner have no
@@ -21,8 +22,57 @@ import type { AccountInfo, Accounts, ClientInfo } from './accounts.js';
  */
 export const OWNER_ID = 'owner';
 
-/** The session cookie of accounts mode. */
+/**
+ * The session cookie of accounts mode, by its plain name: over https it is
+ * `__Host-somememos_session` (`cookieName`).
+ */
 export const SESSION_COOKIE = 'somememos_session';
+
+/** True when `url` is plain-http localhost (tests): cookies then go without `Secure` or `__Host-`. */
+export function insecureLocal(url: URL): boolean {
+  return url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+}
+
+/**
+ * A cookie's name on the site of `url`: `__Host-<name>` wherever cookies are
+ * `Secure` (everywhere but plain-http localhost), so that only this host,
+ * over https, can set it; a sibling subdomain or a plain-http response
+ * cannot plant one. The plain name is never read there.
+ */
+export function cookieName(url: URL, name: string): string {
+  return insecureLocal(url) ? name : `__Host-${name}`;
+}
+
+/** Every value of cookie `name` in the request, in order. */
+export function cookieValues(request: Request, name: string): string[] {
+  const header = request.headers.get('cookie');
+  if (!header) return [];
+  const values: string[] = [];
+  for (const part of header.split(';')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    if (part.slice(0, i).trim() === name) values.push(part.slice(i + 1).trim());
+  }
+  return values;
+}
+
+/**
+ * The value of this site's cookie `name` (by its plain name; see
+ * `cookieName`), or null. A request that carries it more than once is
+ * refused (400 `duplicate-cookie`): which one the browser meant is unknown,
+ * and a second one is how a planted cookie would show.
+ */
+export function siteCookie(request: Request, name: string): string | null {
+  const values = cookieValues(request, cookieName(new URL(request.url), name));
+  if (values.length > 1) {
+    throw new HttpError(
+      400,
+      'duplicate-cookie',
+      "the request carries this site's cookie more than once: clear this site's cookies and sign in again",
+    );
+  }
+  return values[0] || null;
+}
 
 export interface Principal {
   /** The owner brains are scoped to: `OWNER_ID`, or an account id. */
@@ -40,18 +90,6 @@ export interface Authorizer {
     request: Request,
     info?: { readonly clientAddress?: string },
   ): Principal | null | Promise<Principal | null>;
-}
-
-/** A cookie of the request, or null. */
-export function cookieOf(request: Request, name: string): string | null {
-  const header = request.headers.get('cookie');
-  if (!header) return null;
-  for (const part of header.split(';')) {
-    const i = part.indexOf('=');
-    if (i < 0) continue;
-    if (part.slice(0, i).trim() === name) return part.slice(i + 1).trim() || null;
-  }
-  return null;
 }
 
 /**
@@ -79,7 +117,7 @@ export function accountsAuthorizer(
           ? { userId: found.account.id, via: 'token', ...found }
           : null;
       }
-      const cookie = cookieOf(request, SESSION_COOKIE);
+      const cookie = siteCookie(request, SESSION_COOKIE);
       if (cookie === null) return null;
       const found = await accounts.session(cookie, address);
       return found && allowed(found.account)
