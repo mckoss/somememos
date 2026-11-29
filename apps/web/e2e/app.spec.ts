@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from '@playwright/test';
+import { names } from '../../../packages/core/src/index.ts';
 import {
   activityTab,
   clientGo,
@@ -177,16 +178,18 @@ test('create a note from a link to a note that does not exist yet', async ({ pag
   const missing = page.locator('.prose a.wikilink-missing', { hasText: 'Compost Tea' });
   await expect(missing).toBeVisible();
   await missing.click();
-  await expect(page.getByRole('heading', { name: /New note/ })).toContainText(
-    'memos/Compost Tea.md',
-  );
+  // The editor proposes a name by the rule, and writing it claims the link.
+  await expect(page.getByRole('heading', { level: 1, name: 'New note' })).toBeVisible();
+  await expect(page.getByLabel('Name', { exact: true })).toHaveValue('compost-tea');
+  await expect(page.getByTestId('new-path')).toHaveText('It will be memos/compost-tea.md');
+  await typeAtEnd(page, 'Steep for a day.');
   await page.getByRole('button', { name: 'Create' }).click();
   await expect(page.getByText('Created.')).toBeVisible();
-  expect((await readQuiet(page, 'memos/Compost Tea.md')).text).toBe('# Compost Tea\n\n');
+  expect((await readQuiet(page, 'memos/compost-tea.md')).text).toBe('Steep for a day.');
 
   // The link now resolves.
   await clientGo(page, `/note/${note.path}`);
-  await expect(page.locator('.prose a.wikilink', { hasText: 'Compost Tea' })).not.toHaveClass(
+  await expect(page.locator('.prose a.wikilink', { hasText: 'compost-tea' })).not.toHaveClass(
     /wikilink-missing/,
   );
 });
@@ -226,18 +229,17 @@ test('a conflicting save shows both versions and keeps typed text', async ({ pag
 test('publishing a blog post only toggles its front matter', async ({ page }) => {
   await importBrain(page, { blog: true });
   await clientGo(page, '/new?folder=blog');
-  await expect(page.getByTestId('folder-gives')).toContainText('A blog post');
-  await page.getByLabel('Title').fill('Why Memos');
-  await page.getByRole('button', { name: 'Start writing' }).click();
-  await expect(page.getByRole('heading', { name: /New note/ })).toContainText(
+  await expect(page.getByTestId('new-note-role')).toContainText('A blog post');
+  await page.getByLabel('Name', { exact: true }).fill('Why Memos');
+  await expect(page.getByTestId('new-path')).toContainText(
     /blog\/\d{4}\/\d{4}-\d\d-\d\d-why-memos\.md/,
   );
-  await typeAtEnd(page, 'A post.');
+  await typeAtEnd(page, '# Why memos\n\nA post.');
   await page.getByRole('button', { name: 'Create' }).click();
   await expect(page.getByText('Created.')).toBeVisible();
   const path = decodeURIComponent(new URL(page.url()).pathname.replace(/^\/edit\//, ''));
   const original = (await readQuiet(page, path)).text;
-  expect(original).toBe('# Why Memos\n\nA post.');
+  expect(original).toBe('# Why memos\n\nA post.');
 
   await expect(page.getByTestId('publish-badge')).toHaveText('Draft');
   await page.getByRole('button', { name: 'Publish…' }).click();
@@ -264,8 +266,12 @@ test('rename and delete a note', async ({ page }) => {
   await clientGo(page, `/note/${note.path}`);
   await page.getByRole('button', { name: 'Rename' }).click();
   const dialog = page.getByRole('dialog', { name: 'Rename or move this note' });
-  const to = note.path.replace(/\.md$/, '-renamed.md');
-  await dialog.getByLabel('New path').fill(to);
+  const { folder, name } = (() => {
+    const i = note.path.lastIndexOf('/');
+    return { folder: note.path.slice(0, i + 1), name: note.path.slice(i + 1, -3) };
+  })();
+  await dialog.getByLabel('Name', { exact: true }).fill(`${name} renamed`);
+  const to = `${folder}${names.slugName(`${name} renamed`)}.md`;
   await dialog.getByRole('button', { name: 'Rename' }).click();
   await expect(page.locator('.meta .path')).toHaveText(to);
   expect(page.url()).toContain(encodeURI(to).replace(/#/g, '%23'));
@@ -296,7 +302,7 @@ test('no screen scrolls sideways', async ({ page }) => {
   await importBrain(page);
   await expectNoHorizontalScroll(page);
   const note = await someMemo(page);
-  for (const name of ['Search', 'Browse', 'Hot', 'New', 'More']) {
+  for (const name of ['Search', 'Browse', 'Hot', 'More']) {
     await nav(page, name);
     await page.waitForTimeout(150);
     await expectNoHorizontalScroll(page);
@@ -315,6 +321,9 @@ test('no screen scrolls sideways', async ({ page }) => {
   await expectNoHorizontalScroll(page);
   await clientGo(page, `/edit/${note.path}`);
   await expect(page.locator('.cm-content')).toBeVisible();
+  await expectNoHorizontalScroll(page);
+  await clientGo(page, '/new');
+  await expect(page.getByLabel('Name', { exact: true })).toBeVisible();
   await expectNoHorizontalScroll(page);
 });
 

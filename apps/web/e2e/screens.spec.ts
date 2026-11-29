@@ -94,10 +94,9 @@ test('screenshots of the main screens', async ({ page }, info) => {
   await page.getByRole('button', { name: 'Done' }).click();
 
   await clientGo(page, '/new?folder=blog');
-  await expect(page.getByTestId('folder-gives')).toContainText('A blog post');
-  await page.getByLabel('Title').fill('Why memos beat folders');
+  await expect(page.getByTestId('new-note-role')).toContainText('A blog post');
+  await page.getByLabel('Name', { exact: true }).fill('Why memos beat folders');
   await shot('13-new');
-  await page.getByRole('button', { name: 'Start writing' }).click();
   await typeAtEnd(page, 'Draft post body.');
   await page.getByRole('button', { name: 'Create' }).click();
   await expect(page.getByText('Created.')).toBeVisible();

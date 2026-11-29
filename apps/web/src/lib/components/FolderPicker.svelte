@@ -14,8 +14,9 @@
   // folder can be added in place, inside the chosen one.
   import { markdown } from '@somememos/core';
   import Icon from './Icon.svelte';
+  import NameField from './NameField.svelte';
   import {
-    checkName,
+    checkNewName,
     emptyMap,
     findFolder,
     folderCount,
@@ -128,7 +129,7 @@
   }
 
   function addNew() {
-    const checked = checkName(newName, 'folder');
+    const checked = checkNewName(newName, 'folder');
     if (!checked.ok) {
       newError = checked.reason;
       return;
@@ -137,7 +138,11 @@
     const inTree = findFolder(root, parent);
     const clash =
       (inTree && !nameIsFree(inTree, checked.name)) ||
-      added.some((a) => a.parent === parent && a.name.toLowerCase() === checked.name.toLowerCase());
+      added.some(
+        (a) =>
+          a.parent === parent &&
+          a.name.normalize('NFC').toLowerCase() === checked.name.normalize('NFC').toLowerCase(),
+      );
     if (clash) {
       newError = 'Something in that folder already has that name. Choose another.';
       return;
@@ -179,30 +184,27 @@
   {#if allowNew}
     {#if making}
       <div class="new-folder">
-        <label for="{name}-new">New folder in {chosenLabel}</label>
+        <NameField
+          id="{name}-new"
+          label="New folder in {chosenLabel}"
+          bind:value={newName}
+          bind:input
+          problem={newError}
+          onkeydown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              addNew();
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              making = false;
+            }
+          }}
+        />
         <div class="row">
-          <input
-            id="{name}-new"
-            type="text"
-            bind:this={input}
-            bind:value={newName}
-            autocomplete="off"
-            spellcheck="false"
-            onkeydown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                addNew();
-              } else if (e.key === 'Escape') {
-                e.preventDefault();
-                e.stopPropagation();
-                making = false;
-              }
-            }}
-          />
           <button type="button" onclick={addNew}>Add</button>
           <button type="button" class="ghost" onclick={() => (making = false)}>Cancel</button>
         </div>
-        {#if newError}<span class="problem" role="alert">{newError}</span>{/if}
       </div>
     {:else}
       <button type="button" class="add" onclick={startNew}>
@@ -322,15 +324,5 @@
   .new-folder {
     display: grid;
     gap: var(--space-1);
-  }
-
-  .new-folder .row input {
-    flex: 1 1 12rem;
-    inline-size: auto;
-  }
-
-  .problem {
-    color: var(--danger);
-    font-size: 0.85rem;
   }
 </style>

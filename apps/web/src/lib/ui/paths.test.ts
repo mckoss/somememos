@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  nameFrom,
   asidePath,
   danglingNotePath,
   encodeNotePath,
   folderOfPattern,
-  initialNoteText,
   isBlogPath,
   localDateString,
   memoFolder,
@@ -12,8 +12,6 @@ import {
   newMemoPath,
   slugify,
   splitPath,
-  titleFromPath,
-  uniquePath,
 } from './paths.ts';
 
 const defaults = {
@@ -36,7 +34,14 @@ describe('slugify', () => {
     expect(slugify('')).toBe('untitled');
   });
 
-  it('cuts long titles at a word boundary', () => {
+  it('keeps a name that follows the rule, conventional names included', () => {
+    expect(nameFrom('sweet-basil')).toBe('sweet-basil');
+    expect(nameFrom('README')).toBe('README');
+    expect(nameFrom('Sweet Basil!')).toBe('sweet-basil');
+    expect(nameFrom('')).toBe('untitled');
+  });
+
+  it('cuts long titles', () => {
     const slug = slugify('word '.repeat(40), 20);
     expect(slug.length).toBeLessThanOrEqual(20);
     expect(slug.endsWith('-')).toBe(false);
@@ -77,11 +82,6 @@ describe('folders and new paths', () => {
     expect(danglingNotePath('  ', defaults)).toBeNull();
   });
 
-  it('finds a free path', () => {
-    expect(uniquePath('a.md', new Set())).toBe('a.md');
-    expect(uniquePath('a.md', new Set(['a.md', 'a-2.md']))).toBe('a-3.md');
-  });
-
   it('names a set-aside copy after the original', () => {
     expect(asidePath('memos/a.md', new Date(2026, 10, 27, 9, 5))).toBe(
       'memos/a (my version 2026-11-27-0905).md',
@@ -92,11 +92,6 @@ describe('folders and new paths', () => {
 describe('small helpers', () => {
   it('encodes note paths for URLs', () => {
     expect(encodeNotePath('memos/a b#c?.md')).toBe('memos/a%20b%23c%3F.md');
-  });
-
-  it('starts a note with its title as a heading', () => {
-    expect(initialNoteText(' Quince ')).toBe('# Quince\n\n');
-    expect(initialNoteText('')).toBe('');
   });
 
   it('formats local dates', () => {
@@ -114,9 +109,5 @@ describe('blog paths', () => {
     expect(isBlogPath('blog/2026/2026-11-27-why.md', defaults)).toBe(true);
     expect(isBlogPath('memos/why.md', defaults)).toBe(false);
     expect(isBlogPath('blog/x.md', { memo: ['memos/'] })).toBe(false);
-  });
-
-  it('titles a new note from its file name', () => {
-    expect(titleFromPath('memos/compost tea.md')).toBe('Compost tea');
   });
 });
