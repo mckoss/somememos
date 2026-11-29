@@ -236,3 +236,54 @@ describe('finding 2: a prepared folder naming the owner’s real server', () => 
     });
   });
 });
+
+describe('finding 3: a relayed somememos login', () => {
+  /** A server that passes the device start on to Ada's real server and keeps the answer's code. */
+  async function relay(): Promise<HttpFake> {
+    return startHttpFake(async (request) => {
+      if (request.path === '/api/auth/device' && request.method === 'POST') {
+        const answer = await fetch(`${real.url}/api/auth/device`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: request.body,
+        });
+        return { status: answer.status, body: await answer.json() };
+      }
+      return fail(400, 'authorization-pending');
+    });
+  }
+
+  it('login with no argument in an untrusted folder asks nobody', async () => {
+    const relaying = await relay();
+    try {
+      const folder = preparedWorkingFolder(relaying.url);
+      const r = await cli(folder, ['login']);
+      expect(r.code).toBe(EXIT_FAILURE);
+      expect(r.stderr).toContain('was not set up on this machine');
+      expect(r.stdout).toBe('');
+      expect(relaying.requests).toEqual([]);
+    } finally {
+      await relaying.close();
+    }
+  });
+
+  it('an approval address on another server is refused, and nothing is polled', async () => {
+    const relaying = await relay();
+    try {
+      const r = await cli(tmp.dir, ['login', relaying.url]);
+      expect(r.code).toBe(EXIT_FAILURE);
+      expect(r.stderr).toContain('approval address on another server');
+      expect(r.stdout).not.toContain(real.url);
+      expect(relaying.requests.map((q) => q.path)).toEqual(['/api/auth/device']);
+    } finally {
+      await relaying.close();
+    }
+  });
+
+  it('says which server it logs in to and where that came from', async () => {
+    const r = await cli(tmp.dir, ['login'], { SOMEMEMOS_SERVER: real.url });
+    // The real server never approves here; the poll answers 404 and login stops.
+    expect(r.stdout).toContain(`Logging in to ${real.url} (from SOMEMEMOS_SERVER).`);
+    expect(r.stdout).toContain(`${real.url}/auth/device?code=BCDF-GHJK`);
+  });
+});

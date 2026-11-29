@@ -24,10 +24,13 @@ import { RemoteError, createRemoteClient } from '../remote/client.js';
 import {
   ENV,
   checkServerTransport,
+  cloneAsk,
   insecureAllowed,
   normalizeServerUrl,
   readCloneRemote,
+  workingFolderOrigin,
 } from '../remote/config.js';
+import { requireTrusted } from '../remote/trust.js';
 import {
   type LoginAccount,
   credentialsPath,
@@ -52,8 +55,11 @@ else ~/.config/somememos: credentials.json), and every command that talks to
 that server sends it. Nothing is pasted, and the token is never printed.
 
 <server-url> defaults to ${ENV.server}, else the server of the working
-folder or offline copy you are in. The machine names itself by its host
-name; the owner sees that name marked unverified.
+folder or offline copy you are in, if that folder was set up on this
+machine (somememos connect or clone) or approved with 'somememos trust'.
+login says which server it asks and where that came from. It refuses an
+answer whose approval address is not on that same server. The machine
+names itself by its host name; the owner sees that name marked unverified.
 
 A token expires (the owner chose when). In its last 14 days every command
 warns once; the owner renews it on the Clients page, since no client can
@@ -99,21 +105,72 @@ Examples:
   somememos logout https://brain.example.com
 `;
 
-/** The server a command names, or the one this environment or folder uses. */
-function serverArgument(ctx: Context, positionals: string[], brain: string | undefined): string {
+/** The server a command is about, and where that came from (for people to check). */
+interface ServerChoice {
+  readonly server: string;
+  readonly from: string;
+}
+
+/**
+ * The server a command names, or the one this environment or folder uses.
+ * A folder's server counts only for a folder on this user's trusted list
+ * (client security review, finding 3: a prepared folder could name a server
+ * that relays the login to the real one and keeps the token).
+ */
+function serverArgument(
+  ctx: Context,
+  positionals: string[],
+  brain: string | undefined,
+): ServerChoice {
   if (positionals.length > 1) throw new UsageError('give at most one server URL');
-  const given = positionals[0] ?? ctx.env[ENV.server];
-  if (given) return normalizeServerUrl(given);
+  if (positionals[0]) {
+    return { server: normalizeServerUrl(positionals[0]), from: 'given on the command line' };
+  }
+  const fromEnv = ctx.env[ENV.server];
+  if (fromEnv) return { server: normalizeServerUrl(fromEnv), from: `from ${ENV.server}` };
+  let location: ReturnType<typeof locateBrain> | null = null;
   try {
-    const location = locateBrain(ctx, brain);
-    if (location.mode === 'remote') return location.target.server;
-    const remote = readCloneRemote(location.root);
-    if (remote) return remote.server;
+    location = locateBrain(ctx, brain);
   } catch {
     // no brain here: fall through
   }
+  if (location?.mode === 'remote' && location.connected) {
+    const origin = workingFolderOrigin(location.root, location.target);
+    if (origin.kind === 'folder') requireTrusted(ctx.env, location.root, origin.ask);
+    return {
+      server: location.target.server,
+      from: `the server of the working folder ${location.root}`,
+    };
+  }
+  if (location?.mode === 'local') {
+    const remote = readCloneRemote(location.root);
+    if (remote) {
+      requireTrusted(ctx.env, location.root, cloneAsk(remote));
+      return { server: remote.server, from: `the server of the offline copy ${location.root}` };
+    }
+  }
   throw new UsageError(
     `give the server's URL (somememos login https://brain.example.com), or set ${ENV.server}`,
+  );
+}
+
+/**
+ * Whether an approval address the server gave is on the server asked: the
+ * same origin (scheme, host and port), so a server that relays the login to
+ * another cannot send the owner to approve it there.
+ */
+export function onServer(address: string, server: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(address);
+  } catch {
+    return false;
+  }
+  return (
+    (url.protocol === 'https:' || url.protocol === 'http:') &&
+    url.username === '' &&
+    url.password === '' &&
+    url.origin === new URL(server).origin
   );
 }
 
@@ -254,7 +311,7 @@ export const loginCommand: Command = {
       ctx.stdout(loginUsage);
       return EXIT_OK;
     }
-    const server = serverArgument(ctx, positionals, globals.brain);
+    const { server, from } = serverArgument(ctx, positionals, globals.brain);
     const allowInsecure = insecureAllowed(ctx.env, values['allow-insecure'] === true);
     checkServerTransport(server, allowInsecure);
     const host = new URL(server).host;
@@ -280,6 +337,14 @@ export const loginCommand: Command = {
       if (!isDeviceStart(answer)) {
         throw new CommandError(
           `${host} answered the login request in an unexpected shape; update somememos (or the server) to the same release`,
+        );
+      }
+      if (
+        !onServer(answer.verificationUri, server) ||
+        !onServer(answer.verificationUriComplete, server)
+      ) {
+        throw new CommandError(
+          `${host} answered the login request with an approval address on another server, so this login was stopped and nothing was stored: a server that sends you elsewhere to approve could be passing your approval on to keep the token. Check that ${server} is the server you meant (it is ${from})`,
         );
       }
       start = answer;
@@ -313,6 +378,7 @@ export const loginCommand: Command = {
       });
     } else {
       printLines(ctx, [
+        `Logging in to ${server} (${from}).`,
         `To give this machine access to your brains on ${host}, open this address in a browser where you are signed in:`,
         `  ${start.verificationUriComplete}`,
         `(or open ${start.verificationUri} and type the code ${start.userCode})`,
@@ -400,7 +466,7 @@ export const logoutCommand: Command = {
       ctx.stdout(logoutUsage);
       return EXIT_OK;
     }
-    const server = serverArgument(ctx, positionals, globals.brain);
+    const { server } = serverArgument(ctx, positionals, globals.brain);
     const host = new URL(server).host;
     const removed = removeLogin(ctx.env, server);
     const path = credentialsPath(ctx.env);

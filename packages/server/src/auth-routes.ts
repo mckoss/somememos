@@ -391,7 +391,7 @@ export class AuthRoutes {
       if (wait > 0) return tooMany(wait);
       const found = await this.accounts.findDevice(typed);
       if (!found) return missed(404);
-      return approvalPage(found, this.o.now(), account.email);
+      return approvalPage(found, this.o.now(), account.email, address);
     }
 
     // POST: the owner's decision, from this site only.
