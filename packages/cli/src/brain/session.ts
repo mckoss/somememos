@@ -13,12 +13,16 @@
 // with SOMEMEMOS_TOKEN or a token `somememos login` stored for that server,
 // select remote mode with no working-folder files at all; its working
 // folder is SOMEMEMOS_WORKDIR, else ~/somememos/<brain id>.
+//
+// A working folder's settings are the folder's word: they are used only for
+// a folder on this user's trusted list (../remote/trust.ts), checked before
+// any credential is read or any request is made (`openRemote`).
 
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { type engine as engineApi, markdown } from '@somememos/core';
 import { type Context } from '../context.js';
-import { checkTokenExpiry, openClient } from '../remote/auth.js';
-import { type RemoteClient } from '../remote/client.js';
+import { authMe, checkTokenExpiry, openClient } from '../remote/auth.js';
+import { CLIENT_TOKEN_PREFIX, type RemoteClient } from '../remote/client.js';
 import {
   type Credential,
   ENV,
@@ -27,7 +31,9 @@ import {
   envTarget,
   envWorkFolder,
   sidecarKind,
+  workingFolderOrigin,
 } from '../remote/config.js';
+import { pinTrustAccount } from '../remote/trust.js';
 import { type RemoteEngine, createRemoteEngine } from '../remote/engine.js';
 import {
   type FileState,
@@ -144,7 +150,11 @@ function pathHelpers(root: string, cwd: string, brainRelative = false) {
   };
 }
 
-/** Opens a remote session for a location (no request is made yet). */
+/**
+ * Opens a remote session for a location (no request is made yet). A working
+ * folder must be on the trusted list with the same settings, or this throws
+ * before any credential is read.
+ */
 export function openRemote(
   ctx: Context,
   location: Extract<BrainLocation, { mode: 'remote' }>,
@@ -154,7 +164,9 @@ export function openRemote(
     server: location.target.server,
     brainId: location.target.brainId,
     clientId: location.target.clientId,
-    tokenFile: location.target.tokenFile,
+    origin: location.connected
+      ? workingFolderOrigin(location.root, location.target)
+      : { kind: 'env' },
     ...(Number.isFinite(timeout) && timeout > 0 ? { timeoutMs: timeout } : {}),
   });
   const engine = createRemoteEngine(client);
@@ -205,6 +217,7 @@ export async function withSession<T>(
     );
   }
   const remote = openRemote(ctx, location);
+  await pinFolderAccount(ctx, remote);
   const session: Session = {
     mode: 'remote',
     root: location.root,
@@ -218,6 +231,28 @@ export async function withSession<T>(
   if (options.remind !== false && !options.json) await remindRemote(ctx, remote);
   await checkTokenExpiry(ctx, remote.client, remote.credential);
   return result;
+}
+
+/**
+ * A trusted working folder with no account pinned yet, used with a client
+ * token (a server with sign-in): asks the server whose token it is and pins
+ * the folder to that account, so a token of another account is refused for
+ * it from now on. A failure here pins nothing and fails nothing: the
+ * command's own request says what went wrong.
+ */
+export async function pinFolderAccount(ctx: Context, remote: RemoteSession): Promise<void> {
+  const trust = remote.credential.trust;
+  if (!trust || trust.account || !remote.credential.token.startsWith(CLIENT_TOKEN_PREFIX)) return;
+  let me;
+  try {
+    me = await authMe(remote.client, 5_000);
+  } catch {
+    return;
+  }
+  if (me.mode !== 'accounts' || !me.signedIn || !me.account) return;
+  const account = { id: me.account.id, email: me.account.email };
+  pinTrustAccount(ctx.env, trust.folder, account);
+  remote.client.pinAccount(account.id);
 }
 
 /** The forgotten-commit reminder for a working folder: one line on stderr, or nothing. */

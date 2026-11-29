@@ -70,16 +70,39 @@ export interface MadeBy {
   readonly self: boolean;
 }
 
+/** A change record or history entry: its id, and the copy id it carries. */
+export interface AttributedRecord {
+  readonly id: string;
+  readonly client: string;
+}
+
 /**
- * Who made a record whose `client` is `id` (a copy id or a client id), by
- * the names last fetched from the server. This browser's own records say
- * so; an id with no known client says that honestly, with a short form of
- * the id so two unknown clients can be told apart.
+ * Who made a record, by the server's own word for that change (`by`, kept
+ * per change id: `ClientLabels.changes`), never by which client holds the
+ * record's copy id now. A copy id passes on to the next client once its
+ * first one is revoked, so naming a record by its copy id would credit a
+ * revoked agent's edits to whoever holds the id now (client security
+ * review, finding 5). This browser's own records say so; a record the server
+ * has not attributed yet (or one from before sign-in) is "Unknown client",
+ * with a short form of its copy id so two can be told apart.
  */
-export function madeBy(labels: ClientLabels | null, id: string): MadeBy {
-  const label = labels?.labels[id];
+export function madeBy(labels: ClientLabels | null, record: AttributedRecord): MadeBy {
   const selfClient = labels?.selfClient ?? null;
-  if (labels && (id === labels.self || (selfClient !== null && id === selfClient))) {
+  const by = labels?.changes?.[record.id];
+  if (by !== undefined && by !== null) {
+    if (selfClient !== null && by === selfClient) {
+      return { name: 'This browser', key: by, known: true, self: true };
+    }
+    const label = labels?.labels[by];
+    return label
+      ? { name: label.name, key: by, known: true, self: false }
+      : { name: `Unknown client (${shortId(by)})`, key: by, known: false, self: false };
+  }
+  if (record.client === 'server') {
+    return { name: 'The server', key: 'server', known: true, self: false };
+  }
+  // Not attributed by the server: a record made here and not synced yet is this browser's.
+  if (labels && by === undefined && record.client === labels.self) {
     return {
       name: 'This browser',
       key: selfClient ?? `copy:${labels.self}`,
@@ -87,14 +110,12 @@ export function madeBy(labels: ClientLabels | null, id: string): MadeBy {
       self: true,
     };
   }
-  if (label) {
-    if (selfClient !== null && label.clientId === selfClient) {
-      return { name: 'This browser', key: selfClient, known: true, self: true };
-    }
-    return { name: label.name, key: label.clientId ?? `copy:${id}`, known: true, self: false };
-  }
-  if (id === 'server') return { name: 'The server', key: 'server', known: true, self: false };
-  return { name: `Unknown client (${shortId(id)})`, key: `copy:${id}`, known: false, self: false };
+  return {
+    name: `Unknown client (${shortId(record.client)})`,
+    key: `copy:${record.client}`,
+    known: false,
+    self: false,
+  };
 }
 
 /** The last characters of an id, enough to tell two apart. */
@@ -103,10 +124,13 @@ export function shortId(id: string): string {
 }
 
 /** The distinct clients of some records, for a filter (this browser first, then by name). */
-export function clientsOf(labels: ClientLabels | null, ids: Iterable<string>): MadeBy[] {
+export function clientsOf(
+  labels: ClientLabels | null,
+  records: Iterable<AttributedRecord>,
+): MadeBy[] {
   const byKey = new Map<string, MadeBy>();
-  for (const id of ids) {
-    const m = madeBy(labels, id);
+  for (const record of records) {
+    const m = madeBy(labels, record);
     if (!byKey.has(m.key)) byKey.set(m.key, m);
   }
   return [...byKey.values()].sort((a, b) =>

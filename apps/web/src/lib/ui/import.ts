@@ -61,19 +61,19 @@ export function normalizePicked(files: readonly PickedFile[], roles: RolePattern
   return files.map((f, i) => ({ path: paths[i] as string, file: f.file }));
 }
 
-export type ImportRole = 'memo' | 'dated' | 'source' | 'blog' | 'excluded' | 'none';
+export type ImportRole = 'memo' | 'dated' | 'source' | 'blog' | 'guide' | 'excluded' | 'none';
 
 /**
  * What role each path would get under `roles`, for the review before an
- * import. Mirrors core's precedence (excluded, source, dated, memo) and puts
- * blog right after excluded.
+ * import. Mirrors core's precedence (excluded, source, dated, guide, memo)
+ * and puts blog right after excluded.
  */
 export function classifyForImport(
   paths: readonly string[],
   roles: RolePatterns,
 ): Map<string, ImportRole> {
   const coreRoles: markdown.FolderRolesConfig = {};
-  for (const r of ['memo', 'dated', 'source', 'excluded'] as const) {
+  for (const r of ['memo', 'dated', 'source', 'guide', 'excluded'] as const) {
     const list = roles[r];
     if (list && list.length) coreRoles[r] = list;
   }

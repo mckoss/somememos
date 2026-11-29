@@ -7,7 +7,9 @@ import {
   emit,
   parseCommandArgs,
   plural,
+  terminalField,
   unmatchedLines,
+  warn,
   withSession,
 } from '../brain/index.js';
 import type { Brain, RemoteSession, Session } from '../brain/index.js';
@@ -15,7 +17,8 @@ import { EXIT_OK } from '../context.js';
 import type { Context } from '../context.js';
 import { type AuthMe, authMe, localDate, openClient } from '../remote/auth.js';
 import type { RemoteClient } from '../remote/client.js';
-import { readCloneRemote } from '../remote/config.js';
+import { cloneOrigin, readCloneRemote } from '../remote/config.js';
+import { UntrustedFolderError } from '../remote/trust.js';
 import type { FileState } from '../remote/workfolder.js';
 import { syncNames } from '../remote/flow.js';
 import { formatLocalTime } from './log.js';
@@ -191,12 +194,15 @@ export const statusCommand: Command = {
               server: remote.server,
               brainId: remote.brainId,
               clientId: brain.config.clientId,
-              tokenFile: remote.tokenFile,
+              origin: cloneOrigin(brain.root, remote),
               timeoutMs: 5_000,
             });
             auth = await authRecord(client);
-          } catch {
-            auth = null; // no token here: status still works offline
+          } catch (error) {
+            // No token here, or a copy not set up on this machine (nothing was
+            // sent): status still shows what is here.
+            if (error instanceof UntrustedFolderError) warn(ctx, error.message);
+            auth = null;
           }
           const full: StatusRecord & { sync: object; auth: AuthRecord | null } = {
             ...record,
@@ -257,9 +263,9 @@ function authLine(auth: AuthRecord | null): string {
     return "account: the server does not accept this token (expired or revoked); run somememos login again, and the brain's owner approves it";
   }
   const client = auth.client
-    ? `; this client: "${auth.client.name}"${auth.client.expiresAt === null ? '' : `, its token expires on ${localDate(auth.client.expiresAt)} (the owner renews it on the Clients page)`}`
+    ? `; this client: "${terminalField(auth.client.name)}"${auth.client.expiresAt === null ? '' : `, its token expires on ${localDate(auth.client.expiresAt)} (the owner renews it on the Clients page)`}`
     : '';
-  return `account: ${auth.account.email}${client}`;
+  return `account: ${terminalField(auth.account.email)}${client}`;
 }
 
 function formatLines(

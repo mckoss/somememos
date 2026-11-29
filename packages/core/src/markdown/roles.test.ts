@@ -5,11 +5,14 @@ import {
   PathPatternError,
   classifyPath,
   compilePathPattern,
+  createFolderRoleResolver,
   createRoleClassifier,
   isPublished,
   isScoredRole,
   isValidCalendarDate,
   matchDatedPath,
+  patternRoleFolder,
+  recordsReads,
   renderDatedPath,
 } from './index.js';
 
@@ -180,6 +183,55 @@ describe('role classification', () => {
       ['memo', 'dated', 'source', 'blog', 'excluded'].filter((r) => isScoredRole(r as never)),
     ).toEqual(['memo', 'blog']);
     expect(isScoredRole(null)).toBe(false);
+    // Guidance: not scored (never in the activation lists), but its reads are logged.
+    expect(isScoredRole('guide')).toBe(false);
+    expect(
+      ['memo', 'dated', 'source', 'blog', 'guide'].filter((r) => recordsReads(r as never)),
+    ).toEqual(['memo', 'blog', 'guide']);
+    expect(DEFAULT_FOLDER_ROLES.guide).toEqual(['AGENTS.md', 'preferences/', 'skills/']);
+    const c = createRoleClassifier({ ...DEFAULT_FOLDER_ROLES, memo: ['**'] });
+    expect(c.classify('AGENTS.md')?.role).toBe('guide');
+    expect(c.classify('skills/firing/SKILL.md')?.role).toBe('guide');
+    expect(c.classify('memos/AGENTS.md')?.role).toBe('memo');
+    expect(c.classify('blog/x.md')?.role).toBe('blog');
+  });
+});
+
+describe('folder roles', () => {
+  it('names the folder a pattern starts in, and none for files at the root', () => {
+    expect(patternRoleFolder('memos/')).toBe('memos');
+    expect(patternRoleFolder('./memos/garden/')).toBe('memos/garden');
+    expect(patternRoleFolder('diary/{YYYY}/{MM}/{YYYY}-{MM}-{DD}.md')).toBe('diary');
+    expect(patternRoleFolder('blog/{YYYY}/{YYYY}-{MM}-{DD}-*.md')).toBe('blog');
+    expect(patternRoleFolder('AGENTS.md')).toBeNull();
+    expect(patternRoleFolder('*.md')).toBeNull();
+    expect(patternRoleFolder('*/notes/')).toBeNull();
+    expect(patternRoleFolder('**/drafts/')).toBe('');
+    expect(patternRoleFolder('')).toBeNull();
+  });
+
+  it('gives a folder the role of the deepest pattern naming it or a folder above it', () => {
+    const role = createFolderRoleResolver({
+      ...DEFAULT_FOLDER_ROLES,
+      memo: ['memos/'],
+      source: ['memos/clippings/'],
+      excluded: ['memos/private/'],
+    });
+    expect(role('')).toBeNull();
+    expect(role('memos')).toBe('memo');
+    expect(role('memos/garden/beds')).toBe('memo');
+    expect(role('memos/clippings')).toBe('source');
+    expect(role('memos/clippings/2027')).toBe('source');
+    expect(role('memos/private')).toBe('excluded');
+    expect(role('memosx')).toBeNull();
+    expect(role('diary/2027/03')).toBe('dated');
+    expect(role('blog')).toBe('blog');
+    expect(role('elsewhere')).toBeNull();
+    // Two patterns naming one folder: the earlier role in precedence wins.
+    expect(createFolderRoleResolver({ memo: ['x/'], source: ['x/'] })('x')).toBe('source');
+    // No roles declared: everything is a memo.
+    expect(createFolderRoleResolver({})('anything/at/all')).toBe('memo');
+    expect(createFolderRoleResolver({ memo: ['**'] })('')).toBe('memo');
   });
 });
 

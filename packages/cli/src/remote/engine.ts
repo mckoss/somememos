@@ -212,6 +212,12 @@ export function createRemoteEngine(client: RemoteClient): RemoteEngine {
       client.brain('POST', 'folders/delete', { body: { folder, ...msg(options.message) } }),
     folders: async () =>
       (await client.brain<{ folders: engine.FolderView[] }>('GET', 'folders')).folders,
+    guidance: async () =>
+      unavailable('the guidance places', 'run it in a clone, or add them from the web app'),
+    createGuidance: async () =>
+      unavailable('adding the guidance places', 'run it in a clone, or add them from the web app'),
+    tree: (options = {}) =>
+      client.brain('GET', 'tree', { query: { folder: options.folder, depth: options.depth } }),
     createLink: (noteRef, path, options = {}) =>
       client.brain('POST', 'links', { body: { note: noteRef, path, ...msg(options.message) } }),
     retargetLink: (link, noteRef, options = {}) =>

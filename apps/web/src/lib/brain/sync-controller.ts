@@ -12,7 +12,11 @@
 //   holds no token: requests go with the browser's HttpOnly session cookie
 //   (`credentials: 'same-origin'`), and the connection records only who was
 //   signed in. A session that has ended stops automatic sync until the
-//   person signs in again. While signed in, sync also fetches the names of
+//   person signs in again. Every brain request also names the account the
+//   copy belongs to (`X-Somememos-Account`), so the server refuses it with
+//   403 `account-mismatch` if another account signed in after the check
+//   before sync (shown as "another account is signed in"). While signed in,
+//   sync also fetches the names of
 //   the account's clients (`GET /api/clients`) and keeps them in the meta,
 //   so the change log can name who made each change while offline.
 // - The token is stored in the brain's durable meta (the events database in
@@ -411,6 +415,9 @@ export class SyncController {
       [coreSync.PROTOCOL_HEADER]: String(coreSync.SYNC_PROTOCOL_VERSION),
     };
     if (token !== null) headers.authorization = `Bearer ${token}`;
+    // The account this copy belongs to: the server refuses a session of another.
+    const pinned = token === null ? this.conn?.account?.id : undefined;
+    if (pinned && path.startsWith('/brains/')) headers['x-somememos-account'] = pinned;
     if (body !== undefined) headers['content-type'] = 'application/json';
     // A request that never answers must not hold sync forever (one run at a
     // time): give up after a while; the retry is safe (ids deduplicate).
@@ -447,6 +454,9 @@ export class SyncController {
       const error = (
         json as { error?: { code?: unknown; message?: unknown } & Record<string, unknown> } | null
       )?.error;
+      if (response.status === 403 && error?.code === 'account-mismatch') {
+        throw new AccountMismatchError();
+      }
       const retry = Number(response.headers.get('retry-after'));
       const { code: _c, message: _m, ...details } = error ?? {};
       throw new SyncHttpError(
@@ -1056,7 +1066,14 @@ export class SyncController {
         tooLarge: tooLargePaths,
         notices: notices satisfies SyncNotice[],
       };
-      if (conn.token === null) void this.refreshClients(false).catch(() => undefined);
+      if (conn.token === null) {
+        void this.refreshClients(false)
+          .catch(() => undefined)
+          .then(() => this.refreshAttribution())
+          // Pages showing who made what read the names again.
+          .then((learned) => learned && this.emitStatus('sync'))
+          .catch(() => undefined);
+      }
       return { ok: true };
     } catch (error) {
       if (error instanceof coreSync.ConfigConflictError) this.configConflict = error;
@@ -1306,7 +1323,10 @@ export class SyncController {
    * keeps the stored names). Never fails for a network problem.
    */
   async clients(refresh: unknown): Promise<ClientLabels> {
-    if (refresh === true) await this.refreshClients(true).catch(() => undefined);
+    if (refresh === true) {
+      await this.refreshClients(true).catch(() => undefined);
+      await this.refreshAttribution().catch(() => undefined);
+    }
     return this.storedClients();
   }
 
@@ -1322,25 +1342,91 @@ export class SyncController {
       return;
     }
     const body = (await this.api(null, 'GET', '/clients')) as { clients?: ClientView[] };
-    const labels: Record<string, ClientLabel> = { ...before.labels };
-    let selfClient = before.selfClient;
+    const fetched: Record<string, ClientLabel> = {};
+    let selfClient: string | null = null;
     for (const c of body.clients ?? []) {
       if (typeof c?.id !== 'string' || typeof c.name !== 'string') continue;
       const label: ClientLabel = { clientId: c.id, name: c.name, kind: c.kind ?? null };
-      labels[c.id] = label;
-      for (const copy of c.copies ?? []) if (typeof copy === 'string') labels[copy] = label;
+      fetched[c.id] = label;
+      for (const copy of c.copies ?? []) if (typeof copy === 'string') fetched[copy] = label;
       if (c.current) selfClient = c.id;
     }
-    const next: ClientLabels = {
+    await this.updateClients((current) => ({
+      ...current,
       accounts: true,
       self: this.deps.config().clientId,
-      selfClient,
-      labels,
+      selfClient: selfClient ?? current.selfClient,
+      labels: { ...current.labels, ...fetched },
       fetchedAt: nowSeconds(),
-    };
-    await this.deps.queue(() =>
-      Promise.resolve(this.deps.meta().set(META_CLIENTS, JSON.stringify(next))),
-    );
+    }));
+  }
+
+  /**
+   * Changes the stored client names in one step of the brain's queue, so the
+   * names fetch and the attribution fetch never undo each other's update.
+   */
+  private updateClients(change: (current: ClientLabels) => ClientLabels): Promise<void> {
+    return this.deps.queue(async () => {
+      const stored = parseJson<ClientLabels>(await this.deps.meta().get(META_CLIENTS));
+      const current: ClientLabels =
+        stored && typeof stored.labels === 'object' && stored.labels !== null
+          ? stored
+          : {
+              accounts: true,
+              self: this.deps.config().clientId,
+              selfClient: null,
+              labels: {},
+              fetchedAt: null,
+            };
+      await this.deps.meta().set(META_CLIENTS, JSON.stringify(change(current)));
+    });
+  }
+
+  /**
+   * Who made each change this copy holds (client security review, finding
+   * 5): the server's change log names the client of every change (`by`),
+   * which is kept per change id, so the change log and a note's history
+   * credit the client that made a change, not whoever holds its copy id
+   * now. Asks only from the oldest change not known yet; session
+   * connections only (the log route takes the session cookie). A failure
+   * keeps what was known. True when it learned something.
+   */
+  private async refreshAttribution(): Promise<boolean> {
+    const conn = this.conn;
+    if (conn === null || conn.token !== null) return false;
+    const before = await this.storedClients();
+    const known = before.changes ?? {};
+    const local = await this.deps.queue(() => this.deps.engine().log({ all: true }));
+    const unknown = local.filter((c) => !(c.id in known));
+    if (unknown.length === 0) return false;
+    const since = Math.min(...unknown.map((c) => c.time));
+    const body = (await this.api(
+      null,
+      'GET',
+      `/brains/${enc(conn.brainId)}/log?all=true&since=${since}`,
+    )) as { changes?: { id?: unknown; by?: { id?: unknown; name?: unknown } | null }[] };
+    const changes: Record<string, string | null> = {};
+    const named: Record<string, ClientLabel> = {};
+    for (const c of body.changes ?? []) {
+      if (typeof c?.id !== 'string' || !('by' in c)) continue;
+      const by = c.by;
+      if (by && typeof by.id === 'string') {
+        changes[c.id] = by.id;
+        if (typeof by.name === 'string') {
+          named[by.id] = { clientId: by.id, name: by.name, kind: null };
+        }
+      } else {
+        changes[c.id] = null;
+      }
+    }
+    await this.updateClients((current) => ({
+      ...current,
+      accounts: true,
+      // A client the names fetch lists keeps its entry; others get the log's name.
+      labels: { ...named, ...current.labels },
+      changes: { ...(current.changes ?? {}), ...changes },
+    }));
+    return Object.keys(changes).length > 0;
   }
 
   // --- Conflicts and notes -------------------------------------------------------

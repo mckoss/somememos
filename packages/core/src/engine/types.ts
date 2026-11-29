@@ -17,7 +17,7 @@
 import type { IndexSummary } from '../indexing/pass.js';
 import type { Snippet } from '../keyword/snippet.js';
 import type { EventKind } from '../timescore/kinds.js';
-import type { FolderRolesConfig } from '../markdown/roles.js';
+import type { FolderRole, FolderRolesConfig } from '../markdown/roles.js';
 import type { NameRecord } from '../names/records.js';
 import type { ObjectKind } from '../names/ids.js';
 import type { DecayedView } from '../ranking/decayed.js';
@@ -393,6 +393,137 @@ export interface FolderView {
   readonly notes: number;
   /** Placed folders directly inside. */
   readonly folders: number;
+}
+
+// ---------------------------------------------------------------------------
+// The outline (`Engine.tree`; PLAN.md section 6, "Browse")
+
+export interface TreeOptions {
+  /** The folder to start from: an id (`f_…`) or a path (`memos/garden`). Default: the root. */
+  readonly folder?: ObjectRef;
+  /**
+   * How many levels of entries to include below the start folder: 1 lists
+   * only what is directly inside it, with its subfolders' counts but not
+   * their entries (`entries: null`); 0 gives the start folder's counts
+   * alone. Default: everything.
+   */
+  readonly depth?: number;
+}
+
+/** A folder in the outline. */
+export interface TreeFolder {
+  readonly kind: 'folder';
+  readonly id: FolderId;
+  /** Its name; `''` for the root. */
+  readonly name: string;
+  /** Its brain-relative path; `''` for the root. */
+  readonly path: string;
+  /** What the folder is for, from the role patterns (`markdown.createFolderRoleResolver`); null when no pattern names it. */
+  readonly role: FolderRole | null;
+  /** Notes directly inside (second names not counted). */
+  readonly notes: number;
+  /** Notes inside, at any depth. */
+  readonly total: number;
+  /** Folders directly inside. */
+  readonly folders: number;
+  /**
+   * What is inside: folders first, then notes and second names, each group
+   * ordered by the key that makes names unique in a folder (case-folded,
+   * NFC-normalized, compared by UTF-16 code units). Null when the depth
+   * limit stops above it.
+   */
+  readonly entries: TreeEntry[] | null;
+}
+
+/** A note in the outline. */
+export interface TreeNote {
+  readonly kind: 'note';
+  readonly id: NoteId;
+  /** Its file name, with `.md`. */
+  readonly name: string;
+  readonly path: string;
+  /** Its role; null when no pattern gives it one (it is then not indexed). */
+  readonly role: NoteRole | null;
+  /** Its title (first heading, front matter or name); its name without `.md` when it is not indexed. */
+  readonly title: string;
+}
+
+/** A second name for a note (a link object; PLAN.md section 4, "Links"). */
+export interface TreeLink {
+  readonly kind: 'link';
+  readonly id: ObjectId;
+  /** Its file name, with `.md`. */
+  readonly name: string;
+  readonly path: string;
+  /** The note it names. */
+  readonly target: NoteId;
+  /** That note's path; null when it is not placed. */
+  readonly targetPath: string | null;
+  /** True when the note is not placed: the link leads nowhere until retargeted or deleted. */
+  readonly broken: boolean;
+  /** The note's title; null when the link is broken or the note is not indexed. */
+  readonly title: string | null;
+  /** The note's role; null when broken or the note has none. */
+  readonly role: NoteRole | null;
+}
+
+export type TreeEntry = TreeFolder | TreeNote | TreeLink;
+
+/** `Engine.tree`: the outline from one folder down. */
+export interface TreeView {
+  /** The names revision the outline was read at (on the server, the mutation number). */
+  readonly namesRevision: number;
+  /** The start folder (the root unless `TreeOptions.folder`). */
+  readonly root: TreeFolder;
+}
+
+// ---------------------------------------------------------------------------
+// Guidance for agents (PLAN.md section 4; `Engine.guidance`, `Engine.createGuidance`)
+
+/** One of the places guidance lives by default: `AGENTS.md`, `preferences/`, `skills/`. */
+export interface GuidancePlace {
+  /** `AGENTS.md`, `preferences` or `skills`. */
+  readonly path: string;
+  readonly object: 'note' | 'folder';
+  /**
+   * - `present`: there is a note (or a second name) or a folder there;
+   * - `missing`: nothing is there, and `createGuidance` would make it;
+   * - `blocked`: it cannot be guidance: the path is excluded, or a role that
+   *   comes before `guide` (source, dated, blog) claims it.
+   */
+  readonly state: 'present' | 'missing' | 'blocked';
+  /** The object's id when present. */
+  readonly id: ObjectId | null;
+  /** The role a note there has under the config now (for a folder, a note inside it); null for none. */
+  readonly role: FolderRole | null;
+}
+
+export interface GuidanceStatus {
+  /** The guide role's patterns in the config now. */
+  readonly patterns: readonly string[];
+  /** The default guide patterns (`markdown.DEFAULT_GUIDE_PATTERNS`) the config lacks, for places not blocked. */
+  readonly missingPatterns: readonly string[];
+  readonly places: readonly GuidancePlace[];
+  /** True when nothing is missing: no pattern to add and no place to create. */
+  readonly complete: boolean;
+}
+
+export interface GuidanceResult {
+  /** The status after the call. */
+  readonly status: GuidanceStatus;
+  /** The guide patterns added to the config (it was re-indexed under them, logging nothing). */
+  readonly addedPatterns: readonly string[];
+  /**
+   * The memo pattern added with them (`['**']`) when the config declared no
+   * roles at all: declaring one would otherwise leave every other note with
+   * no role. Null when none was added.
+   */
+  readonly addedMemoPattern: string | null;
+  /** The places made, by path (`AGENTS.md`, `preferences`, `skills`). */
+  readonly created: readonly string[];
+  /** The change record for a new `AGENTS.md`; null when no note was made. */
+  readonly change: ChangeRecord | null;
+  readonly namesRevision: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -830,6 +961,27 @@ export interface Engine {
   ): Promise<{ readonly id: FolderId; readonly path: string }>;
   /** Every placed folder, sorted by path. */
   folders(): Promise<FolderView[]>;
+  /**
+   * The second brain as an outline (`TreeView`): folders with their roles and
+   * counts, the notes in them, and second names marked as such. Excluded
+   * folders, notes and links into them never appear and are not counted.
+   * Empty folders are included (a host may hide them). Logs nothing.
+   */
+  tree(options?: TreeOptions): Promise<TreeView>;
+
+  /**
+   * Which guidance places (`AGENTS.md`, `preferences/`, `skills/`) and
+   * guide patterns this second brain lacks. Changes nothing; an existing
+   * second brain is never given them unasked.
+   */
+  guidance(): Promise<GuidanceStatus>;
+  /**
+   * Adds what `guidance()` reports missing: the guide patterns (re-indexing
+   * under the new roles without logging, as any config change), the folders
+   * `preferences/` and `skills/`, and an `AGENTS.md` with a short starter
+   * text (one change record, with `message`). Blocked places are left alone.
+   */
+  createGuidance(options?: ChangeOptions): Promise<GuidanceResult>;
 
   /** Gives `note` another name: a link at `path` (`a/CLAUDE.md`). */
   createLink(note: NoteRef, path: string, options?: ChangeOptions): Promise<LinkResult>;

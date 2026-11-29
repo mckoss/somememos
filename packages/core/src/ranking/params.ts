@@ -174,7 +174,7 @@ export const DEFAULT_RANKING_PARAMS: RankingParams = Object.freeze({
   trendingCandidates: 100,
   neglectedCandidates: 100,
   neglectedMinLongScore: 0,
-  searchRoles: Object.freeze(['memo', 'dated', 'source', 'blog'] as const),
+  searchRoles: Object.freeze(['memo', 'dated', 'source', 'blog', 'guide'] as const),
   limit: undefined,
   now: undefined,
   halfLifeSeconds: undefined,

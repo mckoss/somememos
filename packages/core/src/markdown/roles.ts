@@ -11,9 +11,15 @@ import { isMarkdownPath } from './paths.js';
  * - `blog`: a post the owner may publish (PLAN.md section 8). Scored exactly
  *   like a memo, and, when its pattern has date placeholders, dated from its
  *   path like a `dated` entry (the date is optional: null otherwise).
+ * - `guide`: guidance for agents (PLAN.md section 4, "Guidance for agents"):
+ *   the owner's standing instructions (`AGENTS.md`), preferences and skills.
+ *   Searchable and indexed like any note, but not a scored item: never in
+ *   the activation lists, and no edit or mention events. Its reads are still
+ *   logged (`recordsReads`), so an experiment can revisit this; search ranks
+ *   a guide note by relevance alone.
  * - `excluded`: never indexed, logged or shown.
  */
-export type FolderRole = 'memo' | 'dated' | 'source' | 'blog' | 'excluded';
+export type FolderRole = 'memo' | 'dated' | 'source' | 'blog' | 'guide' | 'excluded';
 
 /** Roles in precedence order: the first role with a matching pattern wins. */
 export const ROLE_PRECEDENCE: readonly FolderRole[] = [
@@ -21,6 +27,7 @@ export const ROLE_PRECEDENCE: readonly FolderRole[] = [
   'source',
   'dated',
   'blog',
+  'guide',
   'memo',
 ];
 
@@ -32,19 +39,41 @@ export function isScoredRole(role: FolderRole | null | undefined): boolean {
   return role === 'memo' || role === 'blog';
 }
 
+/**
+ * True for the roles whose reads are logged: the scored roles, and `guide`
+ * (PLAN.md section 4: guide notes stay out of the activation lists, but
+ * their reads are still logged so an experiment can revisit that).
+ */
+export function recordsReads(role: FolderRole | null | undefined): boolean {
+  return isScoredRole(role) || role === 'guide';
+}
+
 /** A brain's role config: each role maps to a list of path patterns. */
 export type FolderRolesConfig = Partial<Record<FolderRole, readonly string[]>>;
 
 /**
+ * The guide role's default patterns: `AGENTS.md` at the root, and the
+ * `preferences/` and `skills/` folders (PLAN.md section 4, "Guidance for
+ * agents").
+ */
+export const DEFAULT_GUIDE_PATTERNS: readonly string[] = Object.freeze([
+  'AGENTS.md',
+  'preferences/',
+  'skills/',
+]);
+
+/**
  * The layout new brains start with. Blog posts have two patterns, tried in
  * order: a dated post (`blog/2026/2026-11-27-why-memos.md`) gets its date
- * from the path; anything else in `blog/` is a post with no date.
+ * from the path; anything else in `blog/` is a post with no date. Guidance
+ * for agents is `AGENTS.md`, `preferences/` and `skills/`.
  */
 export const DEFAULT_FOLDER_ROLES: FolderRolesConfig = {
   memo: ['memos/'],
   dated: ['diary/{YYYY}/{MM}/{YYYY}-{MM}-{DD}.md'],
   source: ['sources/'],
   blog: ['blog/{YYYY}/{YYYY}-{MM}-{DD}-*.md', 'blog/'],
+  guide: [...DEFAULT_GUIDE_PATTERNS],
 };
 
 export class PathPatternError extends Error {
@@ -225,7 +254,7 @@ export interface RoleClassifier {
 
 /**
  * Builds a classifier from a role config, validating every pattern. `excluded`
- * wins over `source`, then `dated`, then `blog`, then `memo`; within a role,
+ * wins over `source`, then `dated`, then `blog`, then `guide`, then `memo`; within a role,
  * patterns are tried in config order. A dated pattern (in `dated` or `blog`)
  * whose path holds an impossible date does not match, so the path falls
  * through to the next pattern or role. A `blog` pattern may have no date
@@ -273,6 +302,61 @@ export function createRoleClassifier(config: FolderRolesConfig = {}): RoleClassi
       }
       return null;
     },
+  };
+}
+
+/**
+ * The folder a role pattern names, or null when it names none: the leading
+ * literal segments that are folders (`memos/` → `memos`,
+ * `diary/{YYYY}/{MM}/{YYYY}-{MM}-{DD}.md` → `diary`). A pattern for files at
+ * the root (`AGENTS.md`, `*.md`) names no folder; one that starts with `**`
+ * names the root (`''`), since it reaches into every folder.
+ */
+export function patternRoleFolder(pattern: string): string | null {
+  let p = pattern.trim().replace(/^(?:\.\/|\/)+/, '');
+  if (p === '') return null;
+  if (p.endsWith('/')) p += '**';
+  const segments = p.split('/').filter((s) => s !== '');
+  const literal: string[] = [];
+  for (const segment of segments.slice(0, -1)) {
+    if (/[*?{]/.test(segment)) break;
+    literal.push(segment);
+  }
+  if (literal.length > 0) return literal.join('/');
+  return segments[0] === '**' ? '' : null;
+}
+
+/**
+ * What a folder is for, from the role patterns (the Browse outline, `somememos
+ * tree`): the role of the pattern that names the folder or the nearest folder
+ * above it (`patternRoleFolder`); of two patterns naming the same folder, the
+ * one whose role comes first in `ROLE_PRECEDENCE`. A folder no pattern names
+ * has no role (null), even though some files in it may (`AGENTS.md` at the
+ * root is guidance; the root is not). A config that declares no roles makes
+ * every folder a memo folder, as it makes every note a memo.
+ */
+export function createFolderRoleResolver(
+  config: FolderRolesConfig = {},
+): (folderPath: string) => FolderRole | null {
+  const named: { folder: string; role: FolderRole }[] = [];
+  let declared = false;
+  for (const role of ROLE_PRECEDENCE) {
+    for (const pattern of config[role] ?? []) {
+      declared = true;
+      const folder = patternRoleFolder(pattern);
+      if (folder !== null) named.push({ folder, role });
+    }
+  }
+  return (folderPath) => {
+    if (!declared) return 'memo';
+    let best: { folder: string; role: FolderRole } | null = null;
+    for (const n of named) {
+      const covers =
+        n.folder === '' || folderPath === n.folder || folderPath.startsWith(`${n.folder}/`);
+      // Deepest wins; on a tie the earlier entry (higher precedence) stays.
+      if (covers && (best === null || n.folder.length > best.folder.length)) best = n;
+    }
+    return best?.role ?? null;
   };
 }
 

@@ -30,6 +30,7 @@
 //   POST   /api/brains/{b}/links/retarget { link, note, message? } → LinkResult
 //   POST   /api/brains/{b}/links/delete { link, message? }       → LinkResult
 //   GET    /api/brains/{b}/folders                               → { folders: FolderView[] }
+//   GET    /api/brains/{b}/tree?folder=&depth=                   → TreeView
 //   POST   /api/brains/{b}/folders/delete { folder, message? }   → { id, path }
 //   GET    /api/brains/{b}/log?note=&op=&since=&until=&limit=&all=&q=  → { changes: ChangeView[] }
 //   GET    /api/brains/{b}/status                                → EngineStatus
@@ -63,8 +64,14 @@
 // server's engine records events, name entries and change records under it,
 // and git commits are authored by it.
 //
+// In accounts mode a brain request may also name the account its copy is
+// pinned to with `X-Somememos-Account: <account id>`; when the authenticated
+// account is another one, it is refused with 403 `account-mismatch` before
+// anything else is read (client security review: a copy never reaches an
+// account someone else signed in as meanwhile). Single-user mode ignores it.
+//
 // Requests that log nothing (search, list, names, log, status, titles,
-// dangling, links, folders, history and versions, GET diary, a note read
+// dangling, links, folders, tree, history and versions, GET diary, a note read
 // with `record=false`) run without the brain's lock on a read-only snapshot
 // (`BrainService.readBrain`); everything else is serialized per brain
 // (`BrainService.withBrain`).
@@ -138,6 +145,7 @@ import {
   LinkDeleteBody,
   LinkRetargetBody,
   LinksQuery,
+  TreeQuery,
   ListQuery,
   LogQuery,
   MoveBody,
@@ -193,6 +201,9 @@ export const HSTS_SECONDS = 365 * 24 * 3600;
 
 /** The header every brain route answers with: the mutation number the response reflects. */
 export const MUTATION_HEADER = 'X-Somememos-Mutation';
+
+/** The header a brain request names the account its copy is pinned to with (accounts mode). */
+export const ACCOUNT_HEADER = 'X-Somememos-Account';
 
 function decodeSegments(segments: readonly string[]): string[] {
   try {
@@ -734,6 +745,14 @@ export function createApp(options: AppOptions): App {
       throw new HttpError(404, 'not-found', 'no such route');
     }
 
+    // The outline (Browse, `somememos tree`). The engine leaves excluded
+    // folders, their notes and links into them out before counting.
+    if (action === 'tree' && tail.length === 0) {
+      allow('GET');
+      const { folder, depth } = parseQuery(TreeQuery, params);
+      return answer(await readBrain((ctx) => ctx.engine.tree(defined({ folder, depth }))));
+    }
+
     if (tail.length > 0) throw new HttpError(404, 'not-found', 'no such route');
     switch (action) {
       case 'search': {
@@ -948,6 +967,14 @@ export function createApp(options: AppOptions): App {
       if (down) return down;
 
       const principal = (await authenticate(false)) as Principal;
+      const pinned = request.headers.get(ACCOUNT_HEADER);
+      if (mode === 'accounts' && pinned !== null && pinned !== principal.account?.id) {
+        throw new HttpError(
+          403,
+          'account-mismatch',
+          'this copy belongs to another account than the one signed in; nothing was read or changed',
+        );
+      }
       return await route(
         request,
         decodeSegments(segments.slice(0, 2)).concat(segments.slice(2)),

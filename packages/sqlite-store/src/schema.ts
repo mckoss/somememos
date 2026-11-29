@@ -134,7 +134,7 @@ CREATE TABLE notes (
   title        TEXT NOT NULL,
   content_hash TEXT NOT NULL,
   mtime        INTEGER NOT NULL,
-  role         TEXT NOT NULL,     -- 'memo' | 'dated' | 'source' | 'blog'
+  role         TEXT NOT NULL,     -- 'memo' | 'dated' | 'source' | 'blog' | 'guide'
   date         TEXT               -- YYYY-MM-DD for dated notes and dated blog posts
 ) WITHOUT ROWID;
 CREATE INDEX notes_role ON notes (role);

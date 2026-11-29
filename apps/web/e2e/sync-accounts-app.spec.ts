@@ -273,6 +273,46 @@ test('never syncs one account’s copy into another’s', async ({ browser }, in
   }
 });
 
+test('a sign-in that changes after the account check reaches nothing', async ({
+  browser,
+}, info) => {
+  // Client security review, unconfirmed finding a: the app checks who is
+  // signed in, and another account signs in before its sync request goes.
+  // Every brain request names this copy's account, so the server refuses it.
+  const fay = person('fay');
+  const eve = person('eve');
+  const { context, page } = await device(browser, info);
+  try {
+    await open(page, '/');
+    await signInViaUi(page, fay);
+    await connectMain(page, 'empty');
+    const me = (await (await page.request.get('/api/auth/me')).json()) as {
+      account: { id: string };
+    };
+    // The account check keeps seeing Fay, as it would in the moment before Eve's sign-in lands.
+    await page.route('**/api/auth/me', (route) => route.fulfill({ json: me }));
+    await signInDirect(page, eve);
+    await page.goto('/more#sync');
+    await page.waitForFunction(() => 'somememos' in globalThis);
+    await save(page, 'memos/Late.md', '# Late\n\nWritten after the switch.\n', 'late');
+    const answer = page.waitForResponse((r) => r.url().endsWith('/api/brains/main/sync'));
+    await page.locator('#sync').getByTestId('sync-now').click();
+    const response = await answer;
+    expect(response.request().headers()['x-somememos-account']).toBe(me.account.id);
+    expect(response.status()).toBe(403);
+    expect(((await response.json()) as { error: { code: string } }).error.code).toBe(
+      'account-mismatch',
+    );
+    await expect(page.locator('#sync').getByTestId('sync-problem')).toContainText(
+      'signed in to a different account',
+    );
+    await page.unroute('**/api/auth/me');
+    expect(await serverNote(page, 'memos/Late.md')).toBe(404);
+  } finally {
+    await context.close();
+  }
+});
+
 test('the approval page approves and refuses a device', async ({ browser }, info) => {
   const ada = person('ada');
   for (const scheme of ['light', 'dark'] as const) {
@@ -329,6 +369,46 @@ test('the approval page approves and refuses a device', async ({ browser }, info
     } finally {
       await context.close();
     }
+  }
+});
+
+test('a token to copy is gone from the page once the person leaves it', async ({
+  browser,
+}, info) => {
+  // Client security review, unconfirmed finding b: the token sat in an input
+  // that the back/forward cache could keep, and app pages were cacheable.
+  const ada = person('ada');
+  const { context, page } = await device(browser, info);
+  try {
+    await open(page, '/');
+    await signInViaUi(page, ada);
+    const shell = await page.request.get('/more');
+    expect(shell.headers()['cache-control']).toBe('no-store');
+    await page.goto('/more#access');
+    await page.waitForFunction(() => 'somememos' in globalThis);
+    const access = page.locator('#access');
+    await access.getByTestId('token-name').fill('Back button box');
+    await access.getByTestId('token-create').click();
+    const token = await access.getByTestId('token-value').inputValue();
+    expect(token).toMatch(/^smm_/);
+    // Leave the page (pagehide), then come back with the back button.
+    await page.goto('/api/health');
+    await page.goBack();
+    await page.waitForFunction(() => 'somememos' in globalThis);
+    await expect(page.locator('#access').getByTestId('token-create')).toBeVisible();
+    await expect(page.getByTestId('token-value')).toHaveCount(0);
+    expect(await page.content()).not.toContain(token);
+    // The pagehide handler also empties the field itself, in case a page is kept.
+    await page.goto('/more#access');
+    await page.waitForFunction(() => 'somememos' in globalThis);
+    await access.getByTestId('token-name').fill('Pagehide box');
+    await access.getByTestId('token-create').click();
+    const second = await access.getByTestId('token-value').inputValue();
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide')));
+    await expect(page.getByTestId('token-value')).toHaveCount(0);
+    expect(await page.content()).not.toContain(second);
+  } finally {
+    await context.close();
   }
 });
 
@@ -399,6 +479,14 @@ test('a token to copy is shown once; Clients renames, renews and revokes', async
     await page.getByRole('dialog').getByRole('button', { name: 'Revoke' }).click();
     await expect(owl).toHaveAttribute('data-status', 'revoked');
     await expect(owl.getByRole('button', { name: /^Revoke/ })).toHaveCount(0);
+    // Ended clients are folded into a closed section, after the active ones.
+    const ended = page.getByTestId('clients-ended');
+    // Earlier sign-ins of this invented person on the shared test server end up there too.
+    await expect(ended.locator('summary')).toHaveText(/^No longer active \(\d+\)$/);
+    await expect(owl).toBeHidden();
+    await expect(page.getByTestId('clients').getByTestId('client-current')).toBeVisible();
+    await ended.locator('summary').click();
+    await expect(owl).toBeVisible();
     const refused = await fetch(`${server.url}/api/brains`, {
       headers: { authorization: `Bearer ${token}`, ...PROTOCOL },
     });
@@ -480,6 +568,69 @@ test('the change log and a note’s history name the client, and filter by it', 
     await expect(history).toContainText('by This browser');
     await expect(history).not.toContainText('by Hermes');
     await context.setOffline(false);
+  } finally {
+    await context.close();
+  }
+});
+
+test('a change is credited to the client that made it, after its copy id passed on', async ({
+  browser,
+}, info) => {
+  // Client security review, finding 5: the change log named a change by
+  // whoever holds its copy id now, so a revoked agent's edit showed under
+  // the client that took the id over.
+  const hal = person('hal');
+  const { context, page } = await device(browser, info);
+  try {
+    await open(page, '/');
+    await signInViaUi(page, hal);
+    await connectMain(page, 'empty');
+    const copy = `shared-copy-${tag}`;
+    const agent = async (name: string) =>
+      (await (
+        await page.request.post('/api/clients', {
+          headers: { origin: server.url },
+          data: { name, expiresInDays: 30 },
+        })
+      ).json()) as { token: string; client: { id: string } };
+    const put = (token: string, path: string, text: string, message: string) =>
+      fetch(`${server.url}/api/brains/main/notes/${path}`, {
+        method: 'PUT',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+          'x-somememos-client': copy,
+          ...PROTOCOL,
+        },
+        body: JSON.stringify({ text, message }),
+      });
+    const old = await agent('Old agent');
+    expect((await put(old.token, 'memos/Jam.md', '# Jam\n', 'jam from the old agent')).status).toBe(
+      200,
+    );
+    const revoked = await page.request.post(`/api/clients/${old.client.id}/revoke`, {
+      headers: { origin: server.url },
+    });
+    expect(revoked.status()).toBe(200);
+    // The copy id passes to the next client that uses it.
+    const next = await agent('New agent');
+    expect(
+      (await put(next.token, 'memos/Toast.md', '# Toast\n', 'toast from the new agent')).status,
+    ).toBe(200);
+
+    await page.locator('#sync').getByTestId('sync-now').click();
+    await expectSynced(page);
+    await clientGo(page, '/changes');
+    const changes = page.getByTestId('change');
+    await expect(
+      changes.filter({ hasText: 'jam from the old agent' }).getByTestId('change-by'),
+    ).toHaveText('by Old agent');
+    await expect(
+      changes.filter({ hasText: 'toast from the new agent' }).getByTestId('change-by'),
+    ).toHaveText('by New agent');
+    await page.getByTestId('changes-client').selectOption({ label: 'New agent' });
+    await expect(changes).toHaveCount(1);
+    await shot(page, 'changes-copy-passed-on', info);
   } finally {
     await context.close();
   }

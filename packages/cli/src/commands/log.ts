@@ -47,8 +47,10 @@ Options:
                      (2026-01-31), a date-time (2026-01-31T09:30) or @<unix seconds>
   --until <time>     Only changes up to this time (a date includes the whole day)
   --client <name or id>  Only changes made by this client: its name on the
-                     Clients page (any case), its client id (c_…), or the
-                     copy id a change record carries
+                     Clients page (any case) or its client id (c_…), as the
+                     server says; copy:<id> for the copy id a change record
+                     carries (a copy id passes to another client once its
+                     first is revoked, so it does not name a client)
   -n, --limit <N>    At most N records (default 20; 0 for all)
   --all              Include changes that touch only dated entries
 

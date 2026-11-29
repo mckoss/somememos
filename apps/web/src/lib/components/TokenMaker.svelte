@@ -5,6 +5,14 @@
   // (POST /api/clients) and it is shown here once. It lives only in this
   // component's memory: never stored, logged or put in a URL, and gone once
   // the person chooses Done or leaves the page.
+  //
+  // Leaving includes the browser's own ways of keeping a page (client
+  // security review, unconfirmed finding b): the token is cleared from the
+  // page on `pagehide` (before the back/forward cache could keep it, so a
+  // restored page never shows it), and once the page has been hidden for
+  // HIDDEN_CLEAR_MS (ten minutes: long enough to switch to a terminal and
+  // paste it, short enough not to leave it on a forgotten tab).
+  import { flushSync, onMount } from 'svelte';
   import type { ClientView } from '#lib/brain/host.ts';
   import { accountApi } from '#lib/ui/auth.svelte.ts';
   import { DEFAULT_TOKEN_DAYS, TOKEN_DAYS, formatDate } from '#lib/ui/clients.ts';
@@ -17,6 +25,36 @@
   let made = $state<{ token: string; client: Pick<ClientView, 'name' | 'expiresAt'> } | null>(null);
   let copied = $state<'yes' | 'no' | null>(null);
   let field = $state<HTMLInputElement>();
+
+  /** How long the page may stay hidden before the token is cleared from it. */
+  const HIDDEN_CLEAR_MS = 10 * 60 * 1000;
+
+  /** Removes the token from memory and from the page at once (not at the next render). */
+  function forget() {
+    if (field) field.value = '';
+    if (made === null) return;
+    flushSync(() => done());
+  }
+
+  onMount(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const onVisibility = () => {
+      if (timer !== null) clearTimeout(timer);
+      timer = document.visibilityState === 'hidden' ? setTimeout(forget, HIDDEN_CLEAR_MS) : null;
+    };
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (e.persisted) forget();
+    };
+    window.addEventListener('pagehide', forget);
+    window.addEventListener('pageshow', onPageShow);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      if (timer !== null) clearTimeout(timer);
+      window.removeEventListener('pagehide', forget);
+      window.removeEventListener('pageshow', onPageShow);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  });
 
   async function create() {
     working = true;

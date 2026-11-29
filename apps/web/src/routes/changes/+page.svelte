@@ -50,15 +50,9 @@
   });
 
   const attributed = $derived(labels?.accounts === true);
-  const choices = $derived(
-    attributed && changes ? clientsOf(labels, new Set(changes.map((c) => c.client))) : [],
-  );
+  const choices = $derived(attributed && changes ? clientsOf(labels, changes) : []);
   const shown = $derived(
-    !changes
-      ? []
-      : only === ''
-        ? changes
-        : changes.filter((c) => madeBy(labels, c.client).key === only),
+    !changes ? [] : only === '' ? changes : changes.filter((c) => madeBy(labels, c).key === only),
   );
 </script>
 
@@ -103,7 +97,7 @@
     </p>
     <ol class="log" data-testid="changes">
       {#each shown as c (c.id)}
-        {@const by = madeBy(labels, c.client)}
+        {@const by = madeBy(labels, c)}
         <li data-testid="change">
           <div class="line">
             <span class="when" title={new Date(c.time * 1000).toLocaleString()}>

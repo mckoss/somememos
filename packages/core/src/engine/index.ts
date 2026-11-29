@@ -31,6 +31,7 @@ export {
   toSyncChange,
   toSyncEvent,
 } from './sync.js';
+export { AGENTS_STARTER_TEXT, ALL_MEMO_PATTERN } from './guidance.js';
 export {
   type ConfigChangeOptions,
   META_APPLIED_CONFIG,
@@ -55,6 +56,9 @@ export {
   type ExportRecord,
   type Finite,
   type FolderView,
+  type GuidancePlace,
+  type GuidanceResult,
+  type GuidanceStatus,
   type ImportResult,
   type IndexOptions,
   type LinkObjectView,
@@ -79,6 +83,12 @@ export {
   type SearchOptions,
   type SearchResponse,
   type SectionView,
+  type TreeEntry,
+  type TreeFolder,
+  type TreeLink,
+  type TreeNote,
+  type TreeOptions,
+  type TreeView,
   type PrepareSyncOptions,
   type PreparedSync,
   type RemoteApplyInput,

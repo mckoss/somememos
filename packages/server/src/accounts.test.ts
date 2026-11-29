@@ -293,6 +293,17 @@ describePg('client tokens and device approval', () => {
     expect(page.text).toMatch(/unverified/);
     expect(page.text).toContain('203.0.113.9');
     expect(page.headers.get('content-security-policy')).toMatch(/default-src 'none'/);
+    // Approved from another address than it was asked from: a plain warning
+    // (client security review, finding 3); from the same address, none.
+    expect(page.text).toContain('data-testid="asked-from"');
+    expect(page.text).toContain('data-testid="asked-elsewhere"');
+    expect(page.text).toContain('than the one you are using now (127.0.0.1)');
+    const same = await s.fetch('GET', `/auth/device?code=${start.body.userCode}`, {
+      as: { session },
+      address: '203.0.113.9',
+    });
+    expect(same.status).toBe(200);
+    expect(same.text).not.toContain('asked-elsewhere');
 
     // A decision from another site is refused.
     const csrf = await s.fetch('POST', '/auth/device', {

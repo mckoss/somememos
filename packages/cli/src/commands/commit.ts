@@ -13,6 +13,7 @@ import {
   emit,
   parseCommandArgs,
   plural,
+  printError,
   unmatchedLines,
   warn,
   withSession,
@@ -142,7 +143,7 @@ export const commitCommand: Command = {
       if (!globals.json) {
         const { missing, unknown } = result.index;
         for (const line of unmatchedLines(missing, unknown, brain.displayPath)) {
-          ctx.stderr(`somememos: ${line}\n`);
+          printError(ctx, line);
         }
       }
       let change: CommitRecord['change'] = null;
@@ -212,12 +213,16 @@ async function commitRemote(
       unknown,
       session.displayPath,
     )) {
-      ctx.stderr(`somememos: ${line}\n`);
+      printError(ctx, line);
     }
   }
-  for (const c of outcome.conflicts) ctx.stderr(`somememos commit: ${c.instruction}\n`);
+  for (const c of outcome.conflicts) printError(ctx, c.instruction, 'somememos commit');
   for (const f of outcome.failed) {
-    ctx.stderr(`somememos commit: ${session.displayPath(f.path)}: not committed: ${f.message}\n`);
+    printError(
+      ctx,
+      `${session.displayPath(f.path)}: not committed: ${f.message}`,
+      'somememos commit',
+    );
   }
   return outcome.conflicts.length > 0 || outcome.failed.length > 0 ? EXIT_FAILURE : EXIT_OK;
 }

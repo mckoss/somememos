@@ -1,10 +1,12 @@
 // Engine benchmarks (milestone I follow-up): what a host feels when it opens a
 // brain, saves, creates, renames and indexes, at a few brain sizes. Shared by
-// the memory run in core and the node:sqlite run in @somememos/sqlite-store;
-// both are skipped unless SOMEMEMOS_BENCH is set:
+// the memory run in core, the node:sqlite run in @somememos/sqlite-store and
+// the Postgres run in @somememos/pg-store; all are skipped unless
+// SOMEMEMOS_BENCH is set (Postgres also needs SOMEMEMOS_TEST_DATABASE_URL):
 //
 //   SOMEMEMOS_BENCH=1 npx vitest run packages/core/src/engine/engine.bench.test.ts
 //   SOMEMEMOS_BENCH=1 npx vitest run packages/sqlite-store/src/node/engine.bench.test.ts
+//   SOMEMEMOS_BENCH=1 npx vitest run packages/pg-store/src/engine.bench.test.ts
 //
 // Set SOMEMEMOS_BENCH_SIZES (for example `1000,5000`) to choose the sizes.
 // Every note, folder and word here is invented.
@@ -252,6 +254,20 @@ export async function runEngineBench(
     );
   }
   row('create note', creates);
+
+  const trees: number[] = [];
+  for (let i = 0; i < repeats; i++) {
+    clock += 60;
+    trees.push(await time(() => engine.tree()));
+  }
+  row('tree (whole brain)', trees);
+
+  const subtrees: number[] = [];
+  for (let i = 0; i < repeats; i++) {
+    clock += 60;
+    subtrees.push(await time(() => engine.tree({ folder: 'memos', depth: 1 })));
+  }
+  row('tree (one folder, depth 1)', subtrees);
 
   const renames: number[] = [];
   for (let i = 0; i < repeats; i++) {

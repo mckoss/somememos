@@ -38,7 +38,7 @@ import { ModelSyncServer } from '../testing/sync-server.js';
 import { createEngine, localDate } from './engine.js';
 import { applyConfigChange, reconcileConfig } from './reconfigure.js';
 import { runSync, toSyncChange, toSyncEvent } from './sync.js';
-import { EngineError, type Engine, type SyncConflict } from './types.js';
+import { EngineError, type Engine, type SyncConflict, type TreeFolder } from './types.js';
 
 /** What a host provides for one test: fresh, empty stores and text. */
 export interface EngineHost {
@@ -1074,6 +1074,260 @@ export function describeEngineConformance(
       expect(unlinked.status).toBe('unlinked');
       expect(await b.engine.links()).toEqual([]);
     });
+
+    it(
+      'returns the outline: folders with roles and counts, notes, second names, no excluded folder',
+      { timeout },
+      async () => {
+        const b = await brain();
+        await b.engine.index();
+        const save = (path: string, text: string) => b.engine.saveNote(path, text);
+        const basil = await save('memos/garden/Basil.md', '# Sweet basil\n');
+        await save('memos/garden/sub/thyme.md', '# Thyme\n');
+        await save('memos/Zinnia.md', '# Zinnia\n');
+        const apple = await save('memos/apple.md', '# Apple\n');
+        await save('memos/Éclair.md', '# Éclair\n');
+        await save('memos/Garden.md', '# Garden, the note\n');
+        await save('sources/lantern.md', '# Lantern\n');
+        await save('diary/2027/03/2027-03-04.md', '# 2027-03-04\n');
+        await save('memos/hush/quiet.md', '# Quiet\n');
+        await save('memos/hush/deep/still.md', '# Still\n');
+        await b.engine.createLink('memos/apple.md', 'memos/garden/Apple pie.md');
+        await b.engine.createLink('memos/hush/quiet.md', 'memos/to-quiet.md');
+        await b.engine.createLink('memos/Zinnia.md', 'memos/gone.md');
+        await b.engine.deleteNote('memos/Zinnia.md');
+        // `memos/hush/` becomes excluded: it, its notes and the link into it disappear.
+        const hidden = configWith({ ...ROLES, excluded: ['private/', 'memos/hush/'] });
+        await applyConfigChange({ stores: b.stores, text: b.text, from: b.config, to: hidden });
+        const e = createEngine({ stores: b.stores, text: b.text, config: hidden, now: b.clock });
+
+        const tree = await e.tree();
+        expectJsonSafe(tree);
+        expect(JSON.stringify(tree)).not.toMatch(/hush|quiet|still|to-quiet/i);
+        expect(tree.namesRevision).toBe(
+          (await e.readNote('memos/apple.md', { record: false })).namesRevision,
+        );
+        type Row = [string, string, string | null, number?, number?];
+        const rows: Row[] = [];
+        const visit = (f: TreeFolder) => {
+          rows.push(['folder', f.path, f.role, f.notes, f.total]);
+          for (const x of f.entries ?? []) {
+            if (x.kind === 'folder') visit(x);
+            else rows.push([x.kind, x.path, x.role]);
+          }
+        };
+        visit(tree.root);
+        expect(rows).toEqual([
+          ['folder', '', null, 0, 7],
+          ['folder', 'diary', 'dated', 0, 1],
+          ['folder', 'diary/2027', 'dated', 0, 1],
+          ['folder', 'diary/2027/03', 'dated', 1, 1],
+          ['note', 'diary/2027/03/2027-03-04.md', 'dated'],
+          ['folder', 'memos', 'memo', 3, 5],
+          // `garden` the folder before `Garden.md` the note; then by case-folded name.
+          ['folder', 'memos/garden', 'memo', 1, 2],
+          ['folder', 'memos/garden/sub', 'memo', 1, 1],
+          ['note', 'memos/garden/sub/thyme.md', 'memo'],
+          ['link', 'memos/garden/Apple pie.md', 'memo'],
+          ['note', 'memos/garden/Basil.md', 'memo'],
+          ['note', 'memos/apple.md', 'memo'],
+          ['note', 'memos/Garden.md', 'memo'],
+          ['link', 'memos/gone.md', null],
+          ['note', 'memos/Éclair.md', 'memo'],
+          ['folder', 'sources', 'source', 1, 1],
+          ['note', 'sources/lantern.md', 'source'],
+        ]);
+        const memos = tree.root.entries?.[1] as TreeFolder;
+        expect(memos.entries?.[0]).toMatchObject({ kind: 'folder', name: 'garden', folders: 1 });
+        const gardenFolder = memos.entries?.[0] as TreeFolder;
+        expect(gardenFolder.entries?.slice(1)).toEqual([
+          {
+            kind: 'link',
+            id: expect.stringMatching(/^l_/),
+            name: 'Apple pie.md',
+            path: 'memos/garden/Apple pie.md',
+            target: apple.id,
+            targetPath: 'memos/apple.md',
+            broken: false,
+            title: 'Apple',
+            role: 'memo',
+          },
+          {
+            kind: 'note',
+            id: basil.id,
+            name: 'Basil.md',
+            path: 'memos/garden/Basil.md',
+            role: 'memo',
+            title: 'Sweet basil',
+          },
+        ]);
+        expect((memos.entries ?? []).find((x) => x.path === 'memos/gone.md')).toMatchObject({
+          broken: true,
+          targetPath: null,
+          title: null,
+        });
+
+        // A subtree, by path or id, and a depth limit.
+        const sub = await e.tree({ folder: 'memos/garden', depth: 1 });
+        expect(sub.root).toMatchObject({
+          path: 'memos/garden',
+          name: 'garden',
+          notes: 1,
+          total: 2,
+        });
+        expect(
+          sub.root.entries?.map((x) => [x.path, x.kind === 'folder' ? x.entries : '-']),
+        ).toEqual([
+          ['memos/garden/sub', null],
+          ['memos/garden/Apple pie.md', '-'],
+          ['memos/garden/Basil.md', '-'],
+        ]);
+        expect((await e.tree({ folder: sub.root.id })).root).toEqual(
+          (await e.tree({ folder: 'memos/garden/' })).root,
+        );
+        expect((await e.tree({ depth: 0 })).root).toMatchObject({ total: 7, entries: null });
+        // An excluded or missing folder is refused without naming it.
+        expect(await code(e.tree({ folder: 'memos/hush' }))).toBe('excluded');
+        expect(await code(e.tree({ folder: 'private' }))).toBe('excluded');
+        expect(await code(e.tree({ folder: 'memos/none' }))).toBe('not-found');
+        expect(await code(e.tree({ folder: 'memos/apple.md' }))).toBe('not-found');
+        expect(await code(e.tree({ depth: -1 }))).toBe('invalid-argument');
+        expect(await code(e.tree({ depth: 1.5 }))).toBe('invalid-argument');
+        // An empty folder is kept: a host may hide it.
+        await e.move('memos/garden/sub/thyme.md', 'memos/thyme.md');
+        expect((await e.tree({ folder: 'memos/garden/sub' })).root).toMatchObject({
+          notes: 0,
+          total: 0,
+          folders: 0,
+          entries: [],
+        });
+        // Reading the outline logs nothing.
+        const before = await b.entries();
+        await e.tree();
+        expect(await b.entries()).toEqual(before);
+      },
+    );
+
+    it(
+      'reports the guidance places, and adds them only when asked: searchable, never active',
+      { timeout },
+      async () => {
+        const b = await brain();
+        await b.engine.index();
+        await b.engine.saveNote('memos/kiln.md', '# Kiln\n\nGlaze firing notes.\n');
+        const before = await b.engine.guidance();
+        expectJsonSafe(before);
+        expect(before).toEqual({
+          patterns: [],
+          missingPatterns: ['AGENTS.md', 'preferences/', 'skills/'],
+          places: [
+            { path: 'AGENTS.md', object: 'note', state: 'missing', id: null, role: null },
+            { path: 'preferences', object: 'folder', state: 'missing', id: null, role: null },
+            { path: 'skills', object: 'folder', state: 'missing', id: null, role: null },
+          ],
+          complete: false,
+        });
+        // Asking changes nothing.
+        expect((await b.engine.tree()).root.entries?.map((e) => e.path)).toEqual(['memos']);
+
+        b.tick();
+        const events = await b.entries();
+        const made = await b.engine.createGuidance({ message: 'add guidance for agents' });
+        expectJsonSafe(made);
+        expect(made).toMatchObject({
+          addedPatterns: ['AGENTS.md', 'preferences/', 'skills/'],
+          addedMemoPattern: null,
+          created: ['AGENTS.md', 'preferences', 'skills'],
+          change: { message: 'add guidance for agents' },
+          status: { complete: true, patterns: ['AGENTS.md', 'preferences/', 'skills/'] },
+        });
+        expect(b.engine.config.roles.guide).toEqual(['AGENTS.md', 'preferences/', 'skills/']);
+        expect(b.engine.config.roles.memo).toEqual(['memos/']);
+        // Making them logged no event: guide notes are not scored items.
+        expect(await b.entries()).toEqual(events);
+        const tree = await b.engine.tree();
+        expect(
+          tree.root.entries?.map((e) => [e.path, e.role, e.kind === 'folder' ? e.total : '-']),
+        ).toEqual([
+          ['memos', 'memo', 1],
+          ['preferences', 'guide', 0],
+          ['skills', 'guide', 0],
+          ['AGENTS.md', 'guide', '-'],
+        ]);
+
+        // Guide notes: edits log nothing, reads are logged, never in the lists,
+        // and search ranks them by relevance alone.
+        await b.engine.saveNote('preferences/glazes.md', '# Glazes\n\nCeladon glaze firing.\n');
+        await b.engine.saveNote('skills/firing/SKILL.md', '# Firing\n\nKiln firing steps.\n');
+        expect((await b.entries()).length).toBe(events.length);
+        const read = await b.engine.readNote('AGENTS.md');
+        expect(read).toMatchObject({ role: 'guide', recorded: true });
+        expect((await b.entries()).filter((e) => e.kind === 'read').map((e) => e.item)).toEqual([
+          read.id,
+        ]);
+        await b.engine.readNote('memos/kiln.md');
+        for (const mode of ['hot', 'trending', 'neglected'] as const) {
+          const list = await b.engine.list(mode);
+          expect(
+            list.results.every((r) => r.role !== 'guide'),
+            mode,
+          ).toBe(true);
+        }
+        const found = await b.engine.search('firing', { mode: 'hot' });
+        expect(found.results.map((r) => r.path).sort()).toEqual([
+          'memos/kiln.md',
+          'preferences/glazes.md',
+          'skills/firing/SKILL.md',
+        ]);
+        const agents = await b.engine.search('agent instructions', { mode: 'hot' });
+        const hit = agents.results.find((r) => r.path === 'AGENTS.md');
+        expect(hit?.components.kinds).toEqual({});
+        expect((await b.engine.status()).notes).toMatchObject({ guide: 3, memo: 1 });
+
+        // A second call has nothing to do.
+        const again = await b.engine.createGuidance();
+        expect(again).toMatchObject({ addedPatterns: [], created: [], change: null });
+      },
+    );
+
+    it(
+      'adds guidance to a second brain with no roles, or around an excluded place',
+      { timeout },
+      async () => {
+        const none = await brain(configWith({}));
+        await none.engine.index();
+        await none.engine.saveNote('AGENTS.md', '# Rules\n');
+        await none.engine.saveNote('notes/pot.md', '# Pot\n');
+        await none.engine.readNote('AGENTS.md');
+        expect((await none.engine.list('hot')).results.map((r) => r.path)).toContain('AGENTS.md');
+        const status = await none.engine.guidance();
+        expect(status.places[0]).toMatchObject({
+          path: 'AGENTS.md',
+          state: 'present',
+          role: 'memo',
+        });
+        const made = await none.engine.createGuidance();
+        expect(made).toMatchObject({ addedMemoPattern: '**', created: ['preferences', 'skills'] });
+        expect(none.engine.config.roles).toMatchObject({
+          memo: ['**'],
+          guide: ['AGENTS.md', 'preferences/', 'skills/'],
+        });
+        expect((await none.engine.readNote('notes/pot.md', { record: false })).role).toBe('memo');
+        expect((await none.engine.readNote('AGENTS.md', { record: false })).role).toBe('guide');
+        expect((await none.engine.list('hot')).results.map((r) => r.path)).not.toContain(
+          'AGENTS.md',
+        );
+
+        const fenced = await brain(configWith({ ...ROLES, excluded: ['private/', 'skills/'] }));
+        await fenced.engine.index();
+        const s = await fenced.engine.guidance();
+        expect(s.missingPatterns).toEqual(['AGENTS.md', 'preferences/']);
+        expect(s.places[2]).toMatchObject({ path: 'skills', state: 'blocked', role: 'excluded' });
+        const r = await fenced.engine.createGuidance();
+        expect(r.created).toEqual(['AGENTS.md', 'preferences']);
+        expect(r.status.complete).toBe(true);
+      },
+    );
 
     it(
       'round-trips visible text: what is saved reads back, and respelling a link is no change',

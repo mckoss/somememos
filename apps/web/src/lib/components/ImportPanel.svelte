@@ -63,13 +63,16 @@
       dated: 0,
       source: 0,
       blog: 0,
+      guide: 0,
       excluded: 0,
       none: 0,
     };
     for (const role of classified?.values() ?? []) c[role] += 1;
     return c;
   });
-  const toImport = $derived(counts.memo + counts.dated + counts.source + counts.blog);
+  const toImport = $derived(
+    counts.memo + counts.dated + counts.source + counts.blog + counts.guide,
+  );
 
   function choose(files: PickedFile[]) {
     error = null;
