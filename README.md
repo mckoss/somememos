@@ -94,7 +94,7 @@ The design and its decisions are in [PLAN.md](PLAN.md), the task list in [IMPLEM
 - [docs/agents.md](docs/agents.md): setting up an AI agent
 - [docs/server.md](docs/server.md): the server, its API and blogs
 - [docs/deploy.md](docs/deploy.md): deploying and upgrading the server
-- [docs/security-review-2026-11-27.md](docs/security-review-2026-11-27.md) and [docs/security-review-2026-11-29.md](docs/security-review-2026-11-29.md): security reviews and what was fixed
+- [docs/security-review-2026-11-27.md](docs/security-review-2026-11-27.md) and [docs/security-review-2026-11-29.md](docs/security-review-2026-11-29.md) and [docs/security-review-2026-11-29-sign-in.md](docs/security-review-2026-11-29-sign-in.md): security reviews and what was fixed
 
 ## Development
 

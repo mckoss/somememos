@@ -234,18 +234,23 @@ export class BrainRepo {
    * Puts the repository back to `recorded` (the commit the database says it
    * is at; null for none) when it is anywhere else: a commit the database
    * never recorded is kept under `ORPHAN_REF_PREFIX` (history is not
-   * rewritten, nothing is deleted), and the working tree and index are reset
+   * rewritten, nothing is deleted; with `keep: false`, for a request the
+   * server refused itself, it is not kept), and the working tree and index are reset
    * to `recorded` with untracked files removed. Returns what it did.
    */
   async recover(
     recorded: string | null,
+    options: { readonly keep?: boolean } = {},
   ): Promise<{ recovered: boolean; unrecorded: string | null }> {
     const head = await this.head();
     if (head === recorded && (await this.isClean())) return { recovered: false, unrecorded: null };
     let unrecorded: string | null = null;
     if (head !== null && head !== recorded) {
       unrecorded = head;
-      await this.git(['update-ref', `${ORPHAN_REF_PREFIX}${head}`, head]);
+      // `keep: false`: the server itself refused the request that made it, so it has no value.
+      if (options.keep !== false) {
+        await this.git(['update-ref', `${ORPHAN_REF_PREFIX}${head}`, head]);
+      }
     }
     if (recorded === null) {
       if (head !== null) await this.git(['update-ref', '-d', BRANCH_REF]);

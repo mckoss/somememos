@@ -20,7 +20,13 @@
 //   POST /api/clients                   → a token to copy, shown once     (session only)
 //   POST /api/clients/{id}/rename|renew|revoke                           (session only)
 
-import { type Accounts, DEFAULT_TOKEN_DAYS, TOKEN_DAYS, type TokenDays } from './accounts.js';
+import {
+  type Accounts,
+  DEFAULT_TOKEN_DAYS,
+  TOKEN_DAYS,
+  type TokenDays,
+  cleanClientName,
+} from './accounts.js';
 
 import { approvalPage, approvedPage, codeEntryPage, messagePage } from './auth-pages.js';
 import {
@@ -29,7 +35,9 @@ import {
   type Principal,
   SESSION_COOKIE,
   type WindowLimiter,
-  cookieOf,
+  cookieName,
+  insecureLocal,
+  siteCookie,
 } from './auth.js';
 import type { BrainService } from './brains.js';
 import type { AuthMode } from './config.js';
@@ -45,12 +53,10 @@ import {
 import { body, json, readBody } from './respond.js';
 import { normalizeUserCode, sameSecret } from './secrets.js';
 
-/** The cookie that carries a sign-in's state from `/auth/google` to its callback. */
+/** The cookie that carries a sign-in's state from `/auth/google` to its callback (`__Host-` over https). */
 export const SIGN_IN_COOKIE = 'somememos_signin';
 /** The second brain every account gets at its first sign-in. */
 export const FIRST_BRAIN = 'main';
-/** The session cookie's lifetime in the browser; the server ends idle sessions itself. */
-const SESSION_COOKIE_SECONDS = 400 * 24 * 3600;
 
 export interface AuthRoutesOptions {
   readonly mode: AuthMode;
@@ -70,21 +76,15 @@ export interface AuthRoutesOptions {
   readonly log: Pick<Console, 'error' | 'info' | 'warn'>;
 }
 
-/** True when the request is to plain-http localhost (tests): cookies then go without `Secure`. */
-function insecureLocal(url: URL): boolean {
-  return url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
-}
-
-/** A `Set-Cookie` value with the attributes every cookie here has. */
-export function cookie(
-  url: URL,
-  name: string,
-  value: string,
-  options: { maxAge: number; path?: string },
-): string {
+/**
+ * A `Set-Cookie` value with the attributes every cookie here has, for cookie
+ * `name` (its plain name: `__Host-<name>` wherever it is `Secure`, which
+ * also requires `Path=/` and no `Domain`).
+ */
+export function cookie(url: URL, name: string, value: string, options: { maxAge: number }): string {
   return [
-    `${name}=${value}`,
-    `Path=${options.path ?? '/'}`,
+    `${cookieName(url, name)}=${value}`,
+    'Path=/',
     `Max-Age=${options.maxAge}`,
     'HttpOnly',
     'SameSite=Lax',
@@ -92,26 +92,44 @@ export function cookie(
   ].join('; ');
 }
 
-/** A path on this site to return to after sign-in; anything else becomes `/`. */
+/**
+ * A path on this site to return to after sign-in; anything else becomes `/`.
+ * Characters outside printable ASCII (a space, `é`, `✓`) are percent-encoded,
+ * so the path always fits in a `Location` header; control characters,
+ * backslashes and text that cannot be encoded (a lone surrogate) give `/`.
+ */
 export function safeReturn(value: string | null): string {
   if (value === null || value.length > 1000) return '/';
   // eslint-disable-next-line no-control-regex
-  if (!value.startsWith('/') || value.startsWith('//') || /[\\\u0000-\u001f\u007f]/.test(value)) {
-    return '/';
+  const unsafe = /[\\\u0000-\u001f\u007f-\u009f]/;
+  if (!value.startsWith('/') || value.startsWith('//') || unsafe.test(value)) return '/';
+  let encoded: string;
+  try {
+    encoded = value.replace(/[^\u0021-\u007e]+/gu, (run) => encodeURIComponent(run));
+  } catch {
+    return '/'; // a lone surrogate
   }
-  return value;
+  return encoded.length > 3000 ? '/' : encoded;
+}
+
+/**
+ * True when `origin` (an `Origin` header) is the origin of `url`: the same
+ * scheme, host and port. `null` (a sandboxed page or a file) and anything
+ * that is not an origin are never this site.
+ */
+export function sameOrigin(origin: string, url: URL): boolean {
+  try {
+    const parsed = new URL(origin);
+    return parsed.origin !== 'null' && parsed.origin === url.origin;
+  } catch {
+    return false;
+  }
 }
 
 /** True when a cookie-authenticated request that changes state comes from this site. */
 export function sameSite(request: Request): boolean {
   const origin = request.headers.get('origin');
-  if (origin !== null) {
-    try {
-      return new URL(origin).host === new URL(request.url).host;
-    } catch {
-      return false;
-    }
-  }
+  if (origin !== null) return sameOrigin(origin, new URL(request.url));
   return request.headers.get('sec-fetch-site') === 'same-origin';
 }
 
@@ -126,7 +144,11 @@ export class AuthRoutes {
     return this.o.accounts;
   }
 
-  /** The address's turn at an unauthenticated sign-in endpoint (429 past the limit). */
+  /**
+   * The address's turn at a sign-in endpoint (429 past the limit). The key is
+   * the address, prefixed for the endpoints counted apart (`callback:`,
+   * `approve:`, `poll:`); sign-in starts and device starts share the plain one.
+   */
   private admit(address: string): void {
     const wait = this.o.authLimiter.take(address);
     if (wait > 0) {
@@ -138,7 +160,7 @@ export class AuthRoutes {
 
   /** The signed-in browser of a request (session cookie), or null. */
   private async sessionOf(request: Request, address: string): Promise<Principal | null> {
-    if (!this.o.authorizer || cookieOf(request, SESSION_COOKIE) === null) return null;
+    if (!this.o.authorizer || siteCookie(request, SESSION_COOKIE) === null) return null;
     const principal = await this.o.authorizer.authorize(request, { clientAddress: address });
     return principal?.via === 'session' ? principal : null;
   }
@@ -207,18 +229,17 @@ export class AuthRoutes {
       headers: {
         location: location.href,
         'cache-control': 'no-store',
-        'set-cookie': cookie(url, SIGN_IN_COOKIE, checks.state, {
-          maxAge: 600,
-          path: '/auth/google',
-        }),
+        'set-cookie': cookie(url, SIGN_IN_COOKIE, checks.state, { maxAge: 600 }),
       },
     });
   }
 
   private async callback(request: Request, address: string): Promise<Response> {
-    this.admit(address);
+    // Counted apart from the starts: a flood of starts from one address (or
+    // from everyone behind one proxy) cannot stop a sign-in already under way.
+    this.admit(`callback:${address}`);
     const url = new URL(request.url);
-    const clearSignIn = cookie(url, SIGN_IN_COOKIE, '', { maxAge: 0, path: '/auth/google' });
+    const clearSignIn = cookie(url, SIGN_IN_COOKIE, '', { maxAge: 0 });
     const headers = new Headers({ 'set-cookie': clearSignIn });
     const invalid = () =>
       messagePage(
@@ -236,10 +257,15 @@ export class AuthRoutes {
       );
     }
     const state = url.searchParams.get('state');
-    const cookieState = cookieOf(request, SIGN_IN_COOKIE);
+    const cookieState = siteCookie(request, SIGN_IN_COOKIE);
     if (state === null || cookieState === null || !sameSecret(state, cookieState)) return invalid();
     const pending = await this.accounts.takeSignIn(state);
     if (!pending) return invalid();
+    // The answer's headers, but for the session cookie, are made before anything is
+    // stored, so a bad header can never leave a session (or a browser client) behind.
+    const redirect = new Headers(headers);
+    redirect.set('location', safeReturn(pending.returnTo));
+    redirect.set('cache-control', 'no-store');
     const redirectUri = new URL('/auth/google/callback', url).href;
     let claims;
     try {
@@ -294,18 +320,17 @@ export class AuthRoutes {
       userAgent: request.headers.get('user-agent'),
       address,
     });
-    headers.append(
+    redirect.append(
       'set-cookie',
-      cookie(url, SESSION_COOKIE, session, { maxAge: SESSION_COOKIE_SECONDS }),
+      // The browser keeps it as long as the session can last; the server ends idle ones itself.
+      cookie(url, SESSION_COOKIE, session, { maxAge: this.accounts.sessionMaxSeconds }),
     );
-    headers.set('location', pending.returnTo);
-    headers.set('cache-control', 'no-store');
-    return new Response(null, { status: 303, headers });
+    return new Response(null, { status: 303, headers: redirect });
   }
 
   private async signOut(request: Request, as: { location: string } | null): Promise<Response> {
     const url = new URL(request.url);
-    const value = cookieOf(request, SESSION_COOKIE);
+    const value = siteCookie(request, SESSION_COOKIE);
     const signedOut = value !== null && (await this.accounts.endSession(value));
     const clear = cookie(url, SESSION_COOKIE, '', { maxAge: 0 });
     if (as) {
@@ -318,7 +343,8 @@ export class AuthRoutes {
   }
 
   private async device(request: Request, address: string): Promise<Response> {
-    this.admit(address);
+    // The owner's approval page, counted apart from the unauthenticated device starts.
+    this.admit(`approve:${address}`);
     const url = new URL(request.url);
     const principal = await this.sessionOf(request, address);
     if (!principal?.account) {
@@ -393,7 +419,7 @@ export class AuthRoutes {
     if (!(TOKEN_DAYS as readonly number[]).includes(days)) {
       return messagePage(400, 'Not understood', 'Choose 30, 90 or 365 days.');
     }
-    const name = (form.get('name') ?? '').trim() || found.machine;
+    const name = cleanClientName(form.get('name') ?? '') || found.machine;
     const done = await this.accounts.decideDevice(account.id, code, {
       approve: true,
       name,

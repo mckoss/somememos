@@ -21,8 +21,13 @@
 //   SOMEMEMOS_OWNER_EMAIL      optional: the account with this verified address adopts
 //                              the brains a single-user server left (no owner).
 //   SOMEMEMOS_LIMIT_BRAINS, SOMEMEMOS_LIMIT_NOTES, SOMEMEMOS_LIMIT_NAME_RECORDS, SOMEMEMOS_LIMIT_BYTES,
+//   SOMEMEMOS_LIMIT_EVENTS,
 //   SOMEMEMOS_LIMIT_REQUESTS, SOMEMEMOS_LIMIT_AUTH_REQUESTS   per-account limits and the
 //                              per-address limit of the sign-in endpoints (`DEFAULT_LIMITS`).
+//   SOMEMEMOS_SESSION_MAX_DAYS optional: a session's absolute lifetime in days (default 180),
+//                              beside the 30 days without use that also end it.
+//   ADDRESS_HEADER             adapter-node's client address header; accounts mode warns at
+//                              start-up when it is unset (docs/deploy.md).
 //   SOMEMEMOS_OIDC_ISSUER      TEST ONLY: an OpenID Connect issuer in place of Google's
 //                              (a local stub). http is allowed only for localhost.
 
@@ -51,6 +56,8 @@ export interface Limits {
   readonly nameRecords: number;
   /** Bytes of note text stored, over all the account's brains. */
   readonly bytes: number;
+  /** Stored events (reads, edits, …; not name records), over all the account's brains. */
+  readonly events: number;
   /** API requests per minute per account. */
   readonly requestsPerMinute: number;
   /** Requests per minute per address to the sign-in and device endpoints. */
@@ -62,15 +69,20 @@ export const DEFAULT_LIMITS: Limits = Object.freeze({
   notes: 100_000,
   nameRecords: 1_000_000,
   bytes: 5 * 1024 * 1024 * 1024,
+  events: 10_000_000,
   requestsPerMinute: 600,
   authRequestsPerMinute: 30,
 });
+
+/** A session's absolute lifetime, in days, unless `SOMEMEMOS_SESSION_MAX_DAYS` says otherwise. */
+export const DEFAULT_SESSION_MAX_DAYS = 180;
 
 const LIMIT_VARS: readonly (readonly [keyof Limits, string])[] = [
   ['brains', 'SOMEMEMOS_LIMIT_BRAINS'],
   ['notes', 'SOMEMEMOS_LIMIT_NOTES'],
   ['nameRecords', 'SOMEMEMOS_LIMIT_NAME_RECORDS'],
   ['bytes', 'SOMEMEMOS_LIMIT_BYTES'],
+  ['events', 'SOMEMEMOS_LIMIT_EVENTS'],
   ['requestsPerMinute', 'SOMEMEMOS_LIMIT_REQUESTS'],
   ['authRequestsPerMinute', 'SOMEMEMOS_LIMIT_AUTH_REQUESTS'],
 ];
@@ -93,6 +105,8 @@ export interface ServerConfig {
   /** Accounts mode: the lower-cased address whose account adopts ownerless brains. */
   readonly ownerEmail?: string | null;
   readonly limits?: Limits;
+  /** Accounts mode: days a session lasts from sign-in, however much it is used. Default 180. */
+  readonly sessionMaxDays?: number;
   /** Things worth logging at start-up that are not errors (no secrets). */
   readonly warnings?: readonly string[];
 }
@@ -194,6 +208,21 @@ export function loadServerConfig(
     } else limits[key] = n;
   }
 
+  let sessionMaxDays = DEFAULT_SESSION_MAX_DAYS;
+  const sessionText = raw('SOMEMEMOS_SESSION_MAX_DAYS');
+  if (sessionText !== null) {
+    const n = Number(sessionText);
+    if (!/^[0-9]+$/.test(sessionText) || n < 1 || n > 3650) {
+      problems.push('SOMEMEMOS_SESSION_MAX_DAYS must be a whole number of days from 1 to 3650');
+    } else sessionMaxDays = n;
+  }
+
+  if (mode === 'accounts' && raw('ADDRESS_HEADER') === null) {
+    warnings.push(
+      'accounts mode without ADDRESS_HEADER: behind a proxy every request seems to come from the proxy, so the per-address limits of the sign-in endpoints are one budget shared by every visitor, and the device approval page\'s "asked from" line and the Clients page show the proxy. Set ADDRESS_HEADER (and XFF_DEPTH) as docs/deploy.md says',
+    );
+  }
+
   const tokenText = raw('SOMEMEMOS_TOKEN');
   const parsed = parseTokens(mode === 'accounts' ? '' : (tokenText ?? ''));
   problems.push(...parsed.problems.map((p) => `SOMEMEMOS_TOKEN: ${p}`));
@@ -245,6 +274,7 @@ export function loadServerConfig(
       allowedEmails,
       ownerEmail,
       limits,
+      sessionMaxDays,
       warnings,
     },
   };

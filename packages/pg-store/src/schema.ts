@@ -560,6 +560,22 @@ ALTER TABLE note_versions ADD COLUMN auth_client text COLLATE "C";
 CREATE INDEX changes_auth_client ON changes (brain_id, auth_client) WHERE auth_client IS NOT NULL;
 `;
 
+// From the security review of sign-in (docs/security-review-2026-11-29-sign-in.md).
+// - The Clients API lists each client's copy ids (by client).
+// - A copy id belongs to one account on the whole server: another account
+//   naming it is refused. (Two accounts holding one id could only happen
+//   before this; the earlier claim keeps it.)
+// - What a brain holds gains its stored events (not name entries), for the
+//   events limit per account (NULL: not yet measured).
+const ACCOUNTS_REVIEW = `
+ALTER TABLE server_brains ADD COLUMN usage_events bigint;
+CREATE INDEX client_copies_client ON client_copies (client_id);
+ALTER TABLE client_copies DROP CONSTRAINT client_copies_pkey;
+DELETE FROM client_copies a USING client_copies b
+  WHERE a.copy_id = b.copy_id AND (a.claimed_at, a.owner_id) > (b.claimed_at, b.owner_id);
+ALTER TABLE client_copies ADD PRIMARY KEY (copy_id);
+`;
+
 /** Every migration, in order. Append only. */
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: 'initial', sql: INITIAL },
@@ -569,6 +585,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 5, name: 'config-revision', sql: CONFIG_REVISION },
   { version: 6, name: 'identity', sql: IDENTITY },
   { version: 7, name: 'accounts', sql: ACCOUNTS },
+  { version: 8, name: 'accounts-review', sql: ACCOUNTS_REVIEW },
 ];
 
 /** The derived tables of a brain, in an order safe to delete from. */

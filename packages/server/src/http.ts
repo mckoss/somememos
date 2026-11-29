@@ -74,7 +74,8 @@
 //
 // Errors are `{ error: { code, message, path? } }` with a proper status.
 // Cross-origin browser requests are refused: there are no CORS headers, and
-// a request whose Origin is another host gets 403.
+// a request whose Origin is another host (in accounts mode, another origin:
+// scheme, host and port) gets 403.
 
 import { VERSION, engine as coreEngine, markdown, names, storage, sync } from '@somememos/core';
 import { ensureMigrated, MIGRATIONS } from '@somememos/pg-store';
@@ -85,13 +86,13 @@ import {
   SESSION_COOKIE,
   WindowLimiter,
   accountsAuthorizer,
-  cookieOf,
+  siteCookie,
   tokenAuthorizer,
   type Authorizer,
   type Principal,
 } from './auth.js';
 import { messagePage } from './auth-pages.js';
-import { AuthRoutes, sameSite } from './auth-routes.js';
+import { AuthRoutes, sameOrigin, sameSite } from './auth-routes.js';
 import { OidcClient } from './oidc.js';
 import { PublicBlogs } from './blog.js';
 import { parseBlogSettings, readBlogSettings, writeBlogSettings } from './blog-settings.js';
@@ -105,7 +106,13 @@ import {
   type RequestOptions,
   type BrainContext,
 } from './brains.js';
-import { type AuthMode, DEFAULT_LIMITS, loadServerConfig, type ServerConfig } from './config.js';
+import {
+  type AuthMode,
+  DEFAULT_LIMITS,
+  DEFAULT_SESSION_MAX_DAYS,
+  loadServerConfig,
+  type ServerConfig,
+} from './config.js';
 import { ENGINE_ERROR_STATUS, HttpError } from './errors.js';
 import { noteHistory, pastVersion } from './history.js';
 import {
@@ -181,6 +188,9 @@ export interface AppOptions {
   readonly log?: Pick<Console, 'error' | 'info' | 'warn'>;
 }
 
+/** How long a browser keeps to https for this site once told (one year). */
+export const HSTS_SECONDS = 365 * 24 * 3600;
+
 /** The header every brain route answers with: the mutation number the response reflects. */
 export const MUTATION_HEADER = 'X-Somememos-Mutation';
 
@@ -209,6 +219,15 @@ function atMutation<T>(value: T, mutation: number): T {
     return { ...value, namesRevision: mutation };
   }
   return value;
+}
+
+/** True when `origin` names the host of `url` (a single-user server's same-site check). */
+function sameHost(origin: string, url: URL): boolean {
+  try {
+    return new URL(origin).host === url.host;
+  } catch {
+    return false; // "null" (a sandboxed page or file) or garbage
+  }
 }
 
 /** Removes `undefined` entries, for options objects under `exactOptionalPropertyTypes`. */
@@ -247,11 +266,21 @@ export function createApp(options: AppOptions): App {
     ? new PublicBlogs({ pool: service.pool, repoDir: (id) => service.repoDir(id) })
     : null;
   const accounts =
-    mode === 'accounts' && service ? new Accounts({ pool: service.pool, now: clock }) : null;
+    mode === 'accounts' && service
+      ? new Accounts({
+          pool: service.pool,
+          now: clock,
+          sessionMaxSeconds: (config?.sessionMaxDays ?? DEFAULT_SESSION_MAX_DAYS) * 86400,
+        })
+      : null;
   const oidc = mode === 'accounts' && config?.oidc ? new OidcClient(config.oidc) : null;
   const authorizer =
     options.authorizer ??
-    (accounts ? accountsAuthorizer(accounts) : config ? tokenAuthorizer(config.tokens) : null);
+    (accounts
+      ? accountsAuthorizer(accounts, config?.allowedEmails ?? null)
+      : config
+        ? tokenAuthorizer(config.tokens)
+        : null);
   const limiter = options.limiter ?? new FailureLimiter();
   const pageSize = config?.pageSize ?? 2000;
   const requestLimiter = new WindowLimiter(limits.requestsPerMinute);
@@ -799,7 +828,7 @@ export function createApp(options: AppOptions): App {
     }
   };
 
-  const handle = async (request: Request, info: RequestInfo = {}): Promise<Response> => {
+  const handleRequest = async (request: Request, info: RequestInfo = {}): Promise<Response> => {
     let url: URL;
     try {
       url = new URL(request.url);
@@ -827,7 +856,7 @@ export function createApp(options: AppOptions): App {
     const authenticate = async (optional: boolean): Promise<Principal | null> => {
       const presented =
         request.headers.has('authorization') ||
-        (mode === 'accounts' && cookieOf(request, SESSION_COOKIE) !== null);
+        (mode === 'accounts' && siteCookie(request, SESSION_COOKIE) !== null);
       if (optional && !presented) return null;
       const admission = limiter.admit(address);
       if (admission.kind === 'refuse') {
@@ -883,16 +912,14 @@ export function createApp(options: AppOptions): App {
     try {
       // Same origin only: browsers on other origins get no CORS headers, and
       // a cross-origin request that would not need a preflight is refused here.
+      // Accounts mode compares the whole origin (scheme, host and port); a
+      // single-user server, as before, the host.
       const origin = request.headers.get('origin');
-      if (origin !== null) {
-        let host: string | null = null;
-        try {
-          host = new URL(origin).host;
-        } catch {
-          host = null; // "null" (a sandboxed page or file) or garbage
-        }
-        if (host !== url.host)
-          throw new HttpError(403, 'cross-origin', 'cross-origin requests are not allowed');
+      if (
+        origin !== null &&
+        !(mode === 'accounts' ? sameOrigin(origin, url) : sameHost(origin, url))
+      ) {
+        throw new HttpError(403, 'cross-origin', 'cross-origin requests are not allowed');
       }
       if (request.method === 'OPTIONS') {
         throw new HttpError(405, 'method-not-allowed', 'cross-origin requests are not allowed');
@@ -946,6 +973,24 @@ export function createApp(options: AppOptions): App {
       );
       return errorResponse(500, 'internal', 'the server failed to handle this request');
     }
+  };
+
+  /**
+   * Accounts mode over https: every answer says to use https only from now
+   * on (`Strict-Transport-Security`), so a later plain-http request, which
+   * could plant a cookie, is never made. Not for subdomains: they are not
+   * this server's to promise.
+   */
+  const handle = async (request: Request, info: RequestInfo = {}): Promise<Response> => {
+    const response = await handleRequest(request, info);
+    if (mode === 'accounts' && request.url.startsWith('https:')) {
+      try {
+        response.headers.set('strict-transport-security', `max-age=${HSTS_SECONDS}`);
+      } catch {
+        // Immutable headers: left as they are.
+      }
+    }
+    return response;
   };
 
   return {
