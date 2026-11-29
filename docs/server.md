@@ -260,7 +260,7 @@ A blog needs a slug and a title to be turned on. The slug is 2 to 40 lower-case 
 
 ## Accounts mode
 
-PLAN.md section 8, "Sign-in and client tokens". The code is [packages/server/src/auth-routes.ts](../packages/server/src/auth-routes.ts) (routes), [accounts.ts](../packages/server/src/accounts.ts) (records) and [oidc.ts](../packages/server/src/oidc.ts) (the OpenID Connect client). Setting it up: [deploy.md](deploy.md#accounts-mode-sign-in-with-google).
+PLAN.md section 8, "Sign-in and client tokens". The code is [packages/server/src/auth-routes.ts](../packages/server/src/auth-routes.ts) (routes), [accounts.ts](../packages/server/src/accounts.ts) (records) and [oidc.ts](../packages/server/src/oidc.ts) (the OpenID Connect client). Setting it up: [deploy.md](deploy.md#accounts-mode-sign-in-with-google). Its security review: [security-review-2026-11-29-sign-in.md](security-review-2026-11-29-sign-in.md).
 
 ### The two modes
 

@@ -10,7 +10,7 @@ These guides describe somememos as it is (the version in the root `package.json`
 | [agents.md](agents.md) | Setting up an AI agent to use a brain: the instructions to paste, cloud sessions, and what gets recorded |
 | [server.md](server.md) | The server: what it is, its API in outline, and public blogs |
 | [deploy.md](deploy.md) | Deploying the server with Postgres and a persistent disk, and upgrading it |
-| [security-review-2026-11-27.md](security-review-2026-11-27.md), [security-review-2026-11-29.md](security-review-2026-11-29.md) | Security reviews: each finding and how it was fixed |
+| [security-review-2026-11-27.md](security-review-2026-11-27.md), [security-review-2026-11-29.md](security-review-2026-11-29.md), [security-review-2026-11-29-sign-in.md](security-review-2026-11-29-sign-in.md) | Security reviews: each finding and how it was fixed |
 
 Each guide ends with its known limitations.
 
