@@ -41,6 +41,30 @@ test('documentation screenshots', async ({ page }, info) => {
   await expect(page.getByRole('article').first()).toBeVisible();
   if (phone) await shot(page, 'hot', project);
 
+  // Browse: the outline, and a folder's actions.
+  await nav(page, 'Browse');
+  const tree = page.getByRole('tree');
+  await expect(tree.getByRole('treeitem').first()).toBeVisible();
+  if (phone) {
+    await tree.getByRole('treeitem').filter({ hasText: 'memos' }).first().scrollIntoViewIfNeeded();
+    await shot(page, 'browse', project);
+  } else {
+    await tree
+      .getByRole('treeitem')
+      .nth(1)
+      .getByRole('button', { name: /^Actions for/ })
+      .click();
+    await expect(page.getByRole('dialog').getByTestId('row-actions')).toBeVisible();
+    await shot(page, 'browse-actions', project);
+    await page.keyboard.press('Escape');
+  }
+
+  // The New screen, from a folder.
+  await nav(page, 'New');
+  await page.getByLabel('Title').fill('Swarm season checklist');
+  await expect(page.getByTestId('new-path')).toBeVisible();
+  if (phone) await shot(page, 'new', project);
+
   await nav(page, 'Search');
   await page.getByRole('searchbox').fill('hive');
   await expect(page.getByRole('article').first()).toBeVisible();

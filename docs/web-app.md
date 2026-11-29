@@ -2,7 +2,7 @@
 
 The web app is somememos for people: an installable app for a phone or a desktop browser that keeps your whole second brain on the device. Search, the hot, trending and neglected views, reading and editing all work with no network. Connecting to a server is optional and adds sync between devices and a public blog.
 
-The screenshots on this page show an invented second brain, taken from the app with `docs/scripts/screenshots.spec.ts` (the header shows the version they were taken with). There is no screenshot yet of the Folders page, a note's **Other names**, the folder rename confirmation or the upgrade notice.
+The screenshots on this page show an invented second brain, taken from the app with `docs/scripts/screenshots.spec.ts` (the header shows the version they were taken with). There is no screenshot yet of a note's **Other names**, the folder rename confirmation or the upgrade notice.
 
 ## Getting the app
 
@@ -16,7 +16,7 @@ To install it so it opens from the home screen or dock like any other app:
 
 Installing needs the app to be served over HTTPS (or from `localhost`). Once installed, the app opens offline. When a new version has been deployed, a bar says "A new version is ready." with a Reload button.
 
-The header shows the version (for example `v0.7.0`). On a phone the main sections are in a bar at the bottom; on a desktop, in a sidebar. Keyboard shortcuts on a desktop: `/` or `Ctrl K` to search, `N` for a new note, `Ctrl S` to save.
+The header shows the version (for example `v0.7.0`). On a phone the main sections are in a bar at the bottom: **Search**, **Browse**, **Hot**, **New** and **More**; on a desktop, in a sidebar, which also has **Not written yet**. Keyboard shortcuts on a desktop: `/` or `Ctrl K` to search, `N` for a new note, `Ctrl S` to save.
 
 ## Notes keep their identity
 
@@ -63,7 +63,7 @@ You can change roles later under **More → Folder roles**. See [What roles mean
 
 ## Hot, trending and neglected
 
-The **Hot**, **Trending** and **Neglected** sections list memos and blog posts by activity alone, with no keywords: what you have been using most this week, what is heating up compared with its usual pace, and what was important over the past year but quiet this month. Each has the same "Why this rank" breakdown. **Not written yet** (from More, or the sidebar on a desktop) lists links to notes that don't exist yet, ranked by how often they are mentioned: candidates for your next memo. Writing one keeps the links' history, because the new note takes the id the links already point at.
+**Hot** has three tabs at the top: **Hot**, **Trending** and **Neglected** (their addresses, `/hot`, `/trending` and `/neglected`, open the matching tab). They list memos and blog posts by activity alone, with no keywords: what you have been using most this week, what is heating up compared with its usual pace, and what was important over the past year but quiet this month. Each has the same "Why this rank" breakdown. **Not written yet** (from More, or the sidebar on a desktop) lists links to notes that don't exist yet, ranked by how often they are mentioned: candidates for your next memo. Writing one keeps the links' history, because the new note takes the id the links already point at.
 
 ![The Hot list on a phone](images/phone-hot.png)
 
@@ -73,7 +73,7 @@ Diary entries and sources are searchable but never appear in these lists. How th
 
 Opening a note shows it rendered, with its role, **Linked from** (backlinks), its **Other names**, its **Folder**, and **History** (its change log). Links show the current names of the notes they point at. Opening a memo or blog post records a read, which is what lets the hot list reflect what you actually use. From here you can **Edit**, **Rename** (or move it to another folder), or **Delete** it.
 
-![A note on a phone (from before other names and folders were shown)](images/phone-note.png)
+![A note on a phone](images/phone-note.png)
 
 **Rename** takes the new path, for example `memos/garden/Heirloom tomatoes.md`, and an optional reason for the history. The note keeps its id, its text and its history; notes that link to it show the new name, and their text doesn't change.
 
@@ -86,19 +86,54 @@ A note can be reached by more than one name, in any folder, and stays one note: 
 - **Remove** beside a name takes the name away and leaves the note.
 - Deleting the note leaves its other names leading nowhere. **Not written yet** lists them under "Names that lead nowhere", each with **Remove**.
 
-## Folders
+## Browse
 
-**More → Folders** (or **Rename folder** on any note's page) lists the folders that hold notes, each with **Rename**. Renaming or moving a folder moves everything in it, as one change in the history:
+**Browse** shows your whole second brain as an outline that opens and closes: every folder, the notes in it, and the folders inside it.
+
+![Browse on a phone, with the offer of places for agents](images/phone-browse.png)
+
+- **Each folder** says what it is for (Memos, Diary, Blog, Sources, Guidance for agents; nothing when it is simply part of the folder around it) and how many notes it holds, at any depth. Empty folders are shown too.
+- **Each note** shows its title, with its file name when that differs. A second name for a note is marked **Other name** and says which note it names; one whose note was deleted is marked **Leads nowhere**.
+- **Which folders are open** is remembered on this device (the top level starts open). A folder with very many notes shows 200 at a time, with **Show 200 more**.
+- **Filter by name or title** narrows the outline to the folders and notes whose name or title contains what you type, opening the folders that hold them.
+
+Every row has a **…** button with its actions (on a desktop, also Shift+F10 or the Menu key):
+
+![A folder's actions on a desktop](images/desktop-browse-actions.png)
+
+- **Open** a note (or click its title).
+- **Rename…** takes a new name in the same folder; the note or folder keeps its id, its history and its links.
+- **Move…** asks you to choose the destination folder from the outline, and can make a new folder there as part of the move. A note can only go where a note of its name is kept (not, say, into a diary folder whose entries are named by date).
+- **Delete…** asks first and says exactly what goes. Deleting a note keeps its history in the change log; removing a second name leaves its note as it is. **Only an empty folder can be deleted**: for a folder that holds anything, Delete is unavailable and says what is inside.
+- A folder also has **New note here** and **New folder here**. A new folder is made with its first note, so New folder here asks for the folder's name and then goes on to the New screen.
+
+Renaming or moving a folder moves everything in it, as one change in the history:
 
 - The confirmation says what will change before anything does: "This renames memos/garden to memos/vegetable patch, with 2 notes inside it. It is one change in the history." Notes that link to them show the new paths; no note's text changes.
-- **Folder roles follow the folder.** If a role names the folder (`memos/` as the memo folder, say), renaming `memos` to `notes` rewrites it to `notes/`, and the confirmation lists it ("memos/ becomes notes/ (memo)"). On a connected device the new roles reach the server and your other devices like any change of roles.
+- **Folder roles follow the folder.** If a role names the folder (`memos/` as the memo folder, say), renaming `memos` to `notes` rewrites it to `notes/`, and the confirmation lists it ("memos/ becomes notes/ (Memos)"). On a connected device the new roles reach the server and your other devices like any change of roles.
 - A folder can't be moved inside itself, and a name already used in the target folder (ignoring capitals) is refused with a message.
 
-Empty folders are kept but not shown.
+**Rename folder** on a note's page opens the same rename in Browse. The old Folders page (`/folders`) now leads to Browse.
+
+**On a desktop, by keyboard**, the outline works like any tree: Up and Down move, Right opens a folder or moves into it, Left closes it or moves to the folder around it, Home and End go to the first and last rows, Enter opens a note or opens and closes a folder, `*` opens every folder beside the current one, F2 renames, Delete deletes, and N starts a new note in that folder.
+
+### Guidance for agents
+
+A second brain can hold what you want every agent to know: `AGENTS.md` for your standing instructions, a `preferences` folder (one note per tool or topic) and a `skills` folder (one folder per skill, each with a `SKILL.md`). New second brains have the patterns for them. When any of them is missing, Browse offers **"Add a place for instructions, preferences and skills that your agents share"**; **Add them** makes what is missing (a starter `AGENTS.md` and the two folders), and **Not now** hides the offer on this device. Nothing is made unless you accept. These notes are searchable but stay out of Hot, Trending and Neglected. See [agents.md](agents.md).
 
 ## Writing and linking notes
 
-**New** creates a memo, today's diary entry, or a blog post. Give it a title; the app suggests a file name, which you can change.
+**New** asks where the note goes and for a title. There is no kind of note to choose: what a note is comes from the folder it is in. The folder is the one you came from (**New note here** in Browse), otherwise the memos folder; the list shows every folder with what it is for, and **New folder in …** adds one there (made when the note is first saved). One line says what the folder gives:
+
+- a **diary** folder: today's entry, named by its date, one per day. No title is asked; if today's entry exists, it opens.
+- a **blog** folder: a post named by date and title (`blog/2026/2026-11-29-why-memos.md`), which you can publish.
+- a **sources** folder: a source, which can't be changed once it is saved.
+- a **guidance** folder: a note your agents read (a skill in `skills` becomes `skills/<name>/SKILL.md`).
+- anywhere else: a memo named from its title (`memos/garden/sweet-peppers.md`).
+
+The path the note will get is shown before it is made, and **Change the file name** lets you pick another.
+
+![The New screen on a phone](images/phone-new.png)
 
 The editor is a markdown source editor: what you type is stored exactly, and it highlights markdown without ever rewriting it. On a desktop the editor and a live preview sit side by side; on a phone, one pane at a time with a toggle. Type `[[` to link to another note, with suggestions from your note titles and their other names. A suggestion inserts the note's own name, or its full path when another note shares the name, so the link finds that note however things are named later. In the preview, links to notes that don't exist yet look different from links to notes that do.
 
