@@ -202,6 +202,32 @@ describe('resetSync', () => {
       }
     });
 
+    it('deletes a note in a merged folder the other copy could not send before the delete arrived', async () => {
+      // Both copies made memos/ and memos/basil.md before either synced: the
+      // first server merged the folders and named the laptop's note a
+      // conflict copy. After both reset, the laptop replays that merge before
+      // the folder it merges into, so until the new server settles its names
+      // it cannot place (or send) its copy, and the phone's delete of the copy
+      // arrives first. The copy's text must not stay behind on the laptop.
+      const phone = device('phone');
+      const laptop = device('laptop');
+      for (const x of [phone, laptop]) await x.engine.index();
+      await phone.engine.saveNote('memos/basil.md', '# Basil\n\nfrom the phone\n');
+      await laptop.engine.saveNote('memos/basil.md', '# Basil\n\nfrom the laptop\n');
+      const one = new ModelSyncServer({ roles: ROLES, now: phone.now });
+      for (const x of [phone, laptop, phone]) await runSync(x.engine, (r) => one.handle(r));
+      const copy = (await phone.engine.noteTitles()).find((t) => t.path !== 'memos/basil.md');
+      expect(copy?.path).toMatch(/^memos\/basil\.conflict-laptop-/);
+      const two = new ModelSyncServer({ roles: ROLES, now: phone.now });
+      for (const x of [phone, laptop]) await x.engine.resetSync();
+      await phone.engine.deleteNote(copy?.id as string);
+      await settle(two, phone, laptop);
+      for (const x of [phone, laptop]) {
+        expect(await texts(x)).toEqual(['memos/basil.md']);
+        expect((await x.text.list()).map((e) => e.id)).toEqual([...two.texts.keys()]);
+      }
+    });
+
     it('ends in step when the edit names a dangling target the server merges', async () => {
       // The laptop's edit links a name the phone also links from a new note:
       // the server merges the two dangling targets, and the laptop's own

@@ -315,14 +315,26 @@ export function createSyncMethods(ctx: BrainContext) {
     }
     deletes.sort((a, b) => (a.id < b.id ? -1 : 1));
     const writes: { id: NoteId; path: string; baseHash: string | null; hash: string }[] = [];
+    let pending: Set<string> | null = null;
     for (const entry of await ctx.text.list()) {
       const path = table.path(entry.id);
-      if (!acceptsPath(path) || table.get(entry.id)?.id !== entry.id) continue;
+      const own = table.get(entry.id);
+      if (own?.id !== entry.id) continue;
+      if (!acceptsPath(path)) {
+        // Text this copy holds for a note another copy deleted by name (an
+        // accepted record; after a reset, before this copy had sent it): it
+        // goes too, so the copy that deleted it can tell the text it removed
+        // (deleted again) from a version it never had (kept as a conflict copy).
+        if (path !== null || ctx.working || own.object !== 'note') continue;
+        if (ctx.isExcludedObject(table, entry.id)) continue;
+        pending ??= new Set((await pendingNames()).map((e) => e.record.id));
+        if (pending.has(entry.id)) continue;
+      }
       const hash = await ctx.storedHash(entry.id);
       if (hash === null || hash === state.bases[entry.id]) continue;
       writes.push({
         id: entry.id,
-        path: path as string,
+        path: path ?? '',
         baseHash: state.bases[entry.id] ?? null,
         hash,
       });
