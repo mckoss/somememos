@@ -39,6 +39,7 @@ import type {
 } from '../storage/types.js';
 import { changeOp, newId, normalizeChangeNotes, unixNow } from '../storage/validate.js';
 import { isWorkingFolder } from '../storage/working.js';
+import { SYNC_LIMITS } from '../sync/protocol.js';
 import { EngineError, type IndexOptions } from './types.js';
 
 export interface EngineOptions {
@@ -63,6 +64,12 @@ export interface EngineOptions {
    * uses the new config from then on (`Engine.config`).
    */
   readonly onConfigChange?: (config: BrainConfig) => Awaitable<void>;
+  /**
+   * The largest note, in bytes of its stored form, this copy sends through
+   * sync. Default and maximum `sync.SYNC_LIMITS.maxNoteBytes`; a lower value
+   * lets tests make notes too large to sync without writing megabytes.
+   */
+  readonly maxSyncNoteBytes?: number;
 }
 
 /** Durable meta: the config the index was last built for (`serializeBrainConfig`). Also in ./reconfigure.ts. */
@@ -134,6 +141,8 @@ export class BrainContext {
   readonly now: () => number;
   readonly newId: IdGenerator;
   readonly onConfigChange: ((config: BrainConfig) => Awaitable<void>) | undefined;
+  /** `EngineOptions.maxSyncNoteBytes`, capped at the protocol's limit. */
+  readonly maxSyncNoteBytes: number;
   config: BrainConfig;
   classifier: markdown.RoleClassifier;
   /** The working folder's last respell (`syncWorking`), for results that report it. */
@@ -163,6 +172,11 @@ export class BrainContext {
     this.now = options.now ?? unixNow;
     this.newId = options.newId ?? idGenerator();
     this.onConfigChange = options.onConfigChange;
+    const limit = options.maxSyncNoteBytes;
+    this.maxSyncNoteBytes =
+      limit !== undefined && Number.isSafeInteger(limit) && limit > 0
+        ? Math.min(limit, SYNC_LIMITS.maxNoteBytes)
+        : SYNC_LIMITS.maxNoteBytes;
     this.config = options.config;
     this.classifier = markdown.createRoleClassifier(options.config.roles);
   }

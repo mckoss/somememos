@@ -134,7 +134,10 @@ export function describeEngineConformance(
     });
 
     /** A fresh brain: host, engine, and a settable clock. */
-    const brain = async (config = configWith()) => {
+    const brain = async (
+      config = configWith(),
+      options: { readonly maxSyncNoteBytes?: number } = {},
+    ) => {
       let now = T;
       const clock = () => now;
       const host = await factory({ now: clock, analyzer: config.analyzer });
@@ -146,6 +149,7 @@ export function describeEngineConformance(
         config,
         now: clock,
         newId,
+        ...options,
       });
       return {
         ...host,
@@ -2388,48 +2392,61 @@ export function describeEngineConformance(
         },
       );
 
-      for (const withReset of [false, true]) {
+      // `plain` and `reset` keep their arbitraries, so recorded seeds still
+      // replay; `wide` adds empty folders, second names, notes too large to
+      // sync (under a small limit) and resets anywhere, any number of times.
+      for (const variant of ['plain', 'reset', 'wide'] as const) {
+        const withReset = variant !== 'plain';
+        const wide = variant === 'wide';
+        /** The `wide` copies' sync limit for a note's stored form, in bytes. */
+        const LIMIT = 512;
         it(
-          withReset
-            ? 'property: two replicas end in step after a reset at a random point (the same server, or a new empty one)'
-            : 'property: two replicas through the model server end with the same names, text and scores',
+          variant === 'wide'
+            ? 'property: two replicas end in step with empty folders, second names, notes too large to sync, and resets anywhere'
+            : withReset
+              ? 'property: two replicas end in step after a reset at a random point (the same server, or a new empty one)'
+              : 'property: two replicas through the model server end with the same names, text and scores',
           { timeout: timeout * 6 },
           async () => {
             // A reset sends the names again only from a store that can make
             // them pending again (the optional `unsettleNames`). A store that
             // never syncs as a copy (pg-store: the server's own log) has none.
-            if (withReset && !(await brain()).stores.events.unsettleNames) return;
+            const canReset = withReset && !!(await brain()).stores.events.unsettleNames;
+            if (variant === 'reset' && !canReset) return;
             const pool = ['alpha', 'beta', 'gamma', 'delta'];
             const folders = ['memos', 'memos/p', 'memos/q'];
+            const kinds = [
+              'create',
+              'create',
+              'edit',
+              'edit',
+              'rename',
+              'rename',
+              'move',
+              'folder',
+              'folder',
+              'delete',
+              'sync',
+              'read',
+              ...(wide ? ['mkdir', 'link', 'big', 'shrink', 'reset', 'sync'] : []),
+            ];
             const command = fc.record({
               who: fc.nat(1),
-              kind: fc.constantFrom(
-                'create',
-                'create',
-                'edit',
-                'edit',
-                'rename',
-                'rename',
-                'move',
-                'folder',
-                'folder',
-                'delete',
-                'sync',
-                'read',
-              ),
+              kind: fc.constantFrom(...kinds),
               a: fc.nat(3),
               b: fc.nat(3),
             });
-            const commands = fc.array(command, { minLength: 2, maxLength: 24 });
+            const commands = fc.array(command, { minLength: 2, maxLength: wide ? 32 : 24 });
             // Without a reset the arbitrary is the commands alone, so recorded seeds still replay.
             const arb = withReset
-              ? fc.tuple(commands, fc.nat(23), fc.boolean(), fc.nat(1))
+              ? fc.tuple(commands, fc.nat(wide ? 31 : 23), fc.boolean(), fc.nat(1))
               : commands.map((c) => [c, -1, false, 0] as [typeof c, number, boolean, number]);
             await fc.assert(
               fc.asyncProperty(arb, async ([commands, resetAt, fresh, resetWho]) => {
+                const limit = wide ? { maxSyncNoteBytes: LIMIT } : {};
                 const replicas = [
-                  await brain(configWith(ROLES, 'phone')),
-                  await brain(configWith(ROLES, 'laptop')),
+                  await brain(configWith(ROLES, 'phone'), limit),
+                  await brain(configWith(ROLES, 'laptop'), limit),
                 ];
                 let server = new ModelSyncServer({ roles: ROLES, now: () => T });
                 const servers = [server];
@@ -2440,18 +2457,20 @@ export function describeEngineConformance(
                   reported[i] = (reported[i] as number) + r.conflicts.length;
                 };
                 for (const x of replicas) await x.engine.index();
+                const reset = async (toFresh: boolean, who: number) => {
+                  if (!canReset) return;
+                  if (toFresh) {
+                    // The server is recreated empty: both copies start over with it.
+                    server = new ModelSyncServer({ roles: ROLES, now: () => T });
+                    servers.push(server);
+                    for (const r of replicas) await r.engine.resetSync();
+                  } else {
+                    await (replicas[who] as Brain).engine.resetSync();
+                  }
+                };
                 let step = 0;
                 for (const [index, c] of commands.entries()) {
-                  if (index === resetAt) {
-                    if (fresh) {
-                      // The server is recreated empty: both copies start over with it.
-                      server = new ModelSyncServer({ roles: ROLES, now: () => T });
-                      servers.push(server);
-                      for (const r of replicas) await r.engine.resetSync();
-                    } else {
-                      await (replicas[resetWho] as Brain).engine.resetSync();
-                    }
-                  }
+                  if (index === resetAt) await reset(fresh, resetWho);
                   const x = replicas[c.who] as Brain;
                   const seconds = 60 + step++;
                   for (const r of replicas) r.tick(seconds); // one clock for both
@@ -2492,6 +2511,27 @@ export function describeEngineConformance(
                       await x.engine.readNote(pick.id);
                     } else if (c.kind === 'sync') {
                       await sync(c.who);
+                    } else if (c.kind === 'mkdir') {
+                      // An empty folder, which syncs by its name alone.
+                      await x.engine.createFolder(folders[c.a % 3] as string, `${word}-box`);
+                    } else if (c.kind === 'link' && pick) {
+                      await x.engine.createLink(pick.id, `${folders[c.b % 3]}/${word} too.md`);
+                    } else if (c.kind === 'big' && pick) {
+                      // Past the copies' limit: the note stays on this copy only.
+                      const view = await x.engine.readNote(pick.id, { record: false });
+                      await x.engine.saveNote(
+                        pick.id,
+                        `${view.text}${'pebble '.repeat(LIMIT / 7 + 1)}${step}\n`,
+                        { baseHash: view.hash },
+                      );
+                    } else if (c.kind === 'shrink' && pick) {
+                      // Back under the limit (a note too large here syncs again).
+                      const view = await x.engine.readNote(pick.id, { record: false });
+                      await x.engine.saveNote(pick.id, `# ${word}\n\nshort ${step}\n`, {
+                        baseHash: view.hash,
+                      });
+                    } else if (c.kind === 'reset') {
+                      await reset(c.b % 2 === 0, c.who);
                     }
                   } catch (error) {
                     if (!(error instanceof EngineError)) throw error;
@@ -2517,15 +2557,40 @@ export function describeEngineConformance(
                     Object.entries(out).sort(([m], [n]) => (m < n ? -1 : 1)),
                   );
                 };
-                expect(await textsOf(p)).toEqual(await textsOf(q));
-                expect(
-                  Object.fromEntries([...server.texts].map(([id, t]) => [id, t.text])),
-                ).toEqual(await textsOf(p));
+                const onServer = Object.fromEntries(
+                  [...server.texts].map(([id, t]) => [id, t.text]),
+                );
+                // A note too large to sync stays as it is on the copy that made it
+                // so: every other text a copy holds is the server's, and the
+                // server holds every text that can sync.
+                const tooLarge = (text: string | undefined) =>
+                  wide && text !== undefined && new TextEncoder().encode(text).length > LIMIT;
+                const local = new Set<string>();
+                for (const x of replicas) {
+                  for (const [id, t] of Object.entries(await textsOf(x))) {
+                    if (tooLarge(t)) local.add(id);
+                  }
+                }
+                const syncable = async (x: Brain) =>
+                  Object.fromEntries(
+                    Object.entries(await textsOf(x)).filter(([id]) => !local.has(id)),
+                  );
+                for (const x of replicas) {
+                  const mine = await textsOf(x);
+                  for (const id of new Set([...Object.keys(mine), ...Object.keys(onServer)])) {
+                    if (!tooLarge(mine[id])) {
+                      expect(mine[id], `${x.config.clientId}: ${id}`).toBe(onServer[id]);
+                    }
+                  }
+                }
+                expect(await syncable(p)).toEqual(await syncable(q));
                 expectScoresClose(await p.stores.scores.getAll(), await q.stores.scores.getAll());
-                // What a person sees is the same everywhere, and so is the activity.
+                // What a person sees is the same everywhere (but for a note too
+                // large to sync), and so is the activity.
                 const visibleOf = async (x: Brain) => {
                   const out: Record<string, string> = {};
                   for (const e of await x.text.list()) {
+                    if (local.has(e.id)) continue;
                     try {
                       out[e.id] = (await x.engine.readNote(e.id, { record: false })).text;
                     } catch (error) {

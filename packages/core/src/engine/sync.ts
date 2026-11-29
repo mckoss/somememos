@@ -49,7 +49,6 @@ import {
 } from '../storage/types.js';
 import {
   SYNC_CLOCK_SKEW,
-  SYNC_LIMITS,
   conflictCopyPath,
   isSyncablePath,
   truncateChangeMessage,
@@ -372,11 +371,11 @@ export function createSyncMethods(ctx: BrainContext) {
   const oversize = async (id: NoteId): Promise<number | null> => {
     const entry = await ctx.text.stat(id);
     // Rendered and stored forms differ only in how links are spelled.
-    if (entry !== undefined && entry.size <= SYNC_LIMITS.maxNoteBytes / 2) return null;
+    if (entry !== undefined && entry.size <= ctx.maxSyncNoteBytes / 2) return null;
     const text = await ctx.loadStored(id, false);
     if (text === undefined) return null;
     const size = utf8Length(text);
-    return size > SYNC_LIMITS.maxNoteBytes ? size : null;
+    return size > ctx.maxSyncNoteBytes ? size : null;
   };
 
   const syncStatus = async (): Promise<SyncStatus> => {
@@ -502,7 +501,7 @@ export function createSyncMethods(ctx: BrainContext) {
       const text = await ctx.loadStored(w.id, false);
       if (text === undefined) continue;
       const size = utf8Length(text);
-      if (size > SYNC_LIMITS.maxNoteBytes) {
+      if (size > ctx.maxSyncNoteBytes) {
         tooLarge.push({ id: w.id, bytes: size });
         continue;
       }
