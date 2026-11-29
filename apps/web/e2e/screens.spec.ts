@@ -5,7 +5,15 @@
 //
 //   SCREENSHOT_DIR=/some/dir npx playwright test -c apps/web/playwright.config.ts screens
 import { expect, test } from '@playwright/test';
-import { clientGo, engineCall, importBrain, nav, screenshotPath, typeAtEnd } from './fixtures.ts';
+import {
+  activityTab,
+  clientGo,
+  engineCall,
+  importBrain,
+  nav,
+  screenshotPath,
+  typeAtEnd,
+} from './fixtures.ts';
 
 test.skip(!process.env.SCREENSHOT_DIR, 'screenshots only: set SCREENSHOT_DIR to take them');
 
@@ -44,11 +52,11 @@ test('screenshots of the main screens', async ({ page }, info) => {
   await nav(page, 'Hot');
   await expect(page.getByRole('article').first()).toBeVisible();
   await shot('05-hot');
-  await nav(page, 'Trending');
+  await activityTab(page, 'Trending');
   await expect(page.getByRole('article').first()).toBeVisible();
   await page.getByText('Why this rank').first().click();
   await shot('06-trending-breakdown');
-  await nav(page, 'Neglected');
+  await activityTab(page, 'Neglected');
   await expect(page.getByRole('article').first()).toBeVisible();
   await shot('07-neglected');
   await clientGo(page, '/dangling');
@@ -85,8 +93,8 @@ test('screenshots of the main screens', async ({ page }, info) => {
   await expect(page.getByText('Saved.')).toBeVisible();
   await page.getByRole('button', { name: 'Done' }).click();
 
-  await nav(page, 'New');
-  await page.getByLabel(/Blog post/).check();
+  await clientGo(page, '/new?folder=blog');
+  await expect(page.getByTestId('folder-gives')).toContainText('A blog post');
   await page.getByLabel('Title').fill('Why memos beat folders');
   await shot('13-new');
   await page.getByRole('button', { name: 'Start writing' }).click();

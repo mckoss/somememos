@@ -406,7 +406,10 @@
             <h2>Folder</h2>
             <p class="folder">
               <code>{folder}</code>
-              <a class="button" href="{resolve('/folders')}?folder={encodeURIComponent(folder)}">
+              <a
+                class="button"
+                href="{resolve('/browse')}?folder={encodeURIComponent(folder)}&do=rename"
+              >
                 Rename folder
               </a>
             </p>

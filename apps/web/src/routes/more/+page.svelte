@@ -388,11 +388,12 @@
   <section id="folders" class="card" aria-labelledby="folders-h">
     <h2 id="folders-h">Folders</h2>
     <p>
-      Rename or move a folder with everything in it, as one change. Links to its notes show the new
-      path, and folder roles that name it follow it.
+      Folders and notes are renamed, moved and deleted in Browse. A folder moves with everything in
+      it, as one change; links to its notes show the new path, and folder roles that name it follow
+      it.
     </p>
     <div class="row">
-      <a class="button" href={resolve('/folders')}>Rename or move folders</a>
+      <a class="button" href={resolve('/browse')}>Open Browse</a>
     </div>
   </section>
 
