@@ -12,7 +12,11 @@
 //   holds no token: requests go with the browser's HttpOnly session cookie
 //   (`credentials: 'same-origin'`), and the connection records only who was
 //   signed in. A session that has ended stops automatic sync until the
-//   person signs in again. While signed in, sync also fetches the names of
+//   person signs in again. Every brain request also names the account the
+//   copy belongs to (`X-Somememos-Account`), so the server refuses it with
+//   403 `account-mismatch` if another account signed in after the check
+//   before sync (shown as "another account is signed in"). While signed in,
+//   sync also fetches the names of
 //   the account's clients (`GET /api/clients`) and keeps them in the meta,
 //   so the change log can name who made each change while offline.
 // - The token is stored in the brain's durable meta (the events database in
@@ -411,6 +415,9 @@ export class SyncController {
       [coreSync.PROTOCOL_HEADER]: String(coreSync.SYNC_PROTOCOL_VERSION),
     };
     if (token !== null) headers.authorization = `Bearer ${token}`;
+    // The account this copy belongs to: the server refuses a session of another.
+    const pinned = token === null ? this.conn?.account?.id : undefined;
+    if (pinned && path.startsWith('/brains/')) headers['x-somememos-account'] = pinned;
     if (body !== undefined) headers['content-type'] = 'application/json';
     // A request that never answers must not hold sync forever (one run at a
     // time): give up after a while; the retry is safe (ids deduplicate).
@@ -447,6 +454,9 @@ export class SyncController {
       const error = (
         json as { error?: { code?: unknown; message?: unknown } & Record<string, unknown> } | null
       )?.error;
+      if (response.status === 403 && error?.code === 'account-mismatch') {
+        throw new AccountMismatchError();
+      }
       const retry = Number(response.headers.get('retry-after'));
       const { code: _c, message: _m, ...details } = error ?? {};
       throw new SyncHttpError(

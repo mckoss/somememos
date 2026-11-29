@@ -273,6 +273,46 @@ test('never syncs one account’s copy into another’s', async ({ browser }, in
   }
 });
 
+test('a sign-in that changes after the account check reaches nothing', async ({
+  browser,
+}, info) => {
+  // Client security review, unconfirmed finding a: the app checks who is
+  // signed in, and another account signs in before its sync request goes.
+  // Every brain request names this copy's account, so the server refuses it.
+  const fay = person('fay');
+  const eve = person('eve');
+  const { context, page } = await device(browser, info);
+  try {
+    await open(page, '/');
+    await signInViaUi(page, fay);
+    await connectMain(page, 'empty');
+    const me = (await (await page.request.get('/api/auth/me')).json()) as {
+      account: { id: string };
+    };
+    // The account check keeps seeing Fay, as it would in the moment before Eve's sign-in lands.
+    await page.route('**/api/auth/me', (route) => route.fulfill({ json: me }));
+    await signInDirect(page, eve);
+    await page.goto('/more#sync');
+    await page.waitForFunction(() => 'somememos' in globalThis);
+    await save(page, 'memos/Late.md', '# Late\n\nWritten after the switch.\n', 'late');
+    const answer = page.waitForResponse((r) => r.url().endsWith('/api/brains/main/sync'));
+    await page.locator('#sync').getByTestId('sync-now').click();
+    const response = await answer;
+    expect(response.request().headers()['x-somememos-account']).toBe(me.account.id);
+    expect(response.status()).toBe(403);
+    expect(((await response.json()) as { error: { code: string } }).error.code).toBe(
+      'account-mismatch',
+    );
+    await expect(page.locator('#sync').getByTestId('sync-problem')).toContainText(
+      'signed in to a different account',
+    );
+    await page.unroute('**/api/auth/me');
+    expect(await serverNote(page, 'memos/Late.md')).toBe(404);
+  } finally {
+    await context.close();
+  }
+});
+
 test('the approval page approves and refuses a device', async ({ browser }, info) => {
   const ada = person('ada');
   for (const scheme of ['light', 'dark'] as const) {
