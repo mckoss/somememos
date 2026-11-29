@@ -68,12 +68,6 @@ describe('the local working folder', () => {
            * pass (any engine call that indexes) has seen it.
            */
           const edited = new Set<string>();
-          // A move's (or a link's) change record lists the notes it moved (or
-          // linked to), and covers an uncommitted edit of theirs too (core's
-          // engine; reported as a gap).
-          const moved = (r: { readonly change: { readonly notes: readonly string[] } }) => {
-            for (const id of r.change.notes) edited.delete(id);
-          };
           /** The uncommitted notes are exactly the edited ones still placed: respelling is never an edit. */
           const checkUncommitted = async () => {
             const table = await storage.namesAt(stores.names);
@@ -110,30 +104,28 @@ describe('the local working folder', () => {
                   const text = readFileSync(file, 'utf8');
                   writeFileSync(file, `${text}Also [[${word}]] ${step}.\n`);
                   edited.add(pick.id);
+                  // A move, a rename or a link changes names only: a note
+                  // edited with another tool stays uncommitted through it.
                 } else if (o.kind === 'rename' && pick) {
-                  moved(
-                    await engine.move(
-                      pick.id,
-                      `${pick.path.slice(0, pick.path.lastIndexOf('/'))}/${word}.md`,
-                    ),
+                  await engine.move(
+                    pick.id,
+                    `${pick.path.slice(0, pick.path.lastIndexOf('/'))}/${word}.md`,
                   );
                 } else if (o.kind === 'move' && pick) {
-                  moved(
-                    await engine.move(
-                      pick.id,
-                      `${FOLDERS[o.b % FOLDERS.length]}/${pick.path.slice(pick.path.lastIndexOf('/') + 1)}`,
-                    ),
+                  await engine.move(
+                    pick.id,
+                    `${FOLDERS[o.b % FOLDERS.length]}/${pick.path.slice(pick.path.lastIndexOf('/') + 1)}`,
                   );
                 } else if (o.kind === 'folder') {
                   const folders = (await engine.folders()).filter((f) => f.path !== 'memos');
                   const f = folders[o.a % Math.max(1, folders.length)];
-                  if (f) moved(await engine.move(f.id, `memos/${['p', 'q', 's', 't'][o.b % 4]}`));
+                  if (f) await engine.move(f.id, `memos/${['p', 'q', 's', 't'][o.b % 4]}`);
                 } else if (o.kind === 'link' && pick) {
-                  moved(await engine.createLink(pick.id, `memos/${word}-link.md`));
+                  await engine.createLink(pick.id, `memos/${word}-link.md`);
                 } else if (o.kind === 'unlink') {
                   const all = await engine.links();
                   const l = all[o.a % Math.max(1, all.length)];
-                  if (l) moved(await engine.deleteLink(l.id));
+                  if (l) await engine.deleteLink(l.id);
                 } else if (o.kind === 'delete' && pick && !edited.has(pick.id)) {
                   await engine.deleteNote(pick.id);
                 } else if (o.kind === 'index') {
@@ -177,7 +169,7 @@ describe('the local working folder', () => {
             tmp.remove();
           }
         }),
-        { numRuns: 100, seed: 1 },
+        { numRuns: 100 },
       );
     },
   );

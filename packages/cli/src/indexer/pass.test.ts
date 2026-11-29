@@ -10,7 +10,6 @@ import { expectScoresClose } from '@somememos/core/testing/storage';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { tempDir, writeNote, writeTestConfig } from '../brain/testing.js';
 import { type BrainStores, openBrainStores } from '../store/index.js';
-import { adoptInBulk } from '../brain/adopt.js';
 import { createFsFileStore } from './fs-files.js';
 
 const ROLES: markdown.FolderRolesConfig = {
@@ -42,16 +41,11 @@ function openStores(
   engine = E.createEngine({ stores, text: working, config, now: () => now });
 }
 
-async function pass(options: { rebuild?: boolean; s?: storage.Stores; bulk?: boolean } = {}) {
+async function pass(options: { rebuild?: boolean; s?: storage.Stores } = {}) {
   const e = options.s
     ? E.createEngine({ stores: options.s, text: working, config, now: () => now })
     : engine;
-  // The CLI adopts many new files in one write before the pass (brain/adopt.ts).
-  const bulk = options.bulk
-    ? await adoptInBulk({ stores, working, files, config, now: () => now })
-    : [];
-  const s = await e.index(options.rebuild ? { rebuild: true } : {});
-  return bulk.length > 0 ? { ...s, adopted: [...bulk, ...s.adopted] } : s;
+  return e.index(options.rebuild ? { rebuild: true } : {});
 }
 
 /** The stores with `indexTransaction` counted: a pass that never calls it wrote nothing. */
@@ -534,54 +528,35 @@ describe('rebuild', () => {
 });
 
 describe('adopting many new files at once', () => {
-  /** What a brain's names and links say, by path and name (no ids). */
-  async function shape() {
+  it('makes a note for each, the dangling targets their links need, and nothing for excluded notes', async () => {
+    openStores();
+    await pass();
+    now += 100;
+    for (let i = 0; i < 20; i++) {
+      write(
+        `memos/topic-${i % 3}/note-${i}.md`,
+        `# Note ${i}\n\n[[note-${(i * 7) % 20}]] [[idea ${i % 4}]] [[secret]]\n`,
+      );
+    }
+    write('memos/idea 1.md', '# Idea one\n');
+    write('private/secret.md', '# Secret\n');
+    const s = await pass();
+    expect(s.adopted).toHaveLength(21);
     const table = await storage.namesAt(stores.names);
-    const placed = table
-      .notes()
-      .map((n) => table.path(n.id) as string)
-      .sort();
-    const dangling = table
-      .unplacedNotes()
-      .map((n) => n.name)
-      .sort();
-    const links: Record<string, { target: string; dangling: boolean }[]> = {};
-    for (const p of placed) if (!p.startsWith('private/')) links[p] = await linksFrom(p);
-    return { placed, dangling, links, events: await logAfter(0) };
-  }
-
-  it('makes the same names, links and events as adopting one at a time', async () => {
-    const write20 = () => {
-      for (let i = 0; i < 20; i++) {
-        write(
-          `memos/topic-${i % 3}/note-${i}.md`,
-          `# Note ${i}\n\n[[note-${(i * 7) % 20}]] [[idea ${i % 4}]] [[secret]]\n`,
-        );
-      }
-      write('memos/idea 1.md', '# Idea one\n');
-      write('private/secret.md', '# Secret\n');
-    };
-    openStores();
-    await pass();
-    now += 100;
-    write20();
-    const bulk = await pass({ bulk: true });
-    expect(bulk.adopted).toHaveLength(21);
-    const viaBulk = await shape();
-    stores.close();
-    tmp.remove();
-    tmp = tempDir();
-    dir = tmp.dir;
-    now = T0;
-    openStores();
-    await pass();
-    now += 100;
-    write20();
-    const one = await pass();
-    expect(one.adopted).toHaveLength(21);
-    expect(await shape()).toEqual(viaBulk);
-    // No object is named after the excluded note.
-    expect(viaBulk.dangling).not.toContain('secret');
+    expect(table.notes().filter((n) => !table.path(n.id)?.startsWith('private/'))).toHaveLength(21);
+    expect(
+      table
+        .unplacedNotes()
+        .map((n) => n.name)
+        .sort(),
+    ).toEqual(['idea 0', 'idea 2', 'idea 3']);
+    // The link to the excluded note keeps its target as typed and makes nothing.
+    expect(await linksFrom('memos/topic-1/note-1.md')).toEqual([
+      { target: 'memos/idea 1.md', dangling: false },
+      { target: 'memos/topic-1/note-7.md', dangling: false },
+    ]);
+    // A second pass finds nothing left to adopt.
+    expect((await pass()).adopted).toEqual([]);
   });
 
   it('leaves new files alone while a known file is missing', async () => {
@@ -590,7 +565,7 @@ describe('adopting many new files at once', () => {
     await pass();
     rmSync(join(dir, 'memos/a.md'));
     for (let i = 0; i < 20; i++) write(`memos/n${i}.md`, `# N${i}\n`);
-    const s = await pass({ bulk: true });
+    const s = await pass();
     expect(s.adopted).toEqual([]);
     expect(s.unknown).toHaveLength(20);
     expect(s.missing).toHaveLength(1);
@@ -599,7 +574,7 @@ describe('adopting many new files at once', () => {
 
 describe('performance', () => {
   it(
-    'a pass with nothing changed is fast on a few hundred notes',
+    'adopting 400 new files is fast, and a pass with nothing changed after it faster',
     { timeout: 60_000 },
     async () => {
       openStores();
@@ -611,9 +586,13 @@ describe('performance', () => {
           `# Note ${i}\n\n## Part\n\nWords about item ${i}, see [[note-${(i * 7) % 400}]].\n`,
         );
       }
+      // Core adopts every new file in one name write and one respell, so a
+      // first index of an existing folder is linear in its size.
       const t0 = performance.now();
-      await pass({ bulk: true });
+      const first = await pass();
       const baseline = Math.round(performance.now() - t0);
+      expect(first.adopted).toHaveLength((await stores.notes.listNotes()).length);
+      expect(first.adopted.length).toBeGreaterThan(300);
       const times: number[] = [];
       for (let i = 0; i < 5; i++) times.push((await pass()).ms);
       const best = Math.min(...times);
@@ -621,6 +600,7 @@ describe('performance', () => {
         `no-change pass over ${(await stores.notes.listNotes()).length} notes: ${times.join(', ')} ms (the first, adopting every file: ${baseline} ms)`,
       );
       expect(best).toBeLessThan(150);
+      expect(baseline).toBeLessThan(10_000);
     },
   );
 });

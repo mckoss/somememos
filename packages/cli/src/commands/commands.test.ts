@@ -435,6 +435,7 @@ describe('status', () => {
     const record = await json<Record<string, unknown>>(['status']);
     expect(Object.keys(record).sort()).toEqual(
       [
+        'activity',
         'changes',
         'clientId',
         'config',
@@ -455,6 +456,7 @@ describe('status', () => {
     );
     expect(record.notes).toEqual({ total: 3, memo: 2, dated: 0, source: 1, blog: 0 });
     expect(record.events).toMatchObject({ read: 0, edit: 0, mention: 0 });
+    expect(record.activity).toEqual({ read: 0, edit: 0, mention: 0, total: 0 });
     expect(record.firstIndexedAt).toBe(NOW);
     expect(Object.keys(record.config as object).sort()).toEqual(
       ['alpha', 'analyzer', 'burstWindow', 'changeOps', 'halfLives', 'roles', 'weights'].sort(),

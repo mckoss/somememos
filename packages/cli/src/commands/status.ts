@@ -100,7 +100,7 @@ function formatStatus(r: StatusRecord, show: (path: string) => string = (p) => p
   const lines = [
     `brain: ${r.root}`,
     `notes: ${r.notes.total} (memo ${r.notes.memo}, dated ${r.notes.dated}, source ${r.notes.source}, blog ${r.notes.blog}); ${plural(r.sections, 'section')}; ${plural(r.dangling, 'dangling link target')}`,
-    `events: ${r.events.edit} edit, ${r.events.mention} mention, ${r.events.read} read; ${plural(r.events.name, 'name record')}; ${plural(r.changes, 'change record')}`,
+    `events: ${r.activity.edit} edit, ${r.activity.mention} mention, ${r.activity.read} read; ${plural(r.events.name, 'name record')}; ${plural(r.changes, 'change record')}`,
     `folded: through ${r.fold.cursor} of ${r.fold.lastSeq}`,
   ];
   if (r.uncommitted.length === 0) lines.push('uncommitted: none');
@@ -163,6 +163,7 @@ export const statusCommand: Command = {
           ...status,
           notes: { ...status.notes },
           events: { ...status.events },
+          activity: { ...status.activity },
           fold: { ...status.fold },
           names: { ...status.names },
           config: { ...status.config },
