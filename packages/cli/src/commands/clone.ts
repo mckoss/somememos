@@ -24,7 +24,7 @@ import {
   withBrain,
 } from '../brain/index.js';
 import type { Context } from '../context.js';
-import { EXIT_OK, UsageError } from '../context.js';
+import { EXIT_OK, UsageError, clockOf } from '../context.js';
 import { refreshAttribution } from '../remote/attribution.js';
 import { authMe, checkTokenExpiry, openClient } from '../remote/auth.js';
 import { CLIENT_TOKEN_PREFIX, type RemoteClient, RemoteError } from '../remote/client.js';
@@ -34,10 +34,13 @@ import {
   checkBrainId,
   checkDeviceName,
   checkTokenFile,
+  cloneAsk,
+  cloneOrigin,
   normalizeServerUrl,
   readCloneRemote,
   writeCloneRemote,
 } from '../remote/config.js';
+import { type TrustEntry, addTrust, pinTrustAccount, requireTrusted } from '../remote/trust.js';
 import { type RemoteEngine, createRemoteEngine } from '../remote/engine.js';
 import { CONFIG_FILE, SIDECAR_DIR } from '../store/index.js';
 import { configPath } from '../store/config.js';
@@ -200,15 +203,21 @@ export function configConflictError(error: coreSync.ConfigConflictError): Comman
 
 /**
  * Pins an offline copy to its account (security review of the sign-in
- * code): on a server with sign-in, the first sync records the account the
- * token belongs to in remote.json, and from then on a token of any other
- * account is refused before anything is sent, so a copy is never merged
- * into another account's second brain. Returns the copy's remote, pinned.
+ * code; client review, finding 2): on a server with sign-in, the first sync
+ * records the account the token belongs to in this user's trusted-folders
+ * list (and in remote.json, as a second check), and from then on a token of
+ * any other account is refused before anything is sent, so a copy is never
+ * merged into another account's second brain. The list is the pin that
+ * counts: a prepared copy can leave remote.json's pin out or forge it, but
+ * not the list. Every later request names the pinned account, so the server
+ * refuses another too. Returns the copy's remote, pinned.
  */
 export async function checkCloneAccount(
+  ctx: Context,
   brain: Brain,
   remote: CloneRemote,
   client: RemoteClient,
+  trust: TrustEntry | null,
 ): Promise<CloneRemote> {
   let me: Awaited<ReturnType<typeof authMe>>;
   try {
@@ -219,7 +228,14 @@ export async function checkCloneAccount(
     me = { mode: 'single', signedIn: true };
   }
   const host = new URL(remote.server).host;
-  const pinned = remote.account ?? null;
+  const listed = trust?.account ?? null;
+  const filed = remote.account ?? null;
+  if (listed && filed && listed.id !== filed.id) {
+    throw new CommandError(
+      `${SIDECAR_DIR}/remote.json says this copy belongs to the account ${filed.email}, but it was set up on this machine for ${listed.email}, so nothing was synced; if the folder was changed by someone else, do not use it; otherwise make a fresh copy with 'somememos clone ${remote.server} <brain id>'`,
+    );
+  }
+  const pinned = listed ?? filed;
   if (me.mode === 'single') {
     if (pinned) {
       throw new CommandError(
@@ -234,9 +250,14 @@ export async function checkCloneAccount(
       `this copy belongs to the account ${pinned.email}, but the token is ${me.account.email}'s, so nothing was synced; log in as ${pinned.email} (somememos login ${remote.server}), or make a fresh copy for ${me.account.email} with 'somememos clone ${remote.server} <brain id>'`,
     );
   }
-  if (pinned && pinned.email === me.account.email) return remote;
-  // First sync with this account (or its address changed): pin it.
-  const next: CloneRemote = { ...remote, account: { id: me.account.id, email: me.account.email } };
+  const account = { id: me.account.id, email: me.account.email };
+  client.pinAccount(account.id);
+  if (trust && (listed?.id !== account.id || listed.email !== account.email)) {
+    pinTrustAccount(ctx.env, trust.folder, account);
+  }
+  if (filed && filed.id === account.id && filed.email === account.email) return remote;
+  // First sync with this account (or its address changed): pin it in remote.json too.
+  const next: CloneRemote = { ...remote, account };
   writeCloneRemote(brain.root, next);
   return next;
 }
@@ -254,10 +275,10 @@ export async function syncWithServer(
     server: remote.server,
     brainId: remote.brainId,
     clientId: brain.config.clientId,
-    tokenFile: remote.tokenFile,
+    origin: cloneOrigin(brain.root, remote),
     allowInsecure,
   });
-  await checkCloneAccount(brain, remote, client);
+  await checkCloneAccount(ctx, brain, remote, client, credential.trust);
   const server = createRemoteEngine(client);
   const shared = cloneConfigSync(brain, server);
   let result: engine.RunSyncResult;
@@ -389,6 +410,8 @@ export const cloneCommand: Command = {
     };
     writeCloneRemote(root, remote);
     if (insideGitRepository(root)) ensureGitignoreLine(root, GITIGNORE_LINE);
+    // Set up here, by this user: the copy's settings are trusted on this machine.
+    addTrust(ctx.env, root, cloneAsk(remote), 'clone', clockOf(ctx)(), prepared.account);
 
     return withBrain(ctx, { brain: root, remind: false }, async (brain) => {
       const synced = await syncWithServer(ctx, brain, remote, allowInsecure);
@@ -452,12 +475,18 @@ export const syncCommand: Command = {
           writeCloneRemote(brain.root, given);
         }
         remote = given;
+        // Given on the command line: this user's word, so trusted on this machine.
+        trustCopy(ctx, brain, remote);
       } else if (values['token-file'] !== undefined && remote) {
+        // The server is still the folder's word: only a copy trusted already
+        // may change its token file this way.
+        requireTrusted(ctx.env, brain.root, cloneAsk(remote));
         remote = {
           ...remote,
           tokenFile: checkTokenFile(ctx.cwd, values['token-file'], brain.root),
         };
         writeCloneRemote(brain.root, remote);
+        trustCopy(ctx, brain, remote);
       }
       if (!remote) {
         throw new CommandError(
@@ -487,6 +516,14 @@ export const syncCommand: Command = {
   },
 };
 
+/**
+ * Records an offline copy's settings, given on this command line, as
+ * trusted. An entry for the same server and brain keeps its pinned account.
+ */
+function trustCopy(ctx: Context, brain: Brain, remote: CloneRemote): void {
+  addTrust(ctx.env, brain.root, cloneAsk(remote), 'sync', clockOf(ctx)());
+}
+
 /** A brain that began here may join a server brain only with the same folder roles. */
 async function checkSameRoles(
   ctx: Context,
@@ -498,7 +535,7 @@ async function checkSameRoles(
     server: remote.server,
     brainId: remote.brainId,
     clientId: brain.config.clientId,
-    tokenFile: remote.tokenFile,
+    origin: { kind: 'argument', tokenFile: remote.tokenFile },
     allowInsecure,
   });
   const info = await createRemoteEngine(client).brainInfo();

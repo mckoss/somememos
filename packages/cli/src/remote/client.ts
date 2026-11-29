@@ -73,7 +73,16 @@ export interface RemoteClientOptions {
    * (401). Default 'env'.
    */
   readonly credentialSource?: CredentialSource;
+  /**
+   * On a server with sign-in: the account this copy or folder is pinned to,
+   * sent as `X-Somememos-Account` with every brain request so the server
+   * refuses a token of another account (403 `account-mismatch`).
+   */
+  readonly account?: string | null;
 }
+
+/** The header that names the account a copy is pinned to (docs/server.md, "Accounts mode"). */
+export const ACCOUNT_HEADER = 'x-somememos-account';
 
 export interface RequestOptions {
   readonly query?: Readonly<Record<string, string | number | boolean | undefined>>;
@@ -95,6 +104,8 @@ export interface RemoteClient {
   request<T>(method: string, path: string, options?: RequestOptions): Promise<T>;
   /** A request under `/api/brains/<brain id>`. */
   brain<T>(method: string, path: string, options?: RequestOptions): Promise<T>;
+  /** Pins the account sent with every brain request from now on (null: none). */
+  pinAccount(id: string | null): void;
 }
 
 /** `memos/a b.md` → `memos/a%20b.md`: each path segment encoded. */
@@ -131,6 +142,7 @@ export function createRemoteClient(options: RemoteClientOptions): RemoteClient {
   const { server, brainId, clientId } = options;
   checkServerTransport(server, options.allowInsecure ?? false);
   const token = options.token;
+  let account = options.account ?? null;
   const doFetch = options.fetch ?? fetchOverride ?? fetch;
   const defaultTimeout = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const origin = new URL(server).host;
@@ -193,6 +205,9 @@ export function createRemoteClient(options: RemoteClientOptions): RemoteClient {
       [sync.PROTOCOL_HEADER.toLowerCase()]: String(sync.SYNC_PROTOCOL_VERSION),
     };
     if (!opts.anonymous) headers.authorization = `Bearer ${token}`;
+    if (!opts.anonymous && account !== null && path.startsWith('brains/')) {
+      headers[ACCOUNT_HEADER] = account;
+    }
     let body: string | undefined;
     if (opts.body !== undefined) body = JSON.stringify(opts.body);
     const timeoutMs = opts.timeoutMs ?? defaultTimeout;
@@ -243,6 +258,9 @@ export function createRemoteClient(options: RemoteClientOptions): RemoteClient {
         `brains/${encodeURIComponent(brainId)}${path === '' ? '' : `/${path}`}`,
         opts,
       ),
+    pinAccount(id) {
+      account = id;
+    },
   };
 }
 
@@ -287,6 +305,13 @@ function toError(
   const message = typeof body?.message === 'string' ? body.message : '';
   if (status === 401) {
     return new RemoteError(unauthorizedMessage(r, message), status, 'unauthorized');
+  }
+  if (code === 'account-mismatch') {
+    return new RemoteError(
+      `the server refused the request: this ${r.source === 'login' ? "machine's login" : 'token'} belongs to another account than the one this folder or copy is pinned to, so nothing was read or sent; log in as that account (somememos login ${r.server}), or set up a new folder for this account`,
+      status,
+      code,
+    );
   }
   if (code === 'client-mismatch') {
     return new RemoteError(

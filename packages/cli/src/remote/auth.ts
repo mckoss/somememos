@@ -14,7 +14,12 @@
 import { type Context, clockOf } from '../context.js';
 import { warn } from '../brain/output.js';
 import { CLIENT_TOKEN_PREFIX, type RemoteClient, createRemoteClient } from './client.js';
-import { type Credential, insecureAllowed, resolveCredential } from './config.js';
+import {
+  type Credential,
+  type ServerOrigin,
+  insecureAllowed,
+  resolveCredential,
+} from './config.js';
 import { readTokenStatus, updateLoginExpiry, writeTokenStatus } from './credentials.js';
 
 const DAY = 86_400;
@@ -40,7 +45,8 @@ export interface OpenClientOptions {
   readonly server: string;
   readonly brainId: string;
   readonly clientId: string;
-  readonly tokenFile: string | null;
+  /** Where the server came from: decides which credential may go to it (`resolveCredential`). */
+  readonly origin: ServerOrigin;
   /** `--allow-insecure` (SOMEMEMOS_ALLOW_INSECURE=1 also allows it). */
   readonly allowInsecure?: boolean;
   readonly timeoutMs?: number;
@@ -51,13 +57,14 @@ export function openClient(
   ctx: Context,
   options: OpenClientOptions,
 ): { client: RemoteClient; credential: Credential } {
-  const credential = resolveCredential(ctx.env, options.tokenFile, ctx.cwd, options.server);
+  const credential = resolveCredential(ctx.env, ctx.cwd, options.server, options.origin);
   const client = createRemoteClient({
     server: options.server,
     brainId: options.brainId,
     clientId: options.clientId,
     token: credential.token,
     credentialSource: credential.source,
+    account: credential.trust?.account?.id ?? null,
     allowInsecure: insecureAllowed(ctx.env, options.allowInsecure),
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
   });

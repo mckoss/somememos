@@ -20,7 +20,7 @@ import { EXIT_OK, UsageError } from '../context.js';
 import { AUTH_CLIENT_ID, clientLabel, madeBy } from '../remote/attribution.js';
 import { checkTokenExpiry, openClient } from '../remote/auth.js';
 import { RemoteError } from '../remote/client.js';
-import { type CloneRemote, readCloneRemote } from '../remote/config.js';
+import { type CloneRemote, cloneOrigin, readCloneRemote } from '../remote/config.js';
 import { type RemoteEngine, type RemoteNoteVersion, createRemoteEngine } from '../remote/engine.js';
 import { names, sync as coreSync } from '@somememos/core';
 import { syncWithServer } from './clone.js';
@@ -109,8 +109,9 @@ function needsServer(ctx: Context, session: Session, what: string): VersionServe
     server: remote.server,
     brainId: remote.brainId,
     clientId: brain.config.clientId,
-    tokenFile: remote.tokenFile,
+    origin: cloneOrigin(brain.root, remote),
   });
+  if (credential.trust?.account) client.pinAccount(credential.trust.account.id);
   return {
     engine: createRemoteEngine(client),
     remote: null,

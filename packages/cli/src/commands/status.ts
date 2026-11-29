@@ -8,6 +8,7 @@ import {
   parseCommandArgs,
   plural,
   unmatchedLines,
+  warn,
   withSession,
 } from '../brain/index.js';
 import type { Brain, RemoteSession, Session } from '../brain/index.js';
@@ -15,7 +16,8 @@ import { EXIT_OK } from '../context.js';
 import type { Context } from '../context.js';
 import { type AuthMe, authMe, localDate, openClient } from '../remote/auth.js';
 import type { RemoteClient } from '../remote/client.js';
-import { readCloneRemote } from '../remote/config.js';
+import { cloneOrigin, readCloneRemote } from '../remote/config.js';
+import { UntrustedFolderError } from '../remote/trust.js';
 import type { FileState } from '../remote/workfolder.js';
 import { syncNames } from '../remote/flow.js';
 import { formatLocalTime } from './log.js';
@@ -191,12 +193,15 @@ export const statusCommand: Command = {
               server: remote.server,
               brainId: remote.brainId,
               clientId: brain.config.clientId,
-              tokenFile: remote.tokenFile,
+              origin: cloneOrigin(brain.root, remote),
               timeoutMs: 5_000,
             });
             auth = await authRecord(client);
-          } catch {
-            auth = null; // no token here: status still works offline
+          } catch (error) {
+            // No token here, or a copy not set up on this machine (nothing was
+            // sent): status still shows what is here.
+            if (error instanceof UntrustedFolderError) warn(ctx, error.message);
+            auth = null;
           }
           const full: StatusRecord & { sync: object; auth: AuthRecord | null } = {
             ...record,

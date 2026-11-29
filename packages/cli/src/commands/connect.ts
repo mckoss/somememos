@@ -2,7 +2,8 @@
 // working folder (PLAN.md section 6, "Two modes, one flow"). Writes
 // `.somememos/config.json` with the server, the brain and a new client id,
 // never the token, after checking that the server answers and accepts the
-// token.
+// token. The folder is added to this user's trusted folders
+// (../remote/trust.ts), with the account on a server with sign-in.
 
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -10,10 +11,10 @@ import { join, resolve } from 'node:path';
 import { VERSION } from '@somememos/core';
 import { CommandError, GLOBAL_OPTIONS_HELP, emit, parseCommandArgs } from '../brain/index.js';
 import type { Context } from '../context.js';
-import { EXIT_OK, UsageError } from '../context.js';
+import { EXIT_OK, UsageError, clockOf } from '../context.js';
 import { walkMarkdown } from '../indexer/walk.js';
-import { checkTokenExpiry } from '../remote/auth.js';
-import { type RemoteClient, createRemoteClient } from '../remote/client.js';
+import { authMe, checkTokenExpiry } from '../remote/auth.js';
+import { CLIENT_TOKEN_PREFIX, type RemoteClient, createRemoteClient } from '../remote/client.js';
 import {
   ENV,
   checkBrainId,
@@ -27,6 +28,7 @@ import {
   writeWorkFolderConfig,
 } from '../remote/config.js';
 import { createRemoteEngine, type RemoteBrainInfo } from '../remote/engine.js';
+import { type TrustedAccount, addTrust } from '../remote/trust.js';
 import { insideGitRepository } from './init.js';
 import type { Command } from './types.js';
 
@@ -112,7 +114,7 @@ export async function prepareRemote(
   const root = resolve(ctx.cwd, positionals[2] ?? defaultDir(brainId));
   const tokenFile =
     tokenFileOption === undefined ? null : checkTokenFile(ctx.cwd, tokenFileOption, root);
-  const credential = resolveCredential(ctx.env, tokenFile, ctx.cwd, server);
+  const credential = resolveCredential(ctx.env, ctx.cwd, server, { kind: 'argument', tokenFile });
   const token = credential.token;
   const clientId = options.name === undefined ? randomUUID() : checkDeviceName(options.name, token);
   const client = createRemoteClient({
@@ -125,7 +127,20 @@ export async function prepareRemote(
   });
   const checked = await checkServer(client);
   await checkTokenExpiry(ctx, client, credential);
-  return { server, brainId, root, tokenFile, clientId, client, credential, ...checked };
+  const account = await accountOf(client, token);
+  return { server, brainId, root, tokenFile, clientId, client, credential, account, ...checked };
+}
+
+/** On a server with sign-in, the account a client token belongs to; null otherwise. */
+async function accountOf(client: RemoteClient, token: string): Promise<TrustedAccount | null> {
+  if (!token.startsWith(CLIENT_TOKEN_PREFIX)) return null;
+  try {
+    const me = await authMe(client, 10_000);
+    if (me.mode !== 'accounts' || !me.signedIn || !me.account) return null;
+    return { id: me.account.id, email: me.account.email };
+  } catch {
+    return null; // pinned at its first use instead
+  }
 }
 
 export const connectCommand: Command = {
@@ -175,6 +190,19 @@ export const connectCommand: Command = {
       clientId: prepared.clientId,
       tokenFile: prepared.tokenFile,
     });
+    addTrust(
+      ctx.env,
+      prepared.root,
+      {
+        kind: 'working',
+        server: prepared.server,
+        brainId: prepared.brainId,
+        tokenFile: prepared.tokenFile,
+      },
+      'connect',
+      clockOf(ctx)(),
+      prepared.account,
+    );
     let gitignore: string | null = null;
     if (insideGitRepository(prepared.root)) {
       const path = join(prepared.root, '.gitignore');

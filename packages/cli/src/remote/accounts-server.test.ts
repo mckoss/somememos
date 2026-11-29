@@ -23,6 +23,7 @@ import { describePg } from '../testing/server.js';
 import { setFetchForTests } from './client.js';
 import { readCloneRemote } from './config.js';
 import { storedLogin } from './credentials.js';
+import { trustEntry } from './trust.js';
 
 const DAY = 86_400;
 const T0 = Math.floor(Date.now() / 1000) - 3600;
@@ -243,13 +244,40 @@ describePg(
       const grace = await s.signIn(GRACE);
       const g = machine('grace');
       await login(g, grace, 'Grace laptop', 30);
-      const refused = await cli(copy, ['sync'], g);
+      // On Grace's machine the copy was never set up: nothing is sent at all.
+      const elsewhere = await cli(copy, ['sync'], g);
+      expect(elsewhere.code).toBe(EXIT_FAILURE);
+      expect(elsewhere.stderr).toContain('was not set up on this machine');
+      // On Ada's machine, with Grace's token: the pinned account refuses it.
+      const graceToken = { ...a, SOMEMEMOS_TOKEN: storedLogin(g, ORIGIN)?.token as string };
+      const refused = await cli(copy, ['sync'], graceToken);
       expect(refused.code).toBe(EXIT_FAILURE);
       expect(refused.stderr).toContain('this copy belongs to the account ada@example.com');
-      const pull = await cli(copy, ['config', 'pull'], g);
+      const pull = await cli(copy, ['config', 'pull'], graceToken);
       expect(pull.code).toBe(EXIT_FAILURE);
       expect(pull.stderr).toContain('belongs to the account ada@example.com');
       await ok(copy, ['sync'], a);
+    });
+
+    it('a working folder is pinned to its account through the trusted list, and the server checks it', async () => {
+      s.now.set(T0 + 26 * DAY);
+      const ada = await s.signIn(ADA);
+      const a = machine('laptop');
+      await login(a, ada, 'Hermes on the laptop', 90);
+      const work = join(tmp.dir, 'work');
+      await ok(tmp.dir, ['connect', ORIGIN, 'main', work, '--name', 'laptop-work'], a);
+      expect(trustEntry(a, work)?.account?.email).toBe('ada@example.com');
+      await ok(work, ['hot'], a);
+
+      // Grace's token on Ada's machine, in Ada's folder: the server refuses it.
+      const grace = await s.signIn(GRACE);
+      const g = machine('grace');
+      await login(g, grace, 'Grace laptop', 30);
+      const graceToken = { ...a, SOMEMEMOS_TOKEN: storedLogin(g, ORIGIN)?.token as string };
+      const refused = await cli(work, ['hot'], graceToken);
+      expect(refused.code).toBe(EXIT_FAILURE);
+      expect(refused.stderr).toContain('belongs to another account');
+      await ok(work, ['hot'], a);
     });
   },
   { timeout: 120_000 },
