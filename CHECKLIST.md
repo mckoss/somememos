@@ -77,6 +77,11 @@ Decided with Mike on 28 November: PLAN.md section 4, "Identity"; tasks in IMPLEM
 
 ## Next, in order (asked for on 28 November)
 
-- [ ] Milestone S: sign in with Google, and client tokens that expire and are renewed by the owner (needs a Google OAuth client from Mike: IMPLEMENTATION.md S.0)
+- [~] Milestone S: sign in with Google, and client tokens that expire and are renewed by the owner (needs a Google OAuth client from Mike: IMPLEMENTATION.md S.0)
+    - [~] Server: accounts, sessions, clients, second brains owned by an account, Google sign-in, client tokens and device approval (S.1 to S.3, server side)
+    - [ ] CLI: `somememos login`, expiry warning
+    - [ ] Web app: sign in and out, the approval page, Settings token, Clients page, client shown in the change log and history (S.4, S.5)
+    - [ ] Independent security review and fixes (S.6)
+- [ ] Notes over 2 MB: the name syncs without the text (found while finishing 0.7.0)
 - [ ] Milestone G: the `guide` role, `preferences/` and `skills/` (backlog)
 

@@ -75,6 +75,11 @@ Collected while Mike was away overnight (from 2026-11-27). None of these blocked
     - Tokens last 90 days by default (30, 90 or 365 selectable). Renewal is one action by the owner on the Clients page; a client can never extend itself.
     - A client gets its token by `somememos login` and your approval of a short code, so nothing is pasted. A copy-once token from Settings is the fallback.
     - The environment token stays as single-user mode for servers with no Google client configured.
+    - Choices I gave the sign-in work on 29 November, for you to confirm:
+        - Once the Google client is configured, the environment token stops working. Agents then use their own client tokens.
+        - A client token reaches every second brain of its account, not one chosen second brain.
+        - Second brains that exist before the switch are adopted by the account whose address is in a new `SOMEMEMOS_OWNER_EMAIL` setting, the first time it signs in. Without that setting they cannot be reached after the switch.
+        - Limits per account (notes, name records, stored bytes, requests per minute) get generous defaults that the server's environment can change.
 
 22. **Links, preferences and skills: choices I made** (PLAN.md section 4).
     - A link is a second name pointing at a note's id. Deleting the note leaves a broken link, listed until removed; it does not delete the link or keep the text alive.
