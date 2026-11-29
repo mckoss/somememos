@@ -606,6 +606,14 @@ Deferred to milestone 5, where it arrives as a remote endpoint with authenticati
 - **Getting notes in before a server exists:** import a folder of markdown files from the device.
 - **Installable:** a web app manifest and a service worker cache the app, so it opens offline from the home screen.
 
+**Browse: the whole second brain as an outline** (asked for 2026-11-29; milestone B in IMPLEMENTATION.md, built after the web app's sign-in work).
+
+- **One tree of everything.** A Browse screen shows the folders and the notes in them as an outline that opens and closes, at phone and desktop width. Each folder says what it is for (memos, diary, blog, sources, guidance) and how many notes it holds; a second name for a note is marked as one. Excluded folders are not shown.
+- **Act where you are.** Each row offers what applies to it: open, rename, move, delete, and for a folder "new note here" and "new folder here". Renames and moves are the name records of section 4, so nothing here is a new mechanism. Browse replaces the separate Folders page.
+- **A new note starts from a folder, not from a kind.** The New screen asks where the note goes (the folder you were browsing, else the memos folder) and for a title. Notes are not typed: what a note *is* comes only from the role of the folder it is in. The screen says what that folder gives you: in a dated folder, today's entry, named by its date, one per day; in a blog folder, a post named by date and title that can be published; in a sources folder, a source that cannot be changed once committed; anywhere else, a memo named from its title.
+- **The CLI gets the same view:** `somememos tree` prints the outline, with roles, for agents and people.
+- **Guidance folders come with it** (milestone G.1 brought forward): new second brains start with `AGENTS.md`, `preferences/` and `skills/` beside `memos/`, `diary/`, `blog/` and `sources/`, and an existing second brain is offered them on the Browse screen, never given them unasked.
+
 ## 7. Clients, sync and offline use
 
 The server's filesystem is the home of the notes. Clients come in two shapes.
@@ -789,6 +797,26 @@ Decided 2026-11-28; milestone S in IMPLEMENTATION.md, built straight after the i
 - The client named on events, change records and commits is whatever the request says. Bind it to the token's client, so one client cannot write as another, and so a name record that reuses another client's record id is refused, not dropped as a duplicate.
 - Storage errors pass git and filesystem messages, which may contain server paths, back to the caller. Replace them with a plain message and log the detail.
 - Limits per account: notes, name records, bytes and requests.
+
+**As built on the server** (29 November; the contract is docs/server.md, "Accounts mode"):
+
+- **Two modes.** With `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` unset the server is in single-user mode with the environment token, unchanged. With them set it is in accounts mode and the environment token is not accepted. `/api/health` and `GET /api/auth/me` say which.
+- **Second brains belong to an account.** A second brain made by an account gets a random internal key (`b_…`) for its rows and its repository directory; its name is unique only within the account, and another account's second brain answers exactly as one that does not exist. The first sign-in makes one called `main`. Blog names stay unique across the server.
+- **Switching an existing server.** Second brains from single-user mode have no account. The account whose verified address equals `SOMEMEMOS_OWNER_EMAIL` adopts them when it signs in; otherwise they are out of reach in accounts mode.
+- **Clients.** Each browser sign-in is a client; signing out revokes it. A token client is approved through the device flow (`POST /api/auth/device`, the owner's approval page at `/auth/device`, the CLI polling `POST /api/auth/device/token`) or made from Settings and shown once. A token reaches every second brain of its account. Expiry counts from when the token is handed out or renewed. Only a signed-in session can list, rename, renew or revoke clients.
+- **Copies and clients.** An offline copy keeps its own id for its local sequence and conflict names. In accounts mode the first client to use a copy id claims it; another active client using it is refused (`client-mismatch`), and it passes on when its client is revoked, expired or signed out. Every event, change record and note version also stores the authenticated client, and commits are authored by it. A record id already held by another client is refused, not treated as a duplicate.
+- **Limits per account**, changeable in the environment: 100 second brains, 100,000 notes, 1,000,000 name records, 5 GiB, 600 requests a minute; 30 a minute per address on sign-in routes. Rates are counted in memory per server process.
+- **Storage errors** answer with a plain message; the detail is logged on the server.
+- **After the security review of sign-in** (docs/security-review-2026-11-29-sign-in.md; ten findings fixed, one accepted):
+    - Sessions end after 30 days without use and, whatever their use, 180 days after sign-in.
+    - The allowed-addresses list is checked on every request, so removing an address cuts that account off at once; its data stays, and putting the address back restores access.
+    - A copy id belongs to one account on the whole server, and the CLI and the web app each remember which account their copy syncs with and refuse another. One offline copy can never sync into two accounts.
+    - Within one account, any active client can still claim a copy id that is unclaimed or whose client has ended (accepted: such a client can already read and write everything; the Clients page shows which client holds which copy, and revoking it is the remedy).
+    - Limits are checked before anything is stored and atomically per account, and stored events have a limit too (10,000,000 by default).
+    - Over https the cookies carry the `__Host-` prefix and answers send `Strict-Transport-Security`.
+    - **Not built:** suspending an account, and rate limits shared between server processes.
+- **The CLI** keeps a login's token in `credentials.json` in the user's configuration folder (`~/.config/somememos` by default), readable by its owner only. A token given in the environment or a token file is used first.
+- **The web app** keeps no token in accounts mode, only the session cookie. Signing out also disconnects the device from the server; the notes stay on it.
 
 **What this changes elsewhere:** every row is already keyed by brain; brains gain an owner account. The public blog address uses the owner's chosen name, as now. Holding other people's notes makes the privacy items of section 8 (data policy, export, account deletion, how long the event log is kept) due before the service is announced, not after.
 

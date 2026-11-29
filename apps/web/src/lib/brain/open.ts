@@ -561,6 +561,8 @@ function createHost(conn: BrainConnection): BrainHost {
         conn.call('host', 'syncNoteState', [id, hash]) as ReturnType<
           BrainHost['sync']['noteState']
         >,
+      clients: (refresh = false) =>
+        conn.call('host', 'syncClients', [refresh]) as ReturnType<BrainHost['sync']['clients']>,
     },
   };
 }

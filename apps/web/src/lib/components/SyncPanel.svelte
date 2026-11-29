@@ -7,6 +7,11 @@
   // The token is typed into a password field and handed to the brain's
   // worker, which keeps it; the field is cleared once connected and only its
   // last four characters are ever shown again.
+  //
+  // On a server in accounts mode there is no token: the person signs in with
+  // Google (a navigation to the server's own sign-in page, which comes back
+  // here), and sync goes with the browser's session cookie. Signing out
+  // disconnects this device and ends the session; the notes stay.
   import type { ConnectPlan, RemoteBrain, ServerAvailability, SyncView } from '#lib/brain/host.ts';
   import Dialog from './Dialog.svelte';
   import Icon from './Icon.svelte';
@@ -15,6 +20,8 @@
   import { plural, relativeTime } from '#lib/ui/format.ts';
   import { INDICATOR_LABEL, syncState } from '#lib/ui/sync.svelte.ts';
   import { brainIdFromName, describePlan, maskToken } from '#lib/sync/connect-plan.ts';
+  import { auth, loadMe, signInHref, signOut } from '#lib/ui/auth.svelte.ts';
+  import { resolve } from '$app/paths';
 
   const view = $derived(syncState.view);
 
@@ -33,6 +40,11 @@
   let error = $state<string | null>(null);
 
   const newId = $derived(brainIdFromName(newName));
+  /** Accounts mode: the server signs people in, and sync uses the session, not a token. */
+  const accounts = $derived(auth.me?.mode === 'accounts');
+  const signedIn = $derived(accounts && auth.me?.signedIn === true && auth.me.via === 'session');
+  /** What the connect calls send: the typed token, or null for the browser's sign-in. */
+  const credential = $derived(accounts ? null : token.trim());
   const described = $derived(plan ? describePlan(plan) : null);
 
   let probed = false;
@@ -41,7 +53,10 @@
     probed = true;
     void (async () => {
       try {
-        availability = await (await host()).sync.probe();
+        const [probe] = await Promise.all([(await host()).sync.probe(), loadMe()]);
+        availability = probe;
+        // Signed in on a server with accounts: go straight to choosing a second brain.
+        if (probe.available && signedIn && step === 'token') void listBrains();
       } catch (e) {
         availability = {
           available: false,
@@ -60,7 +75,7 @@
     error = null;
     working = true;
     try {
-      brains = await (await host()).sync.listBrains(token.trim());
+      brains = await (await host()).sync.listBrains(credential);
       choice = brains[0]?.id ?? '';
       if (brains.length === 0 && newName === '') newName = 'main';
       step = 'choose';
@@ -72,7 +87,7 @@
   }
 
   const request = () => ({
-    token: token.trim(),
+    token: credential,
     brainId: choice === '' ? newId : choice,
     create: choice === '',
   });
@@ -112,7 +127,30 @@
   function back() {
     error = null;
     if (step === 'confirm') step = 'choose';
-    else if (step === 'choose') step = 'token';
+    else if (step === 'choose' && !accounts) step = 'token';
+  }
+
+  // --- Signing out (accounts mode) ------------------------------------------------
+
+  let signOutOpen = $state(false);
+  let signOutError = $state<string | null>(null);
+  async function doSignOut(close: () => void) {
+    signOutError = null;
+    try {
+      const h = await host();
+      if (syncState.view?.connected) {
+        syncState.view = await h.sync.disconnect();
+        syncState.revision += 1;
+      }
+      await signOut();
+      step = 'token';
+      brains = [];
+      plan = null;
+      probed = false;
+      close();
+    } catch (e) {
+      signOutError = message(e);
+    }
   }
 
   // --- Connected -----------------------------------------------------------------
@@ -266,7 +304,28 @@
       </p>
     {/if}
 
-    {#if view.problem?.kind === 'auth'}
+    {#if view.problem?.kind === 'auth' && view.via === 'session'}
+      <div class="row token-fix" data-testid="sync-sign-in-again">
+        <!-- Sign-in is the server's own page, outside the app's router. -->
+        <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
+        <a class="button primary" href={signInHref()} data-sveltekit-reload>Sign in again</a>
+      </div>
+    {:else if view.problem?.kind === 'account-mismatch'}
+      <div class="row token-fix" data-testid="sync-account-mismatch">
+        <!-- Sign-in is the server's own page, outside the app's router. -->
+        <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
+        <a class="button primary" href={signInHref()} data-sveltekit-reload>
+          Sign in as {view.account?.email ?? 'that account'}
+        </a>
+        <button type="button" onclick={() => (disconnectOpen = true)}>
+          Disconnect this device…
+        </button>
+      </div>
+    {:else if view.problem?.kind === 'client-mismatch'}
+      <div class="row token-fix">
+        <a class="button" href={resolve('/clients')}>Open Clients</a>
+      </div>
+    {:else if view.problem?.kind === 'auth'}
       <form
         class="token-fix"
         onsubmit={(e) => {
@@ -322,10 +381,20 @@
         <dt>Waiting to be sent</dt>
         <dd data-testid="sync-pending">{pendingText(view)}</dd>
       </div>
-      <div>
-        <dt>Access token</dt>
-        <dd class="mono" data-testid="sync-token-hint">{maskToken(view.tokenHint)}</dd>
-      </div>
+      {#if view.via === 'session'}
+        <div>
+          <dt>Account</dt>
+          <dd data-testid="sync-account">
+            {view.account?.name ?? view.account?.email ?? 'your account'}
+            {#if view.account?.name}<span class="hint">{view.account.email}</span>{/if}
+          </dd>
+        </div>
+      {:else}
+        <div>
+          <dt>Access token</dt>
+          <dd class="mono" data-testid="sync-token-hint">{maskToken(view.tokenHint)}</dd>
+        </div>
+      {/if}
       <div>
         <dt>Automatic sync</dt>
         <dd>
@@ -397,6 +466,11 @@
         {view.running ? 'Syncing…' : 'Sync now'}
       </button>
       <button type="button" onclick={() => (disconnectOpen = true)}>Disconnect…</button>
+      {#if view.via === 'session'}
+        <button type="button" onclick={() => (signOutOpen = true)} data-testid="sign-out">
+          Sign out…
+        </button>
+      {/if}
     </div>
     {#if actionError}<p class="notice error" role="alert">{actionError}</p>{/if}
   </div>
@@ -418,6 +492,20 @@
     <p class="hint">Checking whether this server offers sync…</p>
   {:else if !availability.available}
     <p class="notice" data-testid="sync-unavailable">{availability.message}</p>
+  {:else if accounts && !signedIn}
+    <div class="sign-in" data-testid="sync-sign-in">
+      <p>
+        This server syncs with your Google account. Sign in to choose which of your second brains
+        this device keeps in step. Everything else works without signing in.
+      </p>
+      <!-- Sign-in is the server's own page, outside the app's router. -->
+      <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
+      <a class="button primary" href={signInHref()} data-sveltekit-reload data-testid="sign-in">
+        Sign in with Google
+      </a>
+    </div>
+  {:else if accounts && step === 'token'}
+    <p class="hint">Looking for your second brains…</p>
   {:else if step === 'token'}
     <form
       class="connect"
@@ -490,7 +578,7 @@
         {/if}
       </fieldset>
       <div class="row">
-        <button type="button" onclick={back}>Back</button>
+        {#if !accounts}<button type="button" onclick={back}>Back</button>{/if}
         <button type="submit" class="primary" disabled={working || (choice === '' && !newId)}>
           {working ? 'Checking…' : 'Next'}
         </button>
@@ -528,7 +616,48 @@
     </div>
   {/if}
   {#if error}<p class="notice error" role="alert" data-testid="sync-error">{error}</p>{/if}
+  {#if signedIn && auth.me?.account}
+    <div class="account row" data-testid="signed-in-as">
+      <span>
+        Signed in as <strong>{auth.me.account.name ?? auth.me.account.email}</strong>
+        {#if auth.me.account.name}<span class="hint">{auth.me.account.email}</span>{/if}
+      </span>
+      <button type="button" onclick={() => (signOutOpen = true)} data-testid="sign-out">
+        Sign out…
+      </button>
+    </div>
+  {/if}
 {/if}
+
+<Dialog bind:open={signOutOpen} title="Sign out of this browser?">
+  <p>
+    This browser stops syncing and signs out. Nothing is deleted from the server. Sign in again to
+    sync.
+  </p>
+  <p>
+    Your notes and activity stay on this device, readable by anyone who uses this browser. They
+    belong to this account and are never synced with another one. To remove them from this device,
+    use More → Start over after signing out.
+  </p>
+  {#if view && view.pending.names + view.pending.notes + view.pending.changes > 0}
+    <p class="notice">
+      {pendingText(view)} haven’t reached the server yet. They stay on this device and are sent when you
+      sign in and connect to the same second brain again.
+    </p>
+  {/if}
+  {#if signOutError}<p class="notice error" role="alert">{signOutError}</p>{/if}
+  {#snippet actions(close)}
+    <button type="button" onclick={close}>Cancel</button>
+    <button
+      type="button"
+      class="danger"
+      onclick={() => doSignOut(close)}
+      data-testid="sign-out-confirm"
+    >
+      Sign out
+    </button>
+  {/snippet}
+</Dialog>
 
 <Dialog bind:open={disconnectOpen} title="Disconnect this device?">
   <p>
@@ -579,6 +708,31 @@
 </Dialog>
 
 <style>
+  .sign-in {
+    display: grid;
+    gap: var(--space-3);
+    justify-items: start;
+    max-inline-size: 30rem;
+  }
+
+  .sign-in p {
+    margin: 0;
+  }
+
+  .account {
+    justify-content: space-between;
+    margin-top: var(--space-4);
+    padding-top: var(--space-3);
+    border-top: 1px solid var(--border);
+  }
+
+  .account > span {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 var(--space-2);
+    align-items: baseline;
+  }
+
   .notices ul {
     margin: var(--space-2) 0;
     padding-inline-start: 1.2rem;

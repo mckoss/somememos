@@ -13,6 +13,8 @@ import {
 import type { Brain, RemoteSession, Session } from '../brain/index.js';
 import { EXIT_OK } from '../context.js';
 import type { Context } from '../context.js';
+import { type AuthMe, authMe, localDate, openClient } from '../remote/auth.js';
+import type { RemoteClient } from '../remote/client.js';
 import { readCloneRemote } from '../remote/config.js';
 import type { FileState } from '../remote/workfolder.js';
 import { syncNames } from '../remote/flow.js';
@@ -48,6 +50,12 @@ fold: {cursor, lastSeq}, firstIndexedAt, config: {weights, alpha, halfLives,
 burstWindow, roles, analyzer, changeOps}, index}.
 Remote mode replaces root with {mode, server, brainId, workFolder} and adds
 workingFolder: {edited, new, behind, missing}; a clone adds sync.
+
+Remote mode and a clone also say who the token is (GET /api/auth/me): on a
+server with sign-in, the account's address, this client's name and when its
+token expires; on a single-user server, just that. With --json: auth: {mode,
+signedIn, account: {id, email, name} | null, client: {id, name, expiresAt} |
+null}, or null when the server could not be asked (a clone offline).
 
 Examples:
   somememos status
@@ -177,9 +185,23 @@ export const statusCommand: Command = {
         const remote = readCloneRemote(brain.root);
         if (remote) {
           const sync = await brain.engine.syncStatus();
-          const full: StatusRecord & { sync: object } = {
+          let auth: AuthRecord | null;
+          try {
+            const { client } = openClient(ctx, {
+              server: remote.server,
+              brainId: remote.brainId,
+              clientId: brain.config.clientId,
+              tokenFile: remote.tokenFile,
+              timeoutMs: 5_000,
+            });
+            auth = await authRecord(client);
+          } catch {
+            auth = null; // no token here: status still works offline
+          }
+          const full: StatusRecord & { sync: object; auth: AuthRecord | null } = {
             ...record,
             sync: { server: remote.server, brainId: remote.brainId, ...sync },
+            auth,
           };
           emit(ctx, globals.json, full, (r) => [
             ...formatStatus(r, show),
@@ -188,6 +210,7 @@ export const statusCommand: Command = {
                 ? 'never synced'
                 : `last synced ${formatLocalTime(sync.lastSyncAt)}`
             }; to push: ${plural(sync.pending.notes, 'note')}, ${plural(sync.pending.names, 'name record')}, ${plural(sync.pending.events, 'event')}, ${plural(sync.pending.changes, 'change record')} (somememos sync)`,
+            authLine(r.auth),
           ]);
           return EXIT_OK;
         }
@@ -197,6 +220,47 @@ export const statusCommand: Command = {
     );
   },
 };
+
+/** Who the token is, for status: `GET /api/auth/me`, or null when the server cannot be asked. */
+export interface AuthRecord {
+  mode: 'single' | 'accounts';
+  signedIn: boolean;
+  account: { id: string; email: string; name: string | null } | null;
+  client: { id: string; name: string; expiresAt: number | null } | null;
+}
+
+async function authRecord(client: RemoteClient): Promise<AuthRecord | null> {
+  let me: AuthMe;
+  try {
+    me = await authMe(client, 5_000);
+  } catch {
+    return null;
+  }
+  if (me.mode !== 'single' && me.mode !== 'accounts') return null;
+  return {
+    mode: me.mode,
+    signedIn: me.signedIn,
+    account: me.account
+      ? { id: me.account.id, email: me.account.email, name: me.account.name ?? null }
+      : null,
+    client: me.client
+      ? { id: me.client.id, name: me.client.name, expiresAt: me.client.expiresAt }
+      : null,
+  };
+}
+
+function authLine(auth: AuthRecord | null): string {
+  if (auth === null) return 'account: unknown (the server could not be asked)';
+  if (auth.mode === 'single')
+    return 'account: none; the server is in single-user mode (one access token)';
+  if (!auth.signedIn || !auth.account) {
+    return "account: the server does not accept this token (expired or revoked); run somememos login again, and the brain's owner approves it";
+  }
+  const client = auth.client
+    ? `; this client: "${auth.client.name}"${auth.client.expiresAt === null ? '' : `, its token expires on ${localDate(auth.client.expiresAt)} (the owner renews it on the Clients page)`}`
+    : '';
+  return `account: ${auth.account.email}${client}`;
+}
 
 function formatLines(
   head: string,
@@ -238,11 +302,13 @@ async function statusRemote(
   await Promise.all(Array.from({ length: Math.min(8, queue.length) }, worker));
   behind.sort();
   const { uncommitted: _serverUncommitted, ...rest } = status;
+  const auth = await authRecord(remote.client);
   const record = {
     mode: 'remote' as const,
     server: remote.target.server,
     brainId: remote.target.brainId,
     workFolder: remote.folder.root,
+    auth,
     ...rest,
     workingFolder: { edited, new: created, behind, missing },
   };
@@ -259,6 +325,7 @@ async function statusRemote(
     } as unknown as StatusRecord);
     return [
       `brain: ${r.brainId} on ${r.server} (remote)`,
+      authLine(r.auth),
       `working folder: ${r.workFolder}`,
       ...local.slice(1, 4),
       ...formatLines('edited', edited, show, ' not committed (somememos commit -m "<why>")'),

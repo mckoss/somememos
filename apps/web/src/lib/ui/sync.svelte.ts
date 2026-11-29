@@ -3,6 +3,7 @@
 // Sync itself runs in the worker (#lib/brain/sync-controller.ts).
 
 import type { SyncView } from '#lib/brain/host.ts';
+import { loadMe } from './auth.svelte.ts';
 import { host } from './brain.svelte.ts';
 
 export const syncState = $state({
@@ -31,6 +32,14 @@ export function startSync(): () => void {
       });
       syncState.view = await h.sync.status();
       syncState.revision += 1;
+      // Back from signing in again: a sync stopped by an ended session carries on.
+      const kind = syncState.view.problem?.kind;
+      if (syncState.view.via === 'session' && (kind === 'auth' || kind === 'account-mismatch')) {
+        const me = await loadMe();
+        if (me?.mode === 'accounts' && me.signedIn && me.via === 'session') {
+          await h.sync.hint('signed-in');
+        }
+      }
     } catch {
       // The brain didn't open; the layout says so.
     }
@@ -70,6 +79,10 @@ export async function refreshSync(): Promise<void> {
     // Keep the last known status.
   }
 }
+
+/** True when sync stopped because this browser's sign-in ended (accounts mode). */
+export const needsSignIn = (view: SyncView | null): boolean =>
+  view !== null && view.via === 'session' && view.problem?.kind === 'auth';
 
 /** Short words for the indicator. */
 export const INDICATOR_LABEL: Record<SyncView['indicator'], string> = {

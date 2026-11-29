@@ -5,6 +5,7 @@
 // the implementation behind this file can change without touching the UI.
 import type { engine, indexing } from '@somememos/core';
 import type {
+  ClientLabels,
   BlogSettingsInput,
   BlogSettingsView,
   BlogSlugCheck,
@@ -106,8 +107,8 @@ export interface BrainChange {
 export interface SyncHost {
   /** Whether this origin's server offers sync (`GET /api/health`). Needs no token. */
   probe(): Promise<ServerAvailability>;
-  /** The brains a token can see. The token is used for this call only. */
-  listBrains(token: string): Promise<RemoteBrain[]>;
+  /** The brains a token can see (null: the signed-in account's). The token is used for this call only. */
+  listBrains(token: string | null): Promise<RemoteBrain[]>;
   /** What connecting would do, before anything changes. */
   plan(request: ConnectRequest): Promise<ConnectPlan>;
   /**
@@ -127,7 +128,18 @@ export interface SyncHost {
   /** After the server turned out to be behind this device: compare everything afresh. */
   startOver(): Promise<SyncView>;
   /** Tells sync that the browser came back online, or the app became visible after a while. */
-  hint(kind: 'online' | 'visible'): Promise<void>;
+  /**
+   * Tells sync that the browser came back online, that the app became
+   * visible after a while, or that the browser signed in again (a sync
+   * stopped by an ended session carries on).
+   */
+  hint(kind: 'online' | 'visible' | 'signed-in'): Promise<void>;
+  /**
+   * The last known names of the account's clients (accounts mode), for the
+   * change log and a note's history; with `refresh`, asked of the server
+   * first when it can be reached. Works offline.
+   */
+  clients(refresh?: boolean): Promise<ClientLabels>;
   /** Conflict copies, each with the server's version beside it. */
   conflicts(): Promise<SyncConflictView[]>;
   /** Keeps this device's text, the server's, or both (the conflict copy, by its note id). */

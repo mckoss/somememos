@@ -6,18 +6,171 @@
 // their owner (`server_brains.owner_id`), so real accounts can replace the
 // token check without changing the routes or the data.
 
-import { createHash, timingSafeEqual } from 'node:crypto';
+//
+// Accounts mode (./accounts.ts) authorizes a request by a client token
+// (`Authorization: Bearer smm_…`) or a session cookie; `userId` is then the
+// account's id, and brains are scoped to it.
 
-/** The one user of a single-user server. */
+import { createHash, timingSafeEqual } from 'node:crypto';
+import type { AccountInfo, Accounts, ClientInfo } from './accounts.js';
+import { HttpError } from './errors.js';
+
+/**
+ * The one user of a single-user server. Brains with this owner have no
+ * account: a single-user server reaches only them, an accounts server none
+ * of them (until the owner's account adopts them).
+ */
 export const OWNER_ID = 'owner';
 
+/**
+ * The session cookie of accounts mode, by its plain name: over https it is
+ * `__Host-somememos_session` (`cookieName`).
+ */
+export const SESSION_COOKIE = 'somememos_session';
+
+/** True when `url` is plain-http localhost (tests): cookies then go without `Secure` or `__Host-`. */
+export function insecureLocal(url: URL): boolean {
+  return url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+}
+
+/**
+ * A cookie's name on the site of `url`: `__Host-<name>` wherever cookies are
+ * `Secure` (everywhere but plain-http localhost), so that only this host,
+ * over https, can set it; a sibling subdomain or a plain-http response
+ * cannot plant one. The plain name is never read there.
+ */
+export function cookieName(url: URL, name: string): string {
+  return insecureLocal(url) ? name : `__Host-${name}`;
+}
+
+/** Every value of cookie `name` in the request, in order. */
+export function cookieValues(request: Request, name: string): string[] {
+  const header = request.headers.get('cookie');
+  if (!header) return [];
+  const values: string[] = [];
+  for (const part of header.split(';')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    if (part.slice(0, i).trim() === name) values.push(part.slice(i + 1).trim());
+  }
+  return values;
+}
+
+/**
+ * The value of this site's cookie `name` (by its plain name; see
+ * `cookieName`), or null. A request that carries it more than once is
+ * refused (400 `duplicate-cookie`): which one the browser meant is unknown,
+ * and a second one is how a planted cookie would show.
+ */
+export function siteCookie(request: Request, name: string): string | null {
+  const values = cookieValues(request, cookieName(new URL(request.url), name));
+  if (values.length > 1) {
+    throw new HttpError(
+      400,
+      'duplicate-cookie',
+      "the request carries this site's cookie more than once: clear this site's cookies and sign in again",
+    );
+  }
+  return values[0] || null;
+}
+
 export interface Principal {
+  /** The owner brains are scoped to: `OWNER_ID`, or an account id. */
   readonly userId: string;
+  /** How the request was authorized. Absent: the environment token (single-user). */
+  readonly via?: 'session' | 'token';
+  readonly account?: AccountInfo;
+  /** The authenticated client (accounts mode). */
+  readonly client?: ClientInfo;
 }
 
 export interface Authorizer {
   /** The user a request acts for, or null when it carries no valid credential. */
-  authorize(request: Request): Principal | null | Promise<Principal | null>;
+  authorize(
+    request: Request,
+    info?: { readonly clientAddress?: string },
+  ): Principal | null | Promise<Principal | null>;
+}
+
+/**
+ * Accounts mode: a client token in the `Authorization` header, else the
+ * session cookie. A request with an `Authorization` header is judged by it
+ * alone (a bad token never falls back to a cookie). With `allowedEmails`
+ * (`SOMEMEMOS_ALLOWED_EMAILS`), an account whose address is not on the list
+ * is refused on every request, by session or token alike: taking an address
+ * off the list cuts its account off at once, and putting it back restores it.
+ */
+export function accountsAuthorizer(
+  accounts: Accounts,
+  allowedEmails: readonly string[] | null = null,
+): Authorizer {
+  const allowed = (account: AccountInfo) =>
+    allowedEmails === null || allowedEmails.includes(account.email.toLowerCase());
+  return {
+    async authorize(request, info = {}) {
+      const address = info.clientAddress ?? 'unknown';
+      if (request.headers.has('authorization')) {
+        const token = bearerToken(request);
+        if (token === null) return null;
+        const found = await accounts.tokenClient(token, address);
+        return found && allowed(found.account)
+          ? { userId: found.account.id, via: 'token', ...found }
+          : null;
+      }
+      const cookie = siteCookie(request, SESSION_COOKIE);
+      if (cookie === null) return null;
+      const found = await accounts.session(cookie, address);
+      return found && allowed(found.account)
+        ? { userId: found.account.id, via: 'session', account: found.account, client: found.client }
+        : null;
+    },
+  };
+}
+
+/**
+ * Counts requests per key in fixed one-minute windows: the per-account
+ * request limit and the per-address limit of the sign-in endpoints. In
+ * memory, per process.
+ */
+export class WindowLimiter {
+  private readonly limit: number;
+  private readonly windowMs: number;
+  private readonly now: () => number;
+  private windowStart = 0;
+  private readonly counts = new Map<string, number>();
+
+  constructor(limit: number, options: { windowMs?: number; now?: () => number } = {}) {
+    this.limit = limit;
+    this.windowMs = options.windowMs ?? 60_000;
+    this.now = options.now ?? Date.now;
+  }
+
+  private roll(): number {
+    const t = this.now();
+    if (t - this.windowStart >= this.windowMs) {
+      this.windowStart = t;
+      this.counts.clear();
+    }
+    return t;
+  }
+
+  private wait(t: number): number {
+    return Math.max(1, Math.ceil((this.windowStart + this.windowMs - t) / 1000));
+  }
+
+  /** Counts one request for `key`; the seconds to wait when it is over the limit, else 0. */
+  take(key: string): number {
+    const t = this.roll();
+    const n = (this.counts.get(key) ?? 0) + 1;
+    this.counts.set(key, n);
+    return n <= this.limit ? 0 : this.wait(t);
+  }
+
+  /** The seconds to wait when `key` has used up its window, else 0; counts nothing. */
+  peek(key: string): number {
+    const t = this.roll();
+    return (this.counts.get(key) ?? 0) < this.limit ? 0 : this.wait(t);
+  }
 }
 
 /** SHA-256 digests of the accepted tokens. */

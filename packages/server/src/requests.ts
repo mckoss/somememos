@@ -262,3 +262,57 @@ export function parseQuery<S extends v.GenericSchema>(
 ): v.InferOutput<S> {
   return parseRequest(schema, queryOf(params), fieldCodes(), 'the query');
 }
+
+// ---------------------------------------------------------------------------
+// Accounts mode: device approval and clients (./auth-routes.ts)
+
+const NAME = 'must be a client name: 1 to 100 characters';
+/** A client's name, as the owner gives it. */
+export const ClientNameSchema = v.pipe(
+  v.string(NAME),
+  v.check((s) => s.trim().length >= 1 && s.length <= 100, NAME),
+);
+const DAYS = 'must be 30, 90 or 365';
+/** A token client's expiry, in days. */
+export const ExpiryDaysSchema = v.pipe(
+  v.number(DAYS),
+  v.check((n) => n === 30 || n === 90 || n === 365, DAYS),
+  v.transform((n) => n as 30 | 90 | 365),
+);
+/** `POST /api/auth/device`: what the CLI says it is (shown to the owner as unverified). */
+export const DeviceStartBody = sync.jsonObject(
+  v.strictObject({
+    machine: v.optional(
+      v.pipe(v.string('must be a string'), v.maxLength(100, 'must be at most 100 characters')),
+    ),
+  }),
+);
+/** `POST /api/auth/device/token`: the CLI's poll. */
+export const DeviceTokenBody = sync.jsonObject(
+  v.strictObject({
+    deviceCode: v.pipe(
+      v.string('must be the device code'),
+      v.minLength(1, 'must be the device code'),
+      v.maxLength(200, 'must be the device code'),
+    ),
+  }),
+);
+/** `POST /api/clients`: a token to copy. */
+export const ClientCreateBody = sync.jsonObject(
+  v.strictObject({ name: ClientNameSchema, expiresInDays: v.optional(ExpiryDaysSchema) }),
+);
+/** `POST /api/clients/{id}/rename`. */
+export const ClientRenameBody = sync.jsonObject(v.strictObject({ name: ClientNameSchema }));
+/** `POST /api/clients/{id}/renew`. */
+export const ClientRenewBody = sync.jsonObject(
+  v.strictObject({ expiresInDays: v.optional(ExpiryDaysSchema) }),
+);
+const CLIENT = 'must be a client id';
+/** `?client=` on the change log and note history: a client id. */
+export const ClientQuery = v.object({
+  client: v.pipe(
+    v.optional(v.string()),
+    v.transform(blank),
+    v.check((s) => s === undefined || /^c_[0-9a-z]{26}$/.test(s), CLIENT),
+  ),
+});

@@ -73,6 +73,8 @@ self.addEventListener('fetch', (event) => {
   if (target.origin !== scope.origin) return;
   // Public blog pages are the server's, not the app's: never cached, never the offline shell.
   if (target.pathname.startsWith(url('blog/'))) return;
+  // So are the sign-in pages (accounts mode): never the offline shell, never cached.
+  if (target.pathname.startsWith(url('auth/'))) return;
 
   if (precached.has(target.pathname) && target.pathname !== shellPath) {
     event.respondWith((async () => (await fromCache(target.pathname)) ?? fetch(request))());

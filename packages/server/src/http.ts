@@ -42,6 +42,12 @@
 //   GET    /api/brains/{b}/blog/slug?slug=                       → { slug, available, taken, problem }
 //   GET    /api/brains/{b}/blog/address?path=                    → { url } (null unless the blog is on and path is a post)
 //
+// Accounts mode (./auth-routes.ts) adds `/auth/…` (sign-in pages and device
+// approval), `GET /api/auth/me`, `POST /api/auth/sign-out`,
+// `POST /api/auth/device[/token]` and `/api/clients…`; there every request
+// is authorized by a session cookie or a client token, brains are resolved
+// within the account, and every record is bound to the authenticated client.
+//
 // `{ref}` is a note id (`n_…`) or a note path (`a/Name.md`, a link's path
 // reaching its note). Text in these routes is **visible** text (links by
 // name); the sync route alone carries the stored form. Every brain route
@@ -68,13 +74,26 @@
 //
 // Errors are `{ error: { code, message, path? } }` with a proper status.
 // Cross-origin browser requests are refused: there are no CORS headers, and
-// a request whose Origin is another host gets 403.
+// a request whose Origin is another host (in accounts mode, another origin:
+// scheme, host and port) gets 403.
 
 import { VERSION, engine as coreEngine, markdown, names, storage, sync } from '@somememos/core';
 import { ensureMigrated, MIGRATIONS } from '@somememos/pg-store';
 import pg from 'pg';
-import type * as v from 'valibot';
-import { FailureLimiter, tokenAuthorizer, type Authorizer } from './auth.js';
+import { Accounts } from './accounts.js';
+import {
+  FailureLimiter,
+  SESSION_COOKIE,
+  WindowLimiter,
+  accountsAuthorizer,
+  siteCookie,
+  tokenAuthorizer,
+  type Authorizer,
+  type Principal,
+} from './auth.js';
+import { messagePage } from './auth-pages.js';
+import { AuthRoutes, sameOrigin, sameSite } from './auth-routes.js';
+import { OidcClient } from './oidc.js';
 import { PublicBlogs } from './blog.js';
 import { parseBlogSettings, readBlogSettings, writeBlogSettings } from './blog-settings.js';
 import { checkBlogSlug, postAddress } from './blog-owner.js';
@@ -84,9 +103,16 @@ import {
   BrainError,
   BrainService,
   CLIENT_ID,
+  type RequestOptions,
   type BrainContext,
 } from './brains.js';
-import { loadServerConfig, type ServerConfig } from './config.js';
+import {
+  type AuthMode,
+  DEFAULT_LIMITS,
+  DEFAULT_SESSION_MAX_DAYS,
+  loadServerConfig,
+  type ServerConfig,
+} from './config.js';
 import { ENGINE_ERROR_STATUS, HttpError } from './errors.js';
 import { noteHistory, pastVersion } from './history.js';
 import {
@@ -97,8 +123,10 @@ import {
   wireName,
 } from './server-names.js';
 import { parseSyncRequest, runSync } from './sync.js';
+import { SMALL_BODY, body, errorResponse, json, readJson } from './respond.js';
 import {
   AddressQuery,
+  ClientQuery,
   CommitIdSchema,
   CreateBrainBody,
   DeleteQuery,
@@ -120,7 +148,6 @@ import {
   SearchQuery,
   SlugQuery,
   VersionQuery,
-  fieldCodes,
   parseQuery,
   parseRequest,
 } from './requests.js';
@@ -161,68 +188,11 @@ export interface AppOptions {
   readonly log?: Pick<Console, 'error' | 'info' | 'warn'>;
 }
 
+/** How long a browser keeps to https for this site once told (one year). */
+export const HSTS_SECONDS = 365 * 24 * 3600;
+
 /** The header every brain route answers with: the mutation number the response reflects. */
 export const MUTATION_HEADER = 'X-Somememos-Mutation';
-
-const JSON_HEADERS = {
-  'content-type': 'application/json; charset=utf-8',
-  'cache-control': 'no-store',
-  'x-content-type-options': 'nosniff',
-  [sync.PROTOCOL_HEADER.toLowerCase()]: String(sync.SYNC_PROTOCOL_VERSION),
-};
-
-function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
-  return new Response(JSON.stringify(body), { status, headers: { ...JSON_HEADERS, ...headers } });
-}
-
-function errorResponse(
-  status: number,
-  code: string,
-  message: string,
-  extra: object = {},
-  headers = {},
-) {
-  return json(status, { error: { code, message, ...extra } }, headers);
-}
-
-/** The request body as JSON, refusing a body over `limit` bytes or not declared as JSON. */
-async function readJson(request: Request, limit: number): Promise<unknown> {
-  const type = request.headers.get('content-type') ?? '';
-  if (!/^application\/json\b/i.test(type)) {
-    throw new HttpError(
-      415,
-      'unsupported-media-type',
-      'send a JSON body (Content-Type: application/json)',
-    );
-  }
-  const declared = Number(request.headers.get('content-length') ?? NaN);
-  if (Number.isFinite(declared) && declared > limit) {
-    throw new HttpError(413, 'too-large', `the request body is larger than ${limit} bytes`);
-  }
-  if (!request.body) throw new HttpError(400, 'invalid-request', 'the request has no body');
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > limit) {
-      await reader.cancel().catch(() => undefined);
-      throw new HttpError(413, 'too-large', `the request body is larger than ${limit} bytes`);
-    }
-    chunks.push(value);
-  }
-  try {
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
-    return JSON.parse(text);
-  } catch {
-    throw new HttpError(400, 'invalid-json', 'the request body is not valid UTF-8 JSON');
-  }
-}
-
-/** Small bodies (everything but sync and change sets). */
-const SMALL_BODY = sync.SYNC_LIMITS.maxNoteBytes * 2 + 64 * 1024;
 
 function decodeSegments(segments: readonly string[]): string[] {
   try {
@@ -243,19 +213,21 @@ function noteRef(segments: readonly string[]): string {
   );
 }
 
-/** A request body checked by `schema`, with the usual codes (./requests.ts). */
-const body = async <S extends v.GenericSchema>(
-  request: Request,
-  schema: S,
-): Promise<v.InferOutput<S>> =>
-  parseRequest(schema, await readJson(request, SMALL_BODY), fieldCodes());
-
 /** `value` with its `namesRevision` (if it has one) set to the server's mutation number. */
 function atMutation<T>(value: T, mutation: number): T {
   if (value !== null && typeof value === 'object' && 'namesRevision' in value) {
     return { ...value, namesRevision: mutation };
   }
   return value;
+}
+
+/** True when `origin` names the host of `url` (a single-user server's same-site check). */
+function sameHost(origin: string, url: URL): boolean {
+  try {
+    return new URL(origin).host === url.host;
+  } catch {
+    return false; // "null" (a sandboxed page or file) or garbage
+  }
 }
 
 /** Removes `undefined` entries, for options objects under `exactOptionalPropertyTypes`. */
@@ -274,11 +246,16 @@ export function createApp(options: AppOptions): App {
     options.pool ??
     (config?.databaseUrl ? new pg.Pool({ connectionString: config.databaseUrl, max: 10 }) : null);
   pool?.on('error', (error) => log.error(`somememos: database connection error: ${error.message}`));
+  const mode: AuthMode = config?.mode ?? 'single';
+  const limits = config?.limits ?? DEFAULT_LIMITS;
+  const clock = options.now ?? storage.unixNow;
   const service =
     pool && config?.dataDir
       ? new BrainService({
           pool,
           dataDir: config.dataDir,
+          log,
+          ...(mode === 'accounts' ? { limits } : {}),
           ...(options.now ? { now: options.now } : {}),
           ...(options.beforeDatabaseCommit
             ? { beforeDatabaseCommit: options.beforeDatabaseCommit }
@@ -288,10 +265,39 @@ export function createApp(options: AppOptions): App {
   const blogs = service
     ? new PublicBlogs({ pool: service.pool, repoDir: (id) => service.repoDir(id) })
     : null;
-  const authorizer = options.authorizer ?? (config ? tokenAuthorizer(config.tokens) : null);
+  const accounts =
+    mode === 'accounts' && service
+      ? new Accounts({
+          pool: service.pool,
+          now: clock,
+          sessionMaxSeconds: (config?.sessionMaxDays ?? DEFAULT_SESSION_MAX_DAYS) * 86400,
+        })
+      : null;
+  const oidc = mode === 'accounts' && config?.oidc ? new OidcClient(config.oidc) : null;
+  const authorizer =
+    options.authorizer ??
+    (accounts
+      ? accountsAuthorizer(accounts, config?.allowedEmails ?? null)
+      : config
+        ? tokenAuthorizer(config.tokens)
+        : null);
   const limiter = options.limiter ?? new FailureLimiter();
   const pageSize = config?.pageSize ?? 2000;
-  const clock = options.now ?? storage.unixNow;
+  const requestLimiter = new WindowLimiter(limits.requestsPerMinute);
+  const authRoutes = new AuthRoutes({
+    mode,
+    accounts,
+    oidc,
+    service,
+    authorizer,
+    allowedEmails: config?.allowedEmails ?? null,
+    ownerEmail: config?.ownerEmail ?? null,
+    authLimiter: new WindowLimiter(limits.authRequestsPerMinute),
+    guessLimiter: new WindowLimiter(10, { windowMs: 10 * 60_000 }),
+    failures: limiter,
+    now: clock,
+    log,
+  });
 
   const unavailable = (): Response | null => {
     if (problems) {
@@ -333,6 +339,8 @@ export function createApp(options: AppOptions): App {
         ...body,
         status: ok ? 'ok' : 'migrations-pending',
         database: { configured: true, connected: true, migration: { current, expected } },
+        // How requests are authorized: the environment token, or accounts (no secrets).
+        auth: { mode },
       });
     } catch (error) {
       const code = (error as { code?: string }).code;
@@ -351,11 +359,19 @@ export function createApp(options: AppOptions): App {
     }
   };
 
-  const route = async (request: Request, segments: string[], owner: string): Promise<Response> => {
+  const route = async (
+    request: Request,
+    segments: string[],
+    principal: Principal,
+  ): Promise<Response> => {
     const svc = service as BrainService;
+    const owner = principal.userId;
     const method = request.method;
     const url = new URL(request.url);
     const params = url.searchParams;
+    // Accounts mode: the authenticated client, which every record of this request is bound to.
+    const authClient = principal.client;
+    const account = principal.account;
 
     if (segments.length === 1) {
       if (method === 'GET') return json(200, { brains: await svc.list(owner) });
@@ -373,12 +389,42 @@ export function createApp(options: AppOptions): App {
       throw new HttpError(400, 'invalid-argument', 'X-Somememos-Client must be a client id');
     }
     const clientId = clientHeader ?? undefined;
-    const brainOptions = clientId ? { clientId } : {};
-    const withBrain = <T>(fn: (ctx: BrainContext) => Promise<T>): Promise<AtMutation<T>> =>
-      svc.withBrainAt(owner, brainId, brainOptions, fn);
+    /** Binds the copy ids a request names to its authenticated client (403 `client-mismatch`). */
+    const bind = async (ids: Iterable<string>) => {
+      if (accounts && account && authClient) await accounts.bindCopies(account.id, authClient, ids);
+    };
+    const brainOptions: RequestOptions = {
+      ...(clientId ? { clientId } : {}),
+      ...(authClient ? { authClient: authClient.id } : {}),
+    };
+    let bound = false;
+    const bindHeader = async () => {
+      if (!bound && clientId !== undefined) await bind([clientId]);
+      bound = true;
+    };
+    const withBrain = async <T>(fn: (ctx: BrainContext) => Promise<T>): Promise<AtMutation<T>> => {
+      await bindHeader();
+      return svc.withBrainAt(owner, brainId, brainOptions, fn);
+    };
     // A pure read that logs nothing: no brain lock, no repository check (brains.ts).
-    const readBrain = <T>(fn: (ctx: BrainContext) => Promise<T>): Promise<AtMutation<T>> =>
-      svc.readBrainAt(owner, brainId, brainOptions, fn);
+    const readBrain = async <T>(
+      fn: (ctx: BrainContext) => Promise<T>,
+      extra: RequestOptions = {},
+    ): Promise<AtMutation<T>> => {
+      await bindHeader();
+      return svc.readBrainAt(owner, brainId, { ...brainOptions, ...extra }, fn);
+    };
+    /** Who made each change (accounts mode): the authenticated client's id and current name. */
+    const attribution = async (ids: readonly (string | null)[]) => {
+      const names =
+        account && accounts
+          ? await accounts.clientNames(
+              account.id,
+              ids.filter((i): i is string => i !== null),
+            )
+          : new Map<string, string>();
+      return (id: string | null) => (id === null ? null : { id, name: names.get(id) ?? null });
+    };
     /** A JSON answer from a brain request: its mutation in the header and in `namesRevision`. */
     const answer = <T>(done: AtMutation<T>, status?: number | ((result: T) => number)) =>
       json(
@@ -407,10 +453,23 @@ export function createApp(options: AppOptions): App {
         await readJson(request, sync.SYNC_LIMITS.maxRequestBytes),
         clock(),
       );
+      // Every client the request writes under must be the authenticated one's:
+      // the header's and the request's at once, the records' in the brain's
+      // transaction (only those it does not hold yet; ./sync.ts).
+      bound = true;
+      await bind([
+        ...(clientId !== undefined ? [clientId] : []),
+        ...(parsed.client !== undefined ? [parsed.client] : []),
+      ]);
       return answer(
         await withBrain(async (ctx) => {
           await checkSyncConfigRevision(ctx, parsed.configRevision);
-          return runSync(ctx, parsed, pageSize);
+          return runSync(
+            ctx,
+            parsed,
+            pageSize,
+            authClient ? { bindClients: true, defaultClient: authClient.id, bind } : {},
+          );
         }),
       );
     }
@@ -473,22 +532,22 @@ export function createApp(options: AppOptions): App {
     if (action === 'blog' && tail.length === 1 && (tail[0] === 'slug' || tail[0] === 'address')) {
       // The owner's slug check and a post's public address (./blog-owner.ts).
       allow('GET');
-      await svc.get(owner, brainId);
+      const key = await svc.keyOf(owner, brainId);
       if (tail[0] === 'slug') {
         const { slug } = parseQuery(SlugQuery, params);
-        return json(200, await checkBlogSlug(svc.pool, brainId, slug));
+        return json(200, await checkBlogSlug(svc.pool, key, slug));
       }
       const { path } = parseQuery(AddressQuery, params);
-      return json(200, await postAddress(svc.pool, brainId, path));
+      return json(200, await postAddress(svc.pool, key, path));
     }
 
     if (action === 'blog' && tail.length === 0) {
       // The brain's blog settings (./blog-settings.ts); the owner only.
       allow('GET', 'PUT');
-      await svc.get(owner, brainId);
-      if (method === 'GET') return json(200, await readBlogSettings(svc.pool, brainId));
+      const key = await svc.keyOf(owner, brainId);
+      if (method === 'GET') return json(200, await readBlogSettings(svc.pool, key));
       const settings = parseBlogSettings(await readJson(request, SMALL_BODY));
-      return json(200, await writeBlogSettings(svc.pool, brainId, settings, clock()));
+      return json(200, await writeBlogSettings(svc.pool, key, settings, clock()));
     }
 
     if (action === 'notes' && tail.length > 0) {
@@ -499,8 +558,33 @@ export function createApp(options: AppOptions): App {
         allow('GET');
         const ref = noteRef(decoded.slice(0, -1));
         const { limit } = parseQuery(HistoryQuery, params);
+        const { client: only } = parseQuery(ClientQuery, params);
         return answer(
-          await readBrain(async (ctx) => noteHistory(ctx, await noteIdOf(ctx, ref), limit)),
+          await readBrain(async (ctx) => {
+            const id = await noteIdOf(ctx, ref);
+            const history = await noteHistory(ctx, id, limit);
+            if (!accounts) return history;
+            // Accounts mode: who made each version and name change, and the filter by client.
+            const rows = await ctx.query<{ mutation: string; auth_client: string | null }>(
+              `SELECT mutation, auth_client FROM note_versions WHERE brain_id = $1 AND note = $2
+               UNION ALL
+               SELECT mutation, auth_client FROM events WHERE brain_id = $1 AND kind = 'name' AND item = $2
+                 AND mutation IS NOT NULL`,
+              [ctx.brainId, id],
+            );
+            const byMutation = new Map(rows.map((r) => [Number(r.mutation), r.auth_client]));
+            const of = await attribution([...byMutation.values()]);
+            const keep = (m: number) => only === undefined || byMutation.get(m) === only;
+            return {
+              ...history,
+              versions: history.versions
+                .filter((v) => keep(v.mutation))
+                .map((v) => ({ ...v, by: of(byMutation.get(v.mutation) ?? null) })),
+              names: history.names
+                .filter((n) => keep(n.mutation))
+                .map((n) => ({ ...n, by: of(byMutation.get(n.mutation) ?? null) })),
+            };
+          }),
         );
       }
       if (decoded.length > 2 && decoded.at(-2) === 'versions') {
@@ -681,10 +765,33 @@ export function createApp(options: AppOptions): App {
       case 'log': {
         allow('GET');
         const { note, op, since, until, limit, all, q: query } = parseQuery(LogQuery, params);
+        const { client: only } = parseQuery(ClientQuery, params);
+        if (!accounts) {
+          return answer(
+            await readBrain(async (ctx) => ({
+              changes: await ctx.engine.log(defined({ note, op, query, since, until, limit, all })),
+            })),
+          );
+        }
+        // Accounts mode: each change says which client made it, and `client` filters by it.
         return answer(
-          await readBrain(async (ctx) => ({
-            changes: await ctx.engine.log(defined({ note, op, query, since, until, limit, all })),
-          })),
+          await readBrain(
+            async (ctx) => {
+              const changes = await ctx.engine.log(
+                defined({ note, op, query, since, until, limit, all }),
+              );
+              const rows = changes.length
+                ? await ctx.query<{ id: string; auth_client: string | null }>(
+                    'SELECT id, auth_client FROM changes WHERE brain_id = $1 AND id = ANY($2::text[])',
+                    [ctx.brainId, changes.map((c) => c.id)],
+                  )
+                : [];
+              const byId = new Map(rows.map((r) => [r.id, r.auth_client]));
+              const of = await attribution([...byId.values()]);
+              return { changes: changes.map((c) => ({ ...c, by: of(byId.get(c.id) ?? null) })) };
+            },
+            only !== undefined ? { changesBy: only } : {},
+          ),
         );
       }
       case 'status':
@@ -721,7 +828,7 @@ export function createApp(options: AppOptions): App {
     }
   };
 
-  const handle = async (request: Request, info: RequestInfo = {}): Promise<Response> => {
+  const handleRequest = async (request: Request, info: RequestInfo = {}): Promise<Response> => {
     let url: URL;
     try {
       url = new URL(request.url);
@@ -729,43 +836,28 @@ export function createApp(options: AppOptions): App {
       return errorResponse(400, 'invalid-request', 'bad URL');
     }
     const raw = url.pathname.replace(/\/+$/, '').split('/').slice(1); // ['api', ...]
+    // Sign-in pages (accounts mode): HTML and redirects, with their own checks.
+    if (raw[0] === 'auth') {
+      if (unavailable()) {
+        return messagePage(503, 'Sign-in is unavailable', 'This server has no working database.');
+      }
+      return authRoutes.page(request, raw.slice(1), info.clientAddress ?? 'unknown');
+    }
     if (raw[0] !== 'api') return errorResponse(404, 'not-found', 'no such route');
     const segments = raw.slice(1);
-    try {
-      // Same origin only: browsers on other origins get no CORS headers, and
-      // a cross-origin request that would not need a preflight is refused here.
-      const origin = request.headers.get('origin');
-      if (origin !== null) {
-        let host: string | null = null;
-        try {
-          host = new URL(origin).host;
-        } catch {
-          host = null; // "null" (a sandboxed page or file) or garbage
-        }
-        if (host !== url.host)
-          throw new HttpError(403, 'cross-origin', 'cross-origin requests are not allowed');
-      }
-      if (request.method === 'OPTIONS') {
-        throw new HttpError(405, 'method-not-allowed', 'cross-origin requests are not allowed');
-      }
+    const address = info.clientAddress ?? 'unknown';
 
-      if (segments.length === 1 && segments[0] === 'health') {
-        if (request.method !== 'GET' && request.method !== 'HEAD') {
-          throw new HttpError(405, 'method-not-allowed', 'use GET', { allow: 'GET' });
-        }
-        return await health();
-      }
-      if (segments[0] !== 'brains') throw new HttpError(404, 'not-found', 'no such route');
-
-      // Protocol 2 only, refused plainly before anything else is read (an
-      // older client must not be half understood).
-      const problem = sync.protocolProblem(request.headers.get(sync.PROTOCOL_HEADER));
-      if (problem !== null) throw new HttpError(426, sync.PROTOCOL_MISMATCH, problem);
-
-      const down = unavailable();
-      if (down) return down;
-
-      const address = info.clientAddress ?? 'unknown';
+    /**
+     * The request's principal: failed credentials are counted and throttled
+     * per address; in accounts mode each account is rate-limited, and a
+     * cookie-authenticated request that changes state must come from this
+     * site. `optional`: a request with no credential at all answers null.
+     */
+    const authenticate = async (optional: boolean): Promise<Principal | null> => {
+      const presented =
+        request.headers.has('authorization') ||
+        (mode === 'accounts' && siteCookie(request, SESSION_COOKIE) !== null);
+      if (optional && !presented) return null;
       const admission = limiter.admit(address);
       if (admission.kind === 'refuse') {
         throw new HttpError(429, 'too-many-attempts', 'too many failed attempts; try again later', {
@@ -775,7 +867,7 @@ export function createApp(options: AppOptions): App {
       // A throttled address waits for its turn before its token is compared,
       // so it learns nothing sooner by giving up on a slow answer.
       if (admission.delayMs > 0) await new Promise((r) => setTimeout(r, admission.delayMs));
-      const principal = await (authorizer as Authorizer).authorize(request);
+      const principal = await (authorizer as Authorizer).authorize(request, info);
       if (!principal) {
         limiter.fail(address);
         if (limiter.throttled(address)) {
@@ -788,14 +880,78 @@ export function createApp(options: AppOptions): App {
             },
           );
         }
-        throw new HttpError(401, 'unauthorized', 'a valid bearer token is required', {
-          'www-authenticate': 'Bearer realm="somememos"',
-        });
+        if (optional) return null;
+        throw new HttpError(
+          401,
+          'unauthorized',
+          mode === 'accounts'
+            ? 'sign in, or send a valid client token as a bearer token'
+            : 'a valid bearer token is required',
+          { 'www-authenticate': 'Bearer realm="somememos"' },
+        );
       }
+      if (principal.via !== undefined) {
+        const wait = requestLimiter.take(principal.userId);
+        if (wait > 0) {
+          throw new HttpError(
+            429,
+            'rate-limited',
+            'too many requests for this account; slow down',
+            {
+              'retry-after': String(wait),
+            },
+          );
+        }
+        const safe = request.method === 'GET' || request.method === 'HEAD';
+        if (principal.via === 'session' && !safe && !sameSite(request)) {
+          throw new HttpError(403, 'cross-origin', 'cross-origin requests are not allowed');
+        }
+      }
+      return principal;
+    };
+    try {
+      // Same origin only: browsers on other origins get no CORS headers, and
+      // a cross-origin request that would not need a preflight is refused here.
+      // Accounts mode compares the whole origin (scheme, host and port); a
+      // single-user server, as before, the host.
+      const origin = request.headers.get('origin');
+      if (
+        origin !== null &&
+        !(mode === 'accounts' ? sameOrigin(origin, url) : sameHost(origin, url))
+      ) {
+        throw new HttpError(403, 'cross-origin', 'cross-origin requests are not allowed');
+      }
+      if (request.method === 'OPTIONS') {
+        throw new HttpError(405, 'method-not-allowed', 'cross-origin requests are not allowed');
+      }
+
+      if (segments.length === 1 && segments[0] === 'health') {
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          throw new HttpError(405, 'method-not-allowed', 'use GET', { allow: 'GET' });
+        }
+        return await health();
+      }
+      if (segments[0] === 'auth' || segments[0] === 'clients') {
+        // Sign-in state, device approval and clients (./auth-routes.ts): no protocol header.
+        const down = unavailable();
+        if (down) return down;
+        return await authRoutes.api(request, segments, address, authenticate);
+      }
+      if (segments[0] !== 'brains') throw new HttpError(404, 'not-found', 'no such route');
+
+      // Protocol 2 only, refused plainly before anything else is read (an
+      // older client must not be half understood).
+      const problem = sync.protocolProblem(request.headers.get(sync.PROTOCOL_HEADER));
+      if (problem !== null) throw new HttpError(426, sync.PROTOCOL_MISMATCH, problem);
+
+      const down = unavailable();
+      if (down) return down;
+
+      const principal = (await authenticate(false)) as Principal;
       return await route(
         request,
         decodeSegments(segments.slice(0, 2)).concat(segments.slice(2)),
-        principal.userId,
+        principal,
       );
     } catch (error) {
       if (error instanceof HttpError) {
@@ -819,6 +975,24 @@ export function createApp(options: AppOptions): App {
     }
   };
 
+  /**
+   * Accounts mode over https: every answer says to use https only from now
+   * on (`Strict-Transport-Security`), so a later plain-http request, which
+   * could plant a cookie, is never made. Not for subdomains: they are not
+   * this server's to promise.
+   */
+  const handle = async (request: Request, info: RequestInfo = {}): Promise<Response> => {
+    const response = await handleRequest(request, info);
+    if (mode === 'accounts' && request.url.startsWith('https:')) {
+      try {
+        response.headers.set('strict-transport-security', `max-age=${HSTS_SECONDS}`);
+      } catch {
+        // Immutable headers: left as they are.
+      }
+    }
+    return response;
+  };
+
   return {
     handle,
     service,
@@ -835,8 +1009,14 @@ export function createApp(options: AppOptions): App {
         return;
       }
       try {
+        for (const warning of config?.warnings ?? []) log.warn(`somememos: ${warning}`);
         await service.migrate();
         await ensureMigrated(service.pool);
+        log.info(
+          mode === 'accounts'
+            ? `somememos: accounts mode: people sign in with Google; SOMEMEMOS_TOKEN is not accepted`
+            : 'somememos: single-user mode: requests need SOMEMEMOS_TOKEN',
+        );
         log.info(`somememos ${VERSION}: database ready`);
       } catch (error) {
         log.error(`somememos: could not prepare the database: ${(error as Error).message}`);

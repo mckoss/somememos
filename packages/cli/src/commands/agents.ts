@@ -42,26 +42,46 @@ Install the one-file CLI (needs only Node 22.13 or later):
 (${INSTALL_URL_PLACEHOLDER} is a placeholder until there is a release; build
 the file with \`npm run bundle -w @somememos/cli\`.)
 
-Remote mode with no files: set three environment variables, and every
-command is a request to the server.
+How this machine gets access depends on the server:
+
+- A server with sign-in (the hosted service): run
+
+    somememos login https://brain.example.com
+
+  It prints a short code and an address. The brain's owner opens the
+  address while signed in, checks the code and this machine's name, names
+  the client and approves; the token is then kept in this user's credentials
+  file (~/.config/somememos/credentials.json, readable by this user only)
+  and never printed. Every token expires (30, 90 or 365 days, as the owner
+  chose): commands warn in its last 14 days, and the owner renews it on the
+  Clients page. A client cannot renew itself. When a command says the token
+  has expired or was revoked, run \`somememos login\` again and ask the owner
+  to approve it. \`somememos status\` shows the account, this client's name
+  and the expiry; \`somememos logout\` forgets the token here.
+- A single-user server (self-hosted, no sign-in): set SOMEMEMOS_TOKEN to its
+  access token (a secret: keep it in the session's secret store, never in a
+  file in a repository). It is used before a login.
+
+Remote mode with no files: set two environment variables (with a login, or
+SOMEMEMOS_TOKEN), and every command is a request to the server.
 
   SOMEMEMOS_SERVER    the server's URL, e.g. https://brain.example.com
-  SOMEMEMOS_BRAIN_ID  the brain's id on the server
-  SOMEMEMOS_TOKEN     the access token (a secret: keep it in the session's
-                      secret store, never in a file in a repository)
+  SOMEMEMOS_BRAIN_ID  the brain's id on the server (main for your first
+                      brain on a server with sign-in)
 
 Notes you read go to the working folder, SOMEMEMOS_WORKDIR (default
 ~/somememos/<brain id>); edit them there and commit. Optionally:
 
-  SOMEMEMOS_CLIENT_ID a readable name for this device or session, e.g.
+  SOMEMEMOS_CLIENT_ID a readable id for this device or session, e.g.
                       cloud-agent (letters, digits, '.', '_', ':' or '-');
-                      \`somememos history\` and the server's git commits show
-                      it as the author. Default: an id derived from this
-                      machine, user and working folder. Never put a secret
-                      in it.
+                      change records carry it. Default: an id derived from
+                      this machine, user and working folder. Never put a
+                      secret in it. On a server with sign-in, log and
+                      history name changes by the client the owner approved.
 
-Or make a folder a working folder once (the token still comes from
-SOMEMEMOS_TOKEN, or --token-file outside the folder; it is never stored):
+Or make a folder a working folder once (the token comes from the login,
+SOMEMEMOS_TOKEN, or --token-file outside the folder; the folder never holds
+it):
 
   somememos connect https://brain.example.com <brain-id> ~/brain --name work-laptop
   cd ~/brain && somememos hot

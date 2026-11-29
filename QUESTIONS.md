@@ -75,6 +75,16 @@ Collected while Mike was away overnight (from 2026-11-27). None of these blocked
     - Tokens last 90 days by default (30, 90 or 365 selectable). Renewal is one action by the owner on the Clients page; a client can never extend itself.
     - A client gets its token by `somememos login` and your approval of a short code, so nothing is pasted. A copy-once token from Settings is the fallback.
     - The environment token stays as single-user mode for servers with no Google client configured.
+    - Choices I gave the sign-in work on 29 November, for you to confirm:
+        - Once the Google client is configured, the environment token stops working. Agents then use their own client tokens.
+        - A client token reaches every second brain of its account, not one chosen second brain.
+        - Second brains that exist before the switch are adopted by the account whose address is in a new `SOMEMEMOS_OWNER_EMAIL` setting, the first time it signs in. Without that setting they cannot be reached after the switch.
+        - Limits per account (notes, name records, stored bytes, requests per minute) get generous defaults that the server's environment can change.
+    - Decided during the security review of sign-in (docs/security-review-2026-11-29-sign-in.md), for you to confirm:
+        - A browser session ends 180 days after sign-in even if it is used every day (and after 30 days without use, as planned).
+        - One finding was accepted, not fixed: an agent you have approved can claim another device's copy id and stop that device syncing until you revoke the agent. It can already read and change every note, so this adds little, and the Clients page shows which client holds which copy.
+        - Not built: suspending an account without deleting it, and rate limits that hold across several server processes. Both matter only once strangers can sign up.
+    - **Also needed on Railway when you switch sign-in on:** `ORIGIN` (already set) and the visitor-address settings `ADDRESS_HEADER=X-Forwarded-For` and `XFF_DEPTH=1`. I could not confirm Railway's proxy depth from here; after the switch, the approval page's "Asked from" line should show your own address, not Railway's. I can set and check these when you give me the Google client.
 
 22. **Links, preferences and skills: choices I made** (PLAN.md section 4).
     - A link is a second name pointing at a note's id. Deleting the note leaves a broken link, listed until removed; it does not delete the link or keep the text alive.
@@ -89,4 +99,10 @@ Collected while Mike was away overnight (from 2026-11-27). None of these blocked
     - A note over 2 MB stays on its own device, but its name still syncs, so other devices show it as a note with no text. Not fixed in 0.7.0; it is next on the list unless you say otherwise.
     - Converting a second brain from the old format had a bug that left some deleted notes out of the name table (scores were right; the note could not be found or restored by name). Fixed before release, with the failing case kept as a test.
     - An independent security review of the new server code found three high-severity leaks of excluded notes' text and several smaller ones. All were fixed before release; see docs/security-review-2026-11-29.md. Its list of things that are safe only with one user is now part of the sign-in milestone.
+
+24. **Browse and creating notes: choices to confirm** (PLAN.md section 6, "Browse"; asked for on 29 November).
+    - Browse replaces the Folders page. Where it sits in the bottom bar on a phone is open: the bar already has six entries. I will have the screens drawn both ways (Browse in the bar with Trending and Neglected as tabs of Hot, or Browse at the top of More) and show you.
+    - Notes stay untyped: a note is a diary entry, a post, a source or a memo only because of the folder it is in. The New screen will ask for the folder and tell you what that folder gives you.
+    - The guidance folders (`AGENTS.md`, `preferences/`, `skills/`) are created for new second brains and only offered to an existing one.
+    - Whether creating a memo should weigh more than an ordinary edit needs a new `create` event kind and an experiment. Not started.
 

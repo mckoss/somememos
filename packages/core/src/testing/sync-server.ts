@@ -44,6 +44,11 @@
 // - A placed name is stored only at a path a client can hold (`syncPathProblem`;
 //   for a folder moved or renamed, every path inside it too).
 // - Events and change records are deduplicated by id.
+// - With `bindClients` (a server in accounts mode, where every request is
+//   from one authenticated client): a `name` op whose entry id the server
+//   holds under another client is `rejected`, `invalid` (never `duplicate`),
+//   and a request with an event or change record whose id the server holds
+//   under another client is refused whole (`ClientIdTakenError`).
 // - The response holds every name entry, note state, event and change record
 //   after the request's `since` (the copy's own included), and the counter.
 
@@ -77,6 +82,13 @@ export interface ModelServerOptions {
   readonly roles?: BrainConfig['roles'];
   /** The clock, Unix seconds, for conflict names' dates. */
   readonly now?: () => number;
+  /** Refuse record ids another client used (see the top of this file). Default false. */
+  readonly bindClients?: boolean;
+}
+
+/** A request reused the id of another client's event or change record (with `bindClients`). */
+export class ClientIdTakenError extends Error {
+  override name = 'ClientIdTakenError';
 }
 
 /** The model server (see the top of this file). */
@@ -88,6 +100,9 @@ export class ModelSyncServer {
   readonly #classifier: RoleClassifier;
   readonly #now: () => number;
   readonly #entryIds = new Map<string, number>();
+  readonly #bindClients: boolean;
+  /** The client of every event and change record id held. */
+  readonly #recordClients = new Map<string, string>();
   readonly #noteChanged = new Map<NoteId, number>();
   readonly #events: { e: EventInput; mutation: number }[] = [];
   readonly #eventIds = new Set<string>();
@@ -99,6 +114,7 @@ export class ModelSyncServer {
   constructor(options: ModelServerOptions = {}) {
     this.#classifier = createRoleClassifier(options.roles ?? {});
     this.#now = options.now ?? (() => Math.floor(Date.now() / 1000));
+    this.#bindClients = options.bindClients ?? false;
   }
 
   /** Answers one sync request (as `POST /api/brains/{brain}/sync` would). Throws on a malformed request. */
@@ -107,6 +123,18 @@ export class ModelSyncServer {
     if (!parsed.ok) throw new Error(`bad request: ${issueMessage(parsed.issue)}`);
     const req = parsed.value;
     const client = req.client ?? 'unknown';
+    if (this.#bindClients) {
+      const held = (id: string, by: string) => {
+        const owner = this.#recordClients.get(id) ?? this.entries.find((e) => e.id === id)?.client;
+        return owner !== undefined && owner !== by;
+      };
+      if (
+        req.events.some((e) => held(e.id, e.client)) ||
+        req.changes.some((c) => held(c.id, c.client))
+      ) {
+        throw new ClientIdTakenError("the request reuses the id of another client's record");
+      }
+    }
     const failed = new Set<string>();
     const results: SyncOpResult[] = [];
     for (const op of req.ops) {
@@ -116,11 +144,13 @@ export class ModelSyncServer {
     for (const e of req.events) {
       if (this.#eventIds.has(e.id)) continue;
       this.#eventIds.add(e.id);
+      this.#recordClients.set(e.id, e.client);
       this.#events.push({ e: { ...e }, mutation: ++this.mutation });
     }
     for (const c of req.changes) {
       if (this.#changeIds.has(c.id)) continue;
       this.#changeIds.add(c.id);
+      this.#recordClients.set(c.id, c.client);
       const change: ChangeInput = {
         id: c.id,
         time: c.time,
@@ -264,8 +294,14 @@ export class ModelSyncServer {
     failed: Set<string>,
   ): SyncOpResult {
     const done = this.#entryIds.get(op.id);
-    if (done !== undefined) return { seq: op.seq, status: 'duplicate', mutation: done };
     const rec = op.record;
+    if (done !== undefined) {
+      if (this.#bindClients && this.entries.find((e) => e.id === op.id)?.client !== client) {
+        failed.add(rec.id);
+        return this.#rejected(op.seq, 'invalid');
+      }
+      return { seq: op.seq, status: 'duplicate', mutation: done };
+    }
     const deps = [rec.id, rec.parent, rec.target].filter((d): d is string => typeof d === 'string');
     if (deps.some((d) => failed.has(d))) {
       failed.add(rec.id);

@@ -3,10 +3,13 @@
   // isn't connected to a server: not syncing is a normal way to use the app.
   import { resolve } from '$app/paths';
   import Icon, { type IconName } from './Icon.svelte';
-  import { INDICATOR_LABEL, syncState } from '#lib/ui/sync.svelte.ts';
+  import { INDICATOR_LABEL, needsSignIn, syncState } from '#lib/ui/sync.svelte.ts';
 
   const view = $derived(syncState.view);
   const indicator = $derived(view?.indicator ?? 'off');
+  /** Accounts mode: the browser's sign-in ended, and sync waits for it. */
+  const signIn = $derived(indicator === 'attention' && needsSignIn(view));
+  const label = $derived(signIn ? 'Sign in again' : INDICATOR_LABEL[indicator]);
 
   const ICONS: Record<string, IconName> = {
     synced: 'cloud-check',
@@ -21,6 +24,7 @@
     if (indicator === 'attention') {
       if (view.conflicts > 0)
         return `${view.conflicts} ${view.conflicts === 1 ? 'conflict' : 'conflicts'} to resolve`;
+      if (signIn) return 'Your sign-in has ended. Sign in again to sync.';
       return view.problem?.message ?? 'Sync needs attention';
     }
     if (indicator === 'waiting') {
@@ -40,12 +44,12 @@
     data-testid="sync-indicator"
     data-state={indicator}
     title={detail}
-    aria-label="Sync: {INDICATOR_LABEL[indicator]}. {detail}"
+    aria-label="Sync: {INDICATOR_LABEL[indicator]}{signIn ? ': sign in again' : ''}. {detail}"
   >
     <span class="icon" class:spin={indicator === 'syncing'}>
       <Icon name={ICONS[indicator] ?? 'cloud'} size={18} />
     </span>
-    <span class="label">{INDICATOR_LABEL[indicator]}</span>
+    <span class="label">{label}</span>
   </a>
 {/if}
 

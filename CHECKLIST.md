@@ -77,6 +77,15 @@ Decided with Mike on 28 November: PLAN.md section 4, "Identity"; tasks in IMPLEM
 
 ## Next, in order (asked for on 28 November)
 
-- [ ] Milestone S: sign in with Google, and client tokens that expire and are renewed by the owner (needs a Google OAuth client from Mike: IMPLEMENTATION.md S.0)
+- [~] Milestone S: sign in with Google, and client tokens that expire and are renewed by the owner (needs a Google OAuth client from Mike: IMPLEMENTATION.md S.0)
+    - [x] Server: accounts, sessions, clients, second brains owned by an account, Google sign-in, client tokens and device approval (S.1 to S.3, server side)
+    - [x] CLI: `somememos login`, `logout`, expiry warning, the client shown in `log` and `history`
+    - [x] Web app: sign in and out, the approval page, Settings token, Clients page, client shown in the change log and history (S.4, S.5)
+    - [x] Independent security review of the server (11 findings: 10 fixed, 1 accepted)
+    - [x] Full run on the merged tree and release (v0.8.0)
+    - [ ] A second, independent look at the CLI and web app's sign-in code
+    - [ ] Mike: the Google OAuth client, then switch production to accounts mode and check it there
+- [ ] Milestone B (asked for on 29 November): a Browse tree of the whole second brain with rename, move and delete on each row; a new note starts from a folder; `somememos tree`; the guidance folders (`AGENTS.md`, `preferences/`, `skills/`). Starts when the web app's sign-in work lands.
+- [ ] Notes over 2 MB: the name syncs without the text (found while finishing 0.7.0)
 - [ ] Milestone G: the `guide` role, `preferences/` and `skills/` (backlog)
 
