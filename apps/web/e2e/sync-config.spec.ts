@@ -6,7 +6,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import {
-  TEST_TOKEN,
+  API_HEADERS,
   baseURL,
   clientGo,
   engineCall,
@@ -28,7 +28,7 @@ const titles = (page: Page) =>
 
 async function serverConfig(brainId: string) {
   const res = await fetch(`${baseURL()}/api/brains/${brainId}/config`, {
-    headers: { authorization: `Bearer ${TEST_TOKEN}` },
+    headers: API_HEADERS,
   });
   expect(res.status).toBe(200);
   return (await res.json()) as { revision: number; config: { roles: Record<string, string[]> } };
@@ -36,7 +36,7 @@ async function serverConfig(brainId: string) {
 
 async function serverSearch(brainId: string, q: string): Promise<string[]> {
   const res = await fetch(`${baseURL()}/api/brains/${brainId}/search?q=${q}&mode=all`, {
-    headers: { authorization: `Bearer ${TEST_TOKEN}` },
+    headers: API_HEADERS,
   });
   return ((await res.json()) as { results: { path: string }[] }).results.map((r) => r.path);
 }

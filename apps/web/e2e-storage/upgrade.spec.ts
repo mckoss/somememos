@@ -132,6 +132,15 @@ test('converts a version 1 second brain in place on first open, once @phone', as
   expect(figs.text).toBe('# Figs\n\nNext to the [[Walnuts]], and see [[Idea]].\n');
   // A link that named nothing still names nothing (a dangling target).
   expect((await read('memos/Walnuts.md')).text).toBe(NOTES['memos/Walnuts.md']);
+  // Indexed when it opened: every note is in the lists and the search.
+  const titles = await page.evaluate(() =>
+    (
+      globalThis as unknown as {
+        __host: { engine: { noteTitles(): Promise<{ path: string }[]> } };
+      }
+    ).__host.engine.noteTitles(),
+  );
+  expect(titles).toHaveLength(4);
 
   // A reload opens the converted file as it is; the notice stays until read.
   await page.reload();
