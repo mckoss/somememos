@@ -124,7 +124,11 @@ export class AuthRoutes {
     return this.o.accounts;
   }
 
-  /** The address's turn at an unauthenticated sign-in endpoint (429 past the limit). */
+  /**
+   * The address's turn at a sign-in endpoint (429 past the limit). The key is
+   * the address, prefixed for the endpoints counted apart (`callback:`,
+   * `approve:`, `poll:`); sign-in starts and device starts share the plain one.
+   */
   private admit(address: string): void {
     const wait = this.o.authLimiter.take(address);
     if (wait > 0) {
@@ -214,7 +218,9 @@ export class AuthRoutes {
   }
 
   private async callback(request: Request, address: string): Promise<Response> {
-    this.admit(address);
+    // Counted apart from the starts: a flood of starts from one address (or
+    // from everyone behind one proxy) cannot stop a sign-in already under way.
+    this.admit(`callback:${address}`);
     const url = new URL(request.url);
     const clearSignIn = cookie(url, SIGN_IN_COOKIE, '', { maxAge: 0, path: '/auth/google' });
     const headers = new Headers({ 'set-cookie': clearSignIn });
@@ -317,7 +323,8 @@ export class AuthRoutes {
   }
 
   private async device(request: Request, address: string): Promise<Response> {
-    this.admit(address);
+    // The owner's approval page, counted apart from the unauthenticated device starts.
+    this.admit(`approve:${address}`);
     const url = new URL(request.url);
     const principal = await this.sessionOf(request, address);
     if (!principal?.account) {

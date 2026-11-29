@@ -80,6 +80,36 @@ describePg('the allowed list and session lifetime (finding 2)', () => {
   });
 });
 
+describePg('the client address behind a proxy (finding 4)', () => {
+  it('warns at start-up in accounts mode when the client address is not configured', () => {
+    const env = { GOOGLE_CLIENT_ID: 'id', GOOGLE_CLIENT_SECRET: 's' };
+    const bare = loadServerConfig(env);
+    expect(bare.ok && bare.config.warnings?.join('\n')).toMatch(/without ADDRESS_HEADER/);
+    const set = loadServerConfig({ ...env, ADDRESS_HEADER: 'X-Forwarded-For', XFF_DEPTH: '1' });
+    expect(set.ok && set.config.warnings?.join('\n')).not.toMatch(/ADDRESS_HEADER/);
+    const single = loadServerConfig({});
+    expect(single.ok && single.config.warnings).toEqual([]);
+  });
+
+  it('counts sign-in callbacks apart from sign-in and device starts', async () => {
+    const s = await accountsServer({ limits: { authRequestsPerMinute: 3 } });
+    s.issuer.user = ADA;
+    const { location, signInCookie } = await s.startSignIn('/');
+    // Others behind the same proxy use up the starts' budget.
+    expect((await s.fetch('POST', '/api/auth/device', { body: {} })).status).toBe(200);
+    expect((await s.fetch('POST', '/api/auth/device', { body: {} })).status).toBe(200);
+    expect((await s.fetch('POST', '/api/auth/device', { body: {} })).status).toBe(429);
+    const callback = new URL(await s.authorize(location));
+    const done = await s.fetch('GET', `${callback.pathname}${callback.search}`, {
+      headers: { cookie: `somememos_signin=${signInCookie}` },
+    });
+    expect(done.status).toBe(303);
+    const session = setCookie(done.headers, 'somememos_session') as string;
+    // The owner's approval page has its own budget too.
+    expect((await s.fetch('GET', '/auth/device', { as: { session } })).status).toBe(200);
+  });
+});
+
 describePg('copy ids on the Clients page (finding 3)', () => {
   it("lists each client's copy ids, so the owner can see which client holds which copy", async () => {
     const s = await accountsServer();

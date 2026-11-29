@@ -25,6 +25,8 @@
 //                              per-address limit of the sign-in endpoints (`DEFAULT_LIMITS`).
 //   SOMEMEMOS_SESSION_MAX_DAYS optional: a session's absolute lifetime in days (default 180),
 //                              beside the 30 days without use that also end it.
+//   ADDRESS_HEADER             adapter-node's client address header; accounts mode warns at
+//                              start-up when it is unset (docs/deploy.md).
 //   SOMEMEMOS_OIDC_ISSUER      TEST ONLY: an OpenID Connect issuer in place of Google's
 //                              (a local stub). http is allowed only for localhost.
 
@@ -208,6 +210,12 @@ export function loadServerConfig(
     if (!/^[0-9]+$/.test(sessionText) || n < 1 || n > 3650) {
       problems.push('SOMEMEMOS_SESSION_MAX_DAYS must be a whole number of days from 1 to 3650');
     } else sessionMaxDays = n;
+  }
+
+  if (mode === 'accounts' && raw('ADDRESS_HEADER') === null) {
+    warnings.push(
+      'accounts mode without ADDRESS_HEADER: behind a proxy every request seems to come from the proxy, so the per-address limits of the sign-in endpoints are one budget shared by every visitor, and the device approval page\'s "asked from" line and the Clients page show the proxy. Set ADDRESS_HEADER (and XFF_DEPTH) as docs/deploy.md says',
+    );
   }
 
   const tokenText = raw('SOMEMEMOS_TOKEN');
