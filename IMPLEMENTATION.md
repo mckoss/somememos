@@ -153,8 +153,8 @@ Goal: PLAN.md section 8, "Sign-in and client tokens". Starts when milestone I is
 
 Goal: fix the seven findings of the client-side review (PLAN.md section 8, "Trusted folders"). Released with milestone B as 0.9.0.
 
-- [ ] **S.7 Trusted folders in the CLI,** credentials sent only where the user set them up, `somememos trust`, and `login` checking the approval address.
-- [ ] **S.8 The smaller findings:** terminal-safe output, changes credited by the server's record and not by copy id, the credentials file's permissions and locking, the account sent with every sync request, the copy-once token cleared when the page is left.
+- [x] **S.7 Trusted folders in the CLI,** credentials sent only where the user set them up, `somememos trust`, and `login` checking the approval address.
+- [x] **S.8 The smaller findings:** terminal-safe output, changes credited by the server's record and not by copy id, the credentials file's permissions and locking, the account sent with every sync request, the copy-once token cleared when the page is left.
 
 ## Milestone B — Browse the whole second brain
 
