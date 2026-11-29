@@ -12,14 +12,17 @@ import * as markdown from '../markdown/index.js';
 import { normalizeDanglingKey } from '../markdown/resolve.js';
 import { ROOT_FOLDER_ID, isNoteId, isObjectId } from '../names/ids.js';
 import {
+  createFolderRecord,
   createLinkRecord,
   createNoteRecord,
   deleteRecord,
   moveRecord,
+  newNameProblem,
   renameRecord,
   retargetRecord,
   type NameRecord,
 } from '../names/records.js';
+import { isSlug } from '../names/slug.js';
 import { ensureFolders, type NameView } from '../names/table.js';
 import { linkSpelling, readBack, render } from '../names/text.js';
 import { decayed } from '../ranking/decayed.js';
@@ -891,6 +894,52 @@ export function createEngine(options: EngineOptions): Engine {
         }
         await ctx.appendNames([deleteRecord(entry)], path);
         return { id, path };
+      }),
+
+    createFolder: (parentRef, name, _opts: ChangeOptions = {}) =>
+      serial(async () => {
+        const { table } = await ctx.names();
+        let parent: string = ROOT_FOLDER_ID;
+        if (typeof parentRef === 'string' && parentRef !== '' && parentRef !== ROOT_FOLDER_ID) {
+          const id = isObjectId(parentRef)
+            ? resolveObject(table, parentRef)
+            : (() => {
+                const path = normalizeFolderPath(parentRef.replace(/\/+$/, ''));
+                if (ctx.roleAt(`${path}/x.md`) === 'excluded') {
+                  throw new EngineError('excluded', 'that path is excluded from somememos', null);
+                }
+                const found = table.lookup(path);
+                if (found === undefined) {
+                  throw new EngineError('not-found', `no folder ${path}`, path);
+                }
+                return found;
+              })();
+          const entry = table.get(id);
+          if (!entry || entry.object !== 'folder' || table.path(id) === null) {
+            throw new EngineError('not-found', `no folder ${parentRef}`, null);
+          }
+          parent = id;
+        } else if (typeof parentRef !== 'string') {
+          throw new EngineError('invalid-argument', 'a folder is named by its id or its path');
+        }
+        if (ctx.isExcludedObject(table, parent)) {
+          throw new EngineError('excluded', 'that path is excluded from somememos', null);
+        }
+        if (typeof name !== 'string' || !isSlug(name) || newNameProblem(name) !== null) {
+          throw new EngineError(
+            'invalid-path',
+            'a new folder name is lower-case words joined by hyphens',
+            null,
+          );
+        }
+        const parentPath = table.path(parent) as string;
+        const path = parentPath === '' ? name : `${parentPath}/${name}`;
+        if (ctx.roleAt(`${path}/x.md`) === 'excluded') {
+          throw new EngineError('excluded', 'that path is excluded from somememos', null);
+        }
+        const id = ctx.newId('folder');
+        const names = await ctx.appendNames([createFolderRecord(id, parent, name)], path);
+        return { id, path, namesRevision: names.head };
       }),
 
     folders: () =>

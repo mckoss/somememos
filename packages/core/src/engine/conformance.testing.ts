@@ -1291,6 +1291,69 @@ export function describeEngineConformance(
     );
 
     it(
+      'makes an empty folder: a slug name, in a folder that exists, not taken, not excluded',
+      { timeout },
+      async () => {
+        const b = await brain();
+        await b.engine.index();
+        await b.engine.saveNote('memos/basil.md', '# Basil\n');
+        b.tick();
+        const events = await b.entries();
+        const seq = await b.stores.events.lastSeq();
+        const made = await b.engine.createFolder('memos', 'herb-garden');
+        expectJsonSafe(made);
+        expect(made).toMatchObject({ path: 'memos/herb-garden' });
+        expect(made.id).toMatch(/^f_/);
+        expect(made.namesRevision).toBeGreaterThan(0);
+        // One name record, and no event.
+        expect(await b.entries()).toEqual(events);
+        const logged = await b.stores.events.readAfter(seq);
+        expect(logged).toHaveLength(1);
+        expect(logged[0]).toMatchObject({
+          kind: 'name',
+          record: { op: 'create', object: 'folder', id: made.id, name: 'herb-garden' },
+        });
+        expect((await b.engine.folders()).map((f) => f.path)).toEqual([
+          'memos',
+          'memos/herb-garden',
+        ]);
+        const tree = await b.engine.tree({ folder: 'memos' });
+        expect(tree.root.entries?.find((e) => e.id === made.id)).toMatchObject({
+          kind: 'folder',
+          path: 'memos/herb-garden',
+          total: 0,
+          role: 'memo',
+        });
+        // At the top level, by id, and a conventional name.
+        expect(await b.engine.createFolder('', 'projects')).toMatchObject({ path: 'projects' });
+        expect(await b.engine.createFolder(made.id, 'README')).toMatchObject({
+          path: 'memos/herb-garden/README',
+        });
+
+        // Refused: a name taken (compared ignoring capitals; a note's file name too).
+        expect(await code(b.engine.createFolder('memos', 'herb-garden'))).toBe('exists');
+        await b.engine.saveNote('memos/Seeds.md', '# Seeds\n');
+        expect(await b.engine.createFolder('memos', 'seeds')).toMatchObject({
+          path: 'memos/seeds',
+        });
+        expect(await code(b.engine.createFolder('', 'MEMOS'))).toBe('invalid-path');
+        expect(await code(b.engine.createFolder('', 'memos'))).toBe('exists');
+        // Not a slug.
+        for (const bad of ['Herbs', 'herb garden', 'herb--garden', 'a/b', '', 'herbs.md', '-x']) {
+          expect(await code(b.engine.createFolder('memos', bad)), bad).toBe('invalid-path');
+        }
+        // No such parent, or one that is not a folder.
+        expect(await code(b.engine.createFolder('memos/nowhere', 'x'))).toBe('not-found');
+        expect(await code(b.engine.createFolder('memos/basil.md', 'x'))).toBe('not-found');
+        // Excluded: never made, and nothing about it is logged.
+        const last = await b.stores.events.lastSeq();
+        expect(await code(b.engine.createFolder('private', 'x'))).toBe('excluded');
+        expect(await code(b.engine.createFolder('', 'private'))).toBe('excluded');
+        expect(await b.stores.events.lastSeq()).toBe(last);
+      },
+    );
+
+    it(
       'adds guidance to a second brain with no roles, or around an excluded place',
       { timeout },
       async () => {

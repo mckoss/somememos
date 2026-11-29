@@ -340,12 +340,13 @@ test('writing a note from “Not written yet” resolves its links', async ({ pa
   await page.getByRole('button', { name: 'Create' }).click();
   await expect(page.getByText('Created.')).toBeVisible();
 
-  // The engine hands the list normalized (lower-case) keys, so the file is
-  // named in lower case; links resolve regardless of case.
-  const dangling = await engineCall<{ key: string }[]>(page, 'danglingLinks');
-  expect(dangling.map((d) => d.key)).not.toContain('winter pruning');
+  // The editor proposed the name by the rule (memos/winter-pruning.md), and
+  // writing it claimed the link, which now shows the note's name.
+  const dangling = await engineCall<{ name: string }[]>(page, 'danglingLinks');
+  expect(dangling.map((d) => d.name.toLowerCase())).not.toContain('winter pruning');
+  expect(new URL(page.url()).pathname).toBe('/edit/memos/winter-pruning.md');
   await clientGo(page, '/note/memos/orchard.md');
-  const link = page.locator('.prose a.wikilink', { hasText: 'Winter Pruning' });
+  const link = page.locator('.prose a.wikilink', { hasText: 'winter-pruning' });
   await expect(link).toBeVisible();
   await expect(link).not.toHaveClass(/wikilink-missing/);
 });

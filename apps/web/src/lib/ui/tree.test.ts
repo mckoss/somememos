@@ -3,7 +3,7 @@ import type { engine } from '@somememos/core';
 import {
   ancestorIds,
   buildRows,
-  checkName,
+  checkNewName,
   findFolder,
   findMatch,
   folderCount,
@@ -136,11 +136,19 @@ describe('the Browse outline', () => {
     expect(nameIsFree(garden, 'Basil')).toBe(true);
   });
 
-  it('checks typed names', () => {
-    expect(checkName(' Pesto ', 'note')).toEqual({ ok: true, name: 'Pesto.md' });
-    expect(checkName('a/b', 'folder').ok).toBe(false);
-    expect(checkName('', 'note').ok).toBe(false);
-    expect(checkName('.hidden', 'folder').ok).toBe(false);
+  it('checks new names against the rule for names', () => {
+    expect(checkNewName(' pesto ', 'note')).toEqual({ ok: true, name: 'pesto.md' });
+    expect(checkNewName('Sweet Basil', 'note')).toEqual({ ok: true, name: 'sweet-basil.md' });
+    expect(checkNewName('sweet-', 'folder')).toEqual({ ok: true, name: 'sweet' });
+    expect(checkNewName('README', 'note')).toEqual({ ok: true, name: 'README.md' });
+    expect(checkNewName('basil.md', 'note')).toEqual({ ok: true, name: 'basil.md' });
+    expect(checkNewName('', 'note')).toEqual({ ok: false, reason: 'Type a name.' });
+    expect(checkNewName('!!!', 'folder').ok).toBe(false);
+  });
+
+  it('compares names as the engine does: capitals ignored, accents not', () => {
+    expect(nameIsFree(garden, 'BASIL.md')).toBe(false);
+    expect(nameIsFree(garden, 'bäsil.md')).toBe(true);
   });
 
   it('counts notes in words', () => {

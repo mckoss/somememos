@@ -207,6 +207,15 @@ moved memos/beekeeping/frame-log.md -> memos/beekeeping/frame-journal.md
 
 A link is rewritten only when it would otherwise find another note, or none: `[[frame-log]]` becomes `[[frame-journal]]`, while `[[propolis-basics]]` stays as you typed it. A link to a name two notes share is written as the full path (`[[memos/sourdough/notes]]`).
 
+A new name is lower-case words joined by hyphens (`frame-journal.md`; `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `SKILL.md` and `README.md` as they are). `mv` refuses another kind of name and shows the one it would take:
+
+```
+$ somememos mv memos/beekeeping/frame-log.md "memos/beekeeping/Frame Journal.md"
+somememos: mv: the new name "Frame Journal" is not lower-case words joined by hyphens; use memos/beekeeping/frame-journal.md
+```
+
+A move that keeps the name is never refused, so a note named before this rule (or imported with spaces or capitals) can still move, and keeps its name until you rename it. `commit` checks new notes and folders the same way, but only warns (`somememos: warning: memos/Field Notes: the name of this new folder is not lower-case words joined by hyphens; committed as it is …`) and commits them.
+
 `mv` moves a whole folder too, on disk, with everything in it (pictures and other files as well), and rewrites the folder roles in `.somememos/config.json` that name it:
 
 ```

@@ -213,6 +213,36 @@ test('a second name added on one device opens the note on the other', async ({
   await b.context.close();
 });
 
+test('an empty folder made in Browse on one device appears on the other', async ({
+  browser,
+  page,
+}, info) => {
+  test.skip(info.project.name !== 'phone', 'one viewport is enough');
+  const { a, b } = await twoSmallDevices(browser, page, info, 'empty-folder');
+  await clientGo(a, '/browse');
+  const tree = (p: Page) => p.getByRole('tree', { name: 'Your second brain' });
+  await tree(a)
+    .getByRole('treeitem', { name: /^kitchen/ })
+    .getByRole('button', { name: /^Actions for/ })
+    .click();
+  await a.getByRole('dialog').getByRole('button', { name: 'New folder here…' }).click();
+  const dialog = a.getByRole('dialog', { name: 'New folder' });
+  await dialog.getByLabel(/Name of the new folder/).fill('Spice Rack');
+  await dialog.getByRole('button', { name: 'Make folder' }).click();
+  await expect(tree(a).getByRole('treeitem', { name: /^spice-rack/ })).toContainText('Empty');
+  await syncNow(a);
+  await syncNow(b.page);
+
+  const folders = await engineCall<{ path: string; notes: number }[]>(b.page, 'folders');
+  expect(folders.find((f) => f.path === 'memos/kitchen/spice-rack')).toMatchObject({ notes: 0 });
+  await clientGo(b.page, '/browse');
+  await tree(b.page)
+    .getByRole('treeitem', { name: /^kitchen/ })
+    .click();
+  await expect(tree(b.page).getByRole('treeitem', { name: /^spice-rack/ })).toContainText('Empty');
+  await b.context.close();
+});
+
 test('a rename on one device while the other has the note open with unsaved changes', async ({
   browser,
   page,

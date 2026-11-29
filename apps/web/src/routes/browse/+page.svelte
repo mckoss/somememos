@@ -7,10 +7,15 @@
   // moves are the engine's name records (`Engine.move`), so no note's text
   // changes. It replaces the Folders page.
   //
+  // Every folder row has a plus sign (and N on a focused row) that opens the
+  // editor for a new note in that folder at once (PLAN.md section 6,
+  // "Revised 2026-11-29"); in a diary folder it opens today's entry. New and
+  // changed names follow the rule for names (#lib/components/NameField.svelte).
+  //
   // Only the rows of open folders are rendered, and a folder shows its
   // entries a page at a time (#lib/ui/tree.ts).
   import type { engine } from '@somememos/core';
-  import { markdown } from '@somememos/core';
+  import { markdown, names } from '@somememos/core';
   import { tick } from 'svelte';
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
@@ -19,6 +24,7 @@
   import EmptyBrain from '#lib/components/EmptyBrain.svelte';
   import FolderPicker, { type NewFolder } from '#lib/components/FolderPicker.svelte';
   import Icon from '#lib/components/Icon.svelte';
+  import NameField from '#lib/components/NameField.svelte';
   import { brain, changed, host } from '#lib/ui/brain.svelte.ts';
   import { errorMessage } from '#lib/ui/errors.ts';
   import { previewFolderMove } from '#lib/ui/folders.ts';
@@ -29,7 +35,7 @@
     PAGE_SIZE,
     ancestorIds,
     buildRows,
-    checkName,
+    checkNewName,
     findEntry,
     findFolder,
     folderCount,
@@ -54,6 +60,8 @@
   let guidance = $state<engine.GuidanceStatus | null>(null);
   let error = $state<string | null>(null);
   let info = $state<string | null>(null);
+  /** An action from a row that failed (today's entry could not be made, say). */
+  let rowError = $state<string | null>(null);
 
   // --- Which folders are open: remembered on this device, by folder id (ids
   // never change, so a renamed folder stays open). The top level is open
@@ -168,8 +176,24 @@
   const folderFor = (row: Row): TreeFolder =>
     row.type === 'entry' && row.entry.kind === 'folder' ? row.entry : row.parent;
 
-  function newNoteHere(folder: TreeFolder) {
-    void goto(resolve(`/new?folder=${encodeURIComponent(folder.path)}`));
+  /**
+   * A new note in `folder`, straight into the editor. In a diary folder it is
+   * today's entry, named by its date: made if it doesn't exist, then opened.
+   */
+  async function newNoteHere(folder: TreeFolder) {
+    actionsOpen = false;
+    if (folder.role === 'dated') {
+      try {
+        const entry = await (await host()).engine.ensureDiary();
+        if (entry.created) await changed();
+        await goto(resolve('/edit/[...path]', { path: encodeNotePath(entry.path) }));
+      } catch (e) {
+        info = null;
+        rowError = errorMessage(e);
+      }
+      return;
+    }
+    await goto(resolve(`/new?folder=${encodeURIComponent(folder.path)}`));
   }
 
   function onKeydown(e: KeyboardEvent) {
@@ -242,7 +266,7 @@
       case 'n':
       case 'N':
         if (e.shiftKey && e.key === 'n') handled = false;
-        else newNoteHere(folderFor(row));
+        else void newNoteHere(folderFor(row));
         break;
       default:
         handled = false;
@@ -327,19 +351,31 @@
   let dialogError = $state<string | null>(null);
   let busy = $state(false);
 
+  /** The name a row has now, as the rename field shows it. */
+  const currentName = (entry: TreeEntry) =>
+    entry.kind === 'folder' ? entry.name : stripMd(entry.name);
+
   function startRename(entry: TreeEntry, parent: TreeFolder) {
     target = { entry, parent };
-    renameTo = entry.kind === 'folder' ? entry.name : stripMd(entry.name);
+    renameTo = currentName(entry);
     message = '';
     dialogError = null;
     actionsOpen = false;
     renameOpen = true;
   }
 
+  // A name is checked against the rule only when it changes: a note named
+  // before the rule keeps its name until someone renames it.
   const renameName = $derived.by(() => {
     if (!target) return null;
-    return checkName(renameTo, target.entry.kind === 'folder' ? 'folder' : 'note');
+    const kind = target.entry.kind === 'folder' ? 'folder' : 'note';
+    if (renameTo === currentName(target.entry)) {
+      return { ok: true as const, name: target.entry.name };
+    }
+    return checkNewName(renameTo, kind);
   });
+  /** The row's name is from before the rule (or came from elsewhere). */
+  const oldStyleName = $derived(!!target && !names.isSlug(currentName(target.entry)));
   const renamePath = $derived(
     target && renameName?.ok ? joinPath(target.parent.path, renameName.name) : null,
   );
@@ -483,33 +519,55 @@
     }
   }
 
-  // --- New folder here: a folder is made with its first note (the engine
-  // makes folders as a note is saved in them, and keeps no way to make an
-  // empty one), so this names the folder and goes on to that note.
+  // --- New folder here: made at once, empty (`Engine.createFolder`).
   let folderOpen = $state(false);
   let folderName = $state('');
-  const folderCheck = $derived(checkName(folderName, 'folder'));
+  let folderTried = $state(false);
+  const folderCheck = $derived(checkNewName(folderName, 'folder'));
+  const folderParent = $derived(
+    target ? (target.entry.kind === 'folder' ? target.entry : target.parent) : null,
+  );
   const folderProblem = $derived.by(() => {
-    if (!target || folderName.trim() === '') return null;
-    if (!folderCheck.ok) return folderCheck.reason;
-    const f = target.entry.kind === 'folder' ? target.entry : target.parent;
-    return nameIsFree(f, folderCheck.name)
+    if (!folderParent) return null;
+    if (folderName.trim() === '') return folderTried ? 'Give the folder a name.' : null;
+    if (!folderCheck.ok) return folderTried ? folderCheck.reason : null;
+    return nameIsFree(folderParent, folderCheck.name)
       ? null
-      : 'Something in this folder already has that name.';
+      : 'Something in this folder already has that name. Choose another name.';
   });
 
   function startNewFolder(entry: TreeEntry, parent: TreeFolder) {
     target = { entry, parent };
     folderName = '';
+    folderTried = false;
+    dialogError = null;
     actionsOpen = false;
     folderOpen = true;
   }
 
-  function doNewFolder(close: () => void) {
-    if (!target || !folderCheck.ok || folderProblem) return;
-    const f = target.entry.kind === 'folder' ? target.entry : target.parent;
-    close();
-    void goto(resolve(`/new?folder=${encodeURIComponent(joinPath(f.path, folderCheck.name))}`));
+  async function doNewFolder(close: () => void) {
+    folderTried = true;
+    const f = folderParent;
+    if (!f || !folderCheck.ok || folderProblem) return;
+    busy = true;
+    dialogError = null;
+    try {
+      const made = await (await host()).engine.createFolder(f.id, folderCheck.name);
+      close();
+      info = `Made the empty folder ${made.path}.`;
+      await changed();
+      await load();
+      // Show it, in its open parent.
+      if (root) {
+        const ancestors = [...ancestorIds(root, made.id)];
+        if (ancestors.some((id) => !open.has(id))) setOpen(withKeys(open, ancestors));
+      }
+      await focusRow(made.id);
+    } catch (e) {
+      dialogError = errorMessage(e);
+    } finally {
+      busy = false;
+    }
   }
 
   // --- The offer of places for agents' guidance: only when something is
@@ -590,6 +648,7 @@
 </p>
 
 {#if info}<p class="notice ok" role="status" data-testid="browse-info">{info}</p>{/if}
+{#if rowError}<p class="notice error" role="alert">{rowError}</p>{/if}
 
 {#if offer}
   <section class="card offer" aria-labelledby="offer-title" data-testid="guidance-offer">
@@ -746,6 +805,25 @@
             {/if}
           </span>
           {#if e.kind === 'folder'}<span class="count">{folderCount(e)}</span>{/if}
+          {#if e.kind === 'folder'}
+            <button
+              type="button"
+              class="ghost icon add-button"
+              tabindex="-1"
+              aria-label={e.role === 'dated'
+                ? `Today’s entry in ${e.path}`
+                : `New note in ${e.path}`}
+              title={e.role === 'dated' ? 'Today’s entry' : 'New note here'}
+              data-testid="add-note"
+              onclick={(ev) => {
+                ev.stopPropagation();
+                focusKey = row.key;
+                void newNoteHere(e);
+              }}
+            >
+              <Icon name="new" />
+            </button>
+          {/if}
           <button
             type="button"
             class="ghost icon actions-button"
@@ -766,8 +844,9 @@
     {/each}
   </div>
   <p class="hint keys" id="tree-keys">
-    Arrow keys move and open folders, Enter opens. For a row’s actions press Shift+F10 or the Menu
-    key; F2 renames, Delete deletes, N starts a new note there.
+    Arrow keys move and open folders, Enter opens. N starts a new note in a folder (in a diary
+    folder, today’s entry). For a row’s actions press Shift+F10 or the Menu key; F2 renames, Delete
+    deletes.
   </p>
 {:else}
   <p class="hint" role="status">Loading…</p>
@@ -799,10 +878,11 @@
     <div class="sheet" data-testid="row-actions">
       {#if e.kind === 'folder'}
         <button type="button" onclick={() => newNoteHere(e)}>
-          <Icon name="new" size={18} /> New note here
+          <Icon name="new" size={18} />
+          {e.role === 'dated' ? 'Today’s entry' : 'New note here'}
         </button>
         <button type="button" onclick={() => startNewFolder(e, target!.parent)}>
-          <Icon name="folder-new" size={18} /> New folder here
+          <Icon name="folder-new" size={18} /> New folder here…
         </button>
       {:else if !(e.kind === 'link' && e.broken)}
         <a
@@ -849,25 +929,23 @@
   {#if target}
     {@const e = target.entry}
     <form id="rename-form" onsubmit={(ev) => ev.preventDefault()}>
-      <div class="field">
-        <label for="rename-name">
-          New name for <code>{e.kind === 'folder' ? e.name : stripMd(e.name)}</code>
-        </label>
-        <input
-          id="rename-name"
-          type="text"
-          bind:value={renameTo}
-          autocomplete="off"
-          spellcheck="false"
-          aria-invalid={renameProblem ? 'true' : undefined}
-          aria-describedby="rename-hint"
-        />
-        <span class="hint" id="rename-hint">
+      <NameField
+        id="rename-name"
+        label="New name for {currentName(e)}"
+        bind:value={renameTo}
+        problem={renameProblem}
+      >
+        {#snippet hint()}
           {#if renamePath}It becomes <code>{renamePath}</code>.{/if}
           {e.kind === 'folder' ? '' : 'The title inside the note doesn’t change.'}
-        </span>
-        {#if renameProblem}<span class="problem" role="alert">{renameProblem}</span>{/if}
-      </div>
+        {/snippet}
+      </NameField>
+      {#if oldStyleName}
+        <p class="hint" data-testid="old-name-hint">
+          <code>{currentName(e)}</code> is a name from before names were lower-case words joined by hyphens.
+          It keeps working as it is; a new name follows the rule.
+        </p>
+      {/if}
       {#if e.kind === 'folder' && renamePath && renamePath !== e.path}
         {@const p = folderPreview(e, renamePath)}
         <div class="preview" data-testid="folder-preview">
@@ -1046,43 +1124,32 @@
 
 <!-- New folder here. -->
 <Dialog bind:open={folderOpen} title="New folder" onclose={restoreFocus}>
-  {#if target}
-    {@const f = target.entry.kind === 'folder' ? target.entry : target.parent}
+  {#if folderParent}
     <form
       id="folder-form"
       onsubmit={(ev) => {
         ev.preventDefault();
-        doNewFolder(() => (folderOpen = false));
+        void doNewFolder(() => (folderOpen = false));
       }}
     >
-      <div class="field">
-        <label for="folder-name">
-          Name of the new folder in <code>{f.path || 'the top level'}</code>
-        </label>
-        <input
-          id="folder-name"
-          type="text"
-          bind:value={folderName}
-          autocomplete="off"
-          spellcheck="false"
-        />
-        <span class="hint">
-          A folder is made with its first note: next, give that note a title.
-        </span>
-        {#if folderProblem}<span class="problem" role="alert">{folderProblem}</span>{/if}
-      </div>
+      <NameField
+        id="folder-name"
+        label="Name of the new folder in {folderParent.path || 'the top level'}"
+        bind:value={folderName}
+        problem={folderProblem}
+      >
+        {#snippet hint()}
+          {#if folderCheck.ok}It will be <code>
+              {joinPath(folderParent.path, folderCheck.name)}
+            </code>, empty, ready for notes.{:else}It is made at once, empty, ready for notes.{/if}
+        {/snippet}
+      </NameField>
+      {#if dialogError}<p class="notice error" role="alert">{dialogError}</p>{/if}
     </form>
   {/if}
   {#snippet actions(close)}
     <button type="button" onclick={close}>Cancel</button>
-    <button
-      type="submit"
-      form="folder-form"
-      class="primary"
-      disabled={!folderCheck.ok || !!folderProblem}
-    >
-      Next: its first note
-    </button>
+    <button type="submit" form="folder-form" class="primary" disabled={busy}>Make folder</button>
   {/snippet}
 </Dialog>
 
@@ -1273,11 +1340,22 @@
     white-space: nowrap;
   }
 
-  .actions-button {
+  .actions-button,
+  .add-button {
     flex: none;
     inline-size: 44px;
-    block-size: 40px;
+    block-size: 44px;
     color: var(--text-muted);
+  }
+
+  .add-button {
+    color: var(--accent);
+  }
+
+  .add-button:focus-visible,
+  .actions-button:focus-visible {
+    outline: 3px solid var(--focus);
+    outline-offset: -3px;
   }
 
   .more .label {

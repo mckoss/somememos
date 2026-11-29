@@ -16,7 +16,7 @@ To install it so it opens from the home screen or dock like any other app:
 
 Installing needs the app to be served over HTTPS (or from `localhost`). Once installed, the app opens offline. When a new version has been deployed, a bar says "A new version is ready." with a Reload button.
 
-The header shows the version (for example `v0.7.0`). On a phone the main sections are in a bar at the bottom: **Search**, **Browse**, **Hot**, **New** and **More**; on a desktop, in a sidebar, which also has **Not written yet**. Keyboard shortcuts on a desktop: `/` or `Ctrl K` to search, `N` for a new note, `Ctrl S` to save.
+The header shows the version (for example `v0.7.0`). On a phone the main sections are in a bar at the bottom: **Search**, **Browse**, **Hot** and **More**; on a desktop, in a sidebar, which also has **Not written yet**. New notes start from a folder in Browse (below). Keyboard shortcuts on a desktop: `/` or `Ctrl K` to search, `N` for a new memo, `Ctrl S` to save.
 
 ## Notes keep their identity
 
@@ -75,7 +75,7 @@ Opening a note shows it rendered, with its role, **Linked from** (backlinks), it
 
 ![A note on a phone](images/phone-note.png)
 
-**Rename** takes the new path, for example `memos/garden/Heirloom tomatoes.md`, and an optional reason for the history. The note keeps its id, its text and its history; notes that link to it show the new name, and their text doesn't change.
+**Rename** takes a new name in the same name field as a new note (see "Names" below), and **Move to another folder** chooses a folder from the outline; an optional reason goes in the history. The note keeps its id, its text and its history; notes that link to it show the new name, and their text doesn't change.
 
 ### Other names
 
@@ -97,25 +97,27 @@ A note can be reached by more than one name, in any folder, and stays one note: 
 - **Which folders are open** is remembered on this device (the top level starts open). A folder with very many notes shows 200 at a time, with **Show 200 more**.
 - **Filter by name or title** narrows the outline to the folders and notes whose name or title contains what you type, opening the folders that hold them.
 
+**Every folder has a plus sign** that opens the editor for a new note in that folder at once (see "Writing and linking notes"). In a diary folder it opens today's entry instead, made if it doesn't exist yet. On a desktop, N on a folder does the same.
+
 Every row has a **…** button with its actions (on a desktop, also Shift+F10 or the Menu key):
 
 ![A folder's actions on a desktop](images/desktop-browse-actions.png)
 
 - **Open** a note (or click its title).
-- **Rename…** takes a new name in the same folder; the note or folder keeps its id, its history and its links.
+- **Rename…** takes a new name in the same folder (lower-case words joined by hyphens; see "Names"); the note or folder keeps its id, its history and its links.
 - **Move…** asks you to choose the destination folder from the outline, and can make a new folder there as part of the move. A note can only go where a note of its name is kept (not, say, into a diary folder whose entries are named by date).
 - **Delete…** asks first and says exactly what goes. Deleting a note keeps its history in the change log; removing a second name leaves its note as it is. **Only an empty folder can be deleted**: for a folder that holds anything, Delete is unavailable and says what is inside.
-- A folder also has **New note here** and **New folder here**. A new folder is made with its first note, so New folder here asks for the folder's name and then goes on to the New screen.
+- A folder also has **New note here** (the same as its plus sign) and **New folder here…**, which asks for a name and makes the empty folder at once. It shows in the outline straight away, and reaches your other devices at the next sync.
 
 Renaming or moving a folder moves everything in it, as one change in the history:
 
-- The confirmation says what will change before anything does: "This renames memos/garden to memos/vegetable patch, with 2 notes inside it. It is one change in the history." Notes that link to them show the new paths; no note's text changes.
+- The confirmation says what will change before anything does: "This renames memos/garden to memos/vegetable-patch, with 2 notes inside it. It is one change in the history." Notes that link to them show the new paths; no note's text changes.
 - **Folder roles follow the folder.** If a role names the folder (`memos/` as the memo folder, say), renaming `memos` to `notes` rewrites it to `notes/`, and the confirmation lists it ("memos/ becomes notes/ (Memos)"). On a connected device the new roles reach the server and your other devices like any change of roles.
 - A folder can't be moved inside itself, and a name already used in the target folder (ignoring capitals) is refused with a message.
 
 **Rename folder** on a note's page opens the same rename in Browse. The old Folders page (`/folders`) now leads to Browse.
 
-**On a desktop, by keyboard**, the outline works like any tree: Up and Down move, Right opens a folder or moves into it, Left closes it or moves to the folder around it, Home and End go to the first and last rows, Enter opens a note or opens and closes a folder, `*` opens every folder beside the current one, F2 renames, Delete deletes, and N starts a new note in that folder.
+**On a desktop, by keyboard**, the outline works like any tree: Up and Down move, Right opens a folder or moves into it, Left closes it or moves to the folder around it, Home and End go to the first and last rows, Enter opens a note or opens and closes a folder, `*` opens every folder beside the current one, F2 renames, Delete deletes, and N starts a new note in that folder (today's entry in a diary folder).
 
 ### Guidance for agents
 
@@ -123,17 +125,26 @@ A second brain can hold what you want every agent to know: `AGENTS.md` for your 
 
 ## Writing and linking notes
 
-**New** asks where the note goes and for a title. There is no kind of note to choose: what a note is comes from the folder it is in. The folder is the one you came from (**New note here** in Browse), otherwise the memos folder; the list shows every folder with what it is for, and **New folder in …** adds one there (made when the note is first saved). One line says what the folder gives:
+A new note starts from a folder: the plus sign beside it in Browse, **New note here** in its actions, or `N` (and the address `/new`) for a memo in the memos folder. `/new?folder=memos/garden` starts one in that folder. The editor opens at once, with the folder the note goes in (**Change** picks another from the outline, and can add a folder there), a **Name** field, and the text, which starts empty. The name is the file name; the text is yours, and nothing is put into it for you. After the name, Enter or Tab goes on to the text. Nothing is made until you press **Create** (or `Ctrl S`).
 
-- a **diary** folder: today's entry, named by its date, one per day. No title is asked; if today's entry exists, it opens.
-- a **blog** folder: a post named by date and title (`blog/2026/2026-11-29-why-memos.md`), which you can publish.
-- a **sources** folder: a source, which can't be changed once it is saved.
-- a **guidance** folder: a note your agents read (a skill in `skills` becomes `skills/<name>/SKILL.md`).
-- anywhere else: a memo named from its title (`memos/garden/sweet-peppers.md`).
+What a note is comes only from the folder it is in, and the editor says so where it matters:
 
-The path the note will get is shown before it is made, and **Change the file name** lets you pick another.
+- a **diary** folder: today's entry, named by its date, one per day. The plus sign opens it (made if needed), and no name is asked.
+- a **blog** folder: today's date goes before the name you type (`blog/2026/2026-11-29-why-memos.md`), and the path shown says so. A post stays a private draft until you publish it.
+- a **sources** folder: a line says a source can't be changed after it is saved.
+- the **skills** guidance folder: a skill is a folder of its own holding a `SKILL.md` (`skills/<name>/SKILL.md`).
+- anywhere else: a memo, `<name>.md` (`memos/garden/sweet-basil.md`).
 
-![The New screen on a phone](images/phone-new.png)
+![A new note in the editor on a phone](images/phone-new-note.png)
+
+### Names
+
+**Names of notes and folders are lower-case words joined by hyphens**: `sweet-basil`, `2026-11-29`, `über-uns`. Letters of any language are fine; spaces, capitals and punctuation are not. The name field makes this as you type: a space becomes a hyphen at once, capitals become lower case, accents come off Latin letters and other punctuation is dropped, so typing "Sweet Basil!" gives `sweet-basil`, and the path it will get is shown under the field. A few names that tools look for are allowed as they are, in capitals: `AGENTS`, `CLAUDE`, `GEMINI`, `SKILL` and `README`.
+
+- A name already used in that folder (compared ignoring capitals) is refused beside the field, as is an empty one: "memos/garden already has something called basil. Choose another name."
+- **Names from before this rule are kept.** A note imported, synced from another device or named earlier with spaces or capitals (`Reading list.md`) opens, edits and saves exactly as before, and keeps its name. Only renaming it asks for a name by the rule, and the rename says why.
+- The same field is used for a new folder, for **Rename** in Browse and on a note's page, and for a folder added while choosing one.
+- **Write it** in **Not written yet** (or a link to a missing note in the preview) opens a new note with the name by the rule (`[[Fresh Oregano]]` proposes `fresh-oregano`). Saving it makes the links lead to it; they then show its name.
 
 The editor is a markdown source editor: what you type is stored exactly, and it highlights markdown without ever rewriting it. On a desktop the editor and a live preview sit side by side; on a phone, one pane at a time with a toggle. Type `[[` to link to another note, with suggestions from your note titles and their other names. A suggestion inserts the note's own name, or its full path when another note shares the name, so the link finds that note however things are named later. In the preview, links to notes that don't exist yet look different from links to notes that do.
 

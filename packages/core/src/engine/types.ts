@@ -959,6 +959,23 @@ export interface Engine {
     folder: ObjectRef,
     options?: ChangeOptions,
   ): Promise<{ readonly id: FolderId; readonly path: string }>;
+  /**
+   * Makes one empty folder named `name` inside `parent` (a folder's id or
+   * path; '' for the top level). The name must be a slug (`names.isSlug`):
+   * `invalid-path` otherwise. `exists` when the name is taken in that
+   * folder, `not-found` when the parent does not exist, `excluded` when it
+   * is excluded. Writes one name record; no note changes, so no change
+   * record is made.
+   */
+  createFolder(
+    parent: ObjectRef,
+    name: string,
+    options?: ChangeOptions,
+  ): Promise<{
+    readonly id: FolderId;
+    readonly path: string;
+    readonly namesRevision: number;
+  }>;
   /** Every placed folder, sorted by path. */
   folders(): Promise<FolderView[]>;
   /**

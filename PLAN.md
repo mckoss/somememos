@@ -624,6 +624,15 @@ Deferred to milestone 5, where it arrives as a remote endpoint with authenticati
     - In a dated folder the plus sign opens today's entry, whose name is its date, so no name is asked. In a blog folder the date is put before the name typed.
 - **A quick way to start a memo stays:** the `N` key and the address `/new` open the editor for a new note in the memos folder.
 - **An empty folder can be made** (B.6): "New folder here" asks for a slug and makes the folder at once.
+
+**As built (0.10.0):**
+
+- The rule is `names.isSlug` and `names.slugify` in core. Spaces and common separators become hyphens, other punctuation is dropped, accents are removed from Latin letters, and a name is at most 80 characters.
+- The editor is one component behind `/edit/<path>` and `/new`. Opening a note that does not exist (a link to a missing note, "Write it") opens new-note mode with the slug of that name proposed.
+- **Writing a missing note under a slug name changes how links to it read.** The new note takes over the missing target's id, so every link to it resolves, and a link written `[[Compost Tea]]` then shows as `[[compost-tea]]`, because a link shows its target's current name. A link with a label (`[[compost-tea|Compost Tea]]`) keeps its label.
+- `engine.createFolder(parent, name)` makes an empty folder with one name record and no change record.
+- `somememos mv` refuses a new name that is not a slug and shows the one it would accept. `somememos commit` warns about new names that are not slugs and commits them all the same.
+- Not held to the rule yet: "Add another name" in the web app, and folders that `somememos mv` makes on the way to a destination.
 - **Guidance folders come with it** (milestone G.1 brought forward): a second brain made by `somememos init` starts with `AGENTS.md`, `preferences/` and `skills/` beside `memos/`, `diary/`, `blog/` and `sources/`. Everywhere else (an existing second brain, and one started in the web app, which may be about to import a folder that has its own) they are offered on the Browse screen and by `somememos init --guidance`, never made unasked.
 - **The bottom bar becomes Search, Browse, Hot, New, More.** Trending and Neglected become tabs of the Hot screen; their addresses keep working. (Chosen 2026-11-29 to make room for Browse; the alternative was Browse at the top of More.)
 

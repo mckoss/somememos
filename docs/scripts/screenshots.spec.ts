@@ -59,11 +59,18 @@ test('documentation screenshots', async ({ page }, info) => {
     await page.keyboard.press('Escape');
   }
 
-  // The New screen, from a folder.
-  await nav(page, 'New');
-  await page.getByLabel('Title').fill('Swarm season checklist');
-  await expect(page.getByTestId('new-path')).toBeVisible();
-  if (phone) await shot(page, 'new', project);
+  // A new note from a folder's plus sign: the editor with its name field.
+  await nav(page, 'Browse');
+  await tree
+    .getByRole('treeitem')
+    .filter({ hasText: 'memos' })
+    .first()
+    .getByRole('button', { name: /^New note in/ })
+    .click();
+  await page.getByLabel('Name', { exact: true }).pressSequentially('Swarm season checklist');
+  await expect(page.getByTestId('new-path')).toContainText('swarm-season-checklist.md');
+  if (phone) await shot(page, 'new-note', project);
+  await page.getByRole('button', { name: 'Done' }).click();
 
   await nav(page, 'Search');
   await page.getByRole('searchbox').fill('hive');
@@ -89,10 +96,12 @@ test('documentation screenshots', async ({ page }, info) => {
 
   // A blog post, at the publish confirmation.
   await clientGo(page, '/new?folder=blog');
-  await expect(page.getByTestId('folder-gives')).toContainText('A blog post');
-  await page.getByLabel('Title').fill('What the bees taught me');
-  await page.getByRole('button', { name: 'Start writing' }).click();
-  await typeAtEnd(page, 'A short post about the first season with the hive.');
+  await expect(page.getByTestId('new-note-role')).toContainText('A blog post');
+  await page.getByLabel('Name', { exact: true }).fill('What the bees taught me');
+  await typeAtEnd(
+    page,
+    '# What the bees taught me\n\nA short post about the first season with the hive.',
+  );
   await page.getByRole('button', { name: 'Create' }).click();
   await expect(page.getByText('Created.')).toBeVisible();
   await page.getByRole('button', { name: 'Publish…' }).click();

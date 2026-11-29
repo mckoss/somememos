@@ -2,7 +2,8 @@
 // at phone and desktop sizes. Opening and closing folders, the keyboard
 // (the WAI-ARIA tree pattern), renaming, moving and deleting notes and
 // folders, the filter, the offer of places for agents' guidance, and the
-// old Folders address. Invented notes only.
+// old Folders address. Making notes and folders from Browse is in
+// create.spec.ts. Invented notes only.
 
 import { expect, test, type Page } from '@playwright/test';
 import {
@@ -162,16 +163,20 @@ test('rename and move a note from Browse', async ({ page }) => {
   await sheet.getByRole('button', { name: 'Rename…' }).click();
   const rename = page.getByRole('dialog', { name: 'Rename' });
   await expect(rename.getByLabel(/New name for/)).toHaveValue('Tomatoes');
+  // A name from before the rule is kept until it changes, and the dialog says why.
+  await expect(rename.getByTestId('old-name-hint')).toBeVisible();
   await rename.getByLabel(/New name for/).fill('Basil');
+  await expect(rename.getByLabel(/New name for/)).toHaveValue('basil');
   await expect(rename.getByRole('alert')).toContainText('already has that name');
   await expect(rename.getByRole('button', { name: 'Rename' })).toBeDisabled();
   await rename.getByLabel(/New name for/).fill('Tomato plants');
-  await expect(rename).toContainText('It becomes memos/garden/Tomato plants.md');
+  await expect(rename.getByLabel(/New name for/)).toHaveValue('tomato-plants');
+  await expect(rename).toContainText('It becomes memos/garden/tomato-plants.md');
   await rename.getByRole('button', { name: 'Rename' }).click();
   await expect(page.getByTestId('browse-info')).toHaveText(
-    'Renamed memos/garden/Tomatoes to memos/garden/Tomato plants.',
+    'Renamed memos/garden/Tomatoes to memos/garden/tomato-plants.',
   );
-  await expect(item(page, /^Heirloom tomatoes/)).toContainText('Tomato plants.md');
+  await expect(item(page, /^Heirloom tomatoes/)).toContainText('tomato-plants.md');
   await expect(item(page, /^Heirloom tomatoes/)).toBeFocused();
 
   sheet = await actions(page, /^Heirloom tomatoes/);
@@ -184,14 +189,14 @@ test('rename and move a note from Browse', async ({ page }) => {
   await expect(picker.getByRole('radio', { name: /^2026/ })).toBeDisabled();
   await picker.getByRole('radio', { name: /kitchen/ }).check();
   await expect(move.getByTestId('move-preview')).toContainText(
-    'It becomes memos/kitchen/Tomato plants.md',
+    'It becomes memos/kitchen/tomato-plants.md',
   );
   await move.getByRole('button', { name: 'Move here' }).click();
   await expect(page.getByTestId('browse-info')).toHaveText(
-    'Moved memos/garden/Tomato plants to memos/kitchen/Tomato plants.',
+    'Moved memos/garden/tomato-plants to memos/kitchen/tomato-plants.',
   );
   // The note keeps its id; the note linking to it is unchanged.
-  const moved = await read(page, 'memos/kitchen/Tomato plants.md');
+  const moved = await read(page, 'memos/kitchen/tomato-plants.md');
   expect(moved.text).toContain('Heirloom tomatoes');
   expect((await read(page, 'memos/kitchen/Sauce.md')).hash).toBe(sauce.hash);
 });
@@ -205,36 +210,37 @@ test('rename and move a folder from Browse', async ({ page }, info) => {
   await sheet.getByRole('button', { name: 'Rename…' }).click();
   const rename = page.getByRole('dialog', { name: 'Rename this folder' });
   await rename.getByLabel(/New name for/).fill('vegetable patch');
+  await expect(rename.getByLabel(/New name for/)).toHaveValue('vegetable-patch');
   const preview = rename.getByTestId('folder-preview');
-  await expect(preview).toContainText('This renames memos/garden to memos/vegetable patch');
+  await expect(preview).toContainText('This renames memos/garden to memos/vegetable-patch');
   await expect(preview).toContainText('2 notes inside it');
   await rename.getByRole('button', { name: 'Rename' }).click();
   await expect(page.getByTestId('browse-info')).toHaveText(
-    'Renamed memos/garden to memos/vegetable patch.',
+    'Renamed memos/garden to memos/vegetable-patch.',
   );
-  expect((await read(page, 'memos/vegetable patch/Basil.md')).text).toContain('[[Tomatoes]]');
+  expect((await read(page, 'memos/vegetable-patch/Basil.md')).text).toContain('[[Tomatoes]]');
 
   // Move it into a new folder made in the picker.
-  sheet = await actions(page, /^vegetable patch/);
+  sheet = await actions(page, /^vegetable-patch/);
   await sheet.getByRole('button', { name: 'Move…' }).click();
   const move = page.getByRole('dialog', { name: 'Move to another folder' });
   const picker = move.getByTestId('folder-picker');
-  await expect(picker.getByRole('radio', { name: /vegetable patch/ })).toBeDisabled();
+  await expect(picker.getByRole('radio', { name: /vegetable-patch/ })).toBeDisabled();
   await picker.getByRole('radio', { name: /^kitchen/ }).check();
   await move.getByRole('button', { name: 'New folder in memos/kitchen' }).click();
   await move.getByLabel('New folder in memos/kitchen').fill('outdoors');
   await move.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(picker.getByRole('radio', { name: /outdoors/ })).toBeChecked();
   await expect(move.getByTestId('move-preview')).toContainText(
-    'This moves memos/vegetable patch to memos/kitchen/outdoors/vegetable patch',
+    'This moves memos/vegetable-patch to memos/kitchen/outdoors/vegetable-patch',
   );
   await page.screenshot({ path: screenshotPath('browse-move', info.project.name) });
   await move.getByRole('button', { name: 'Move here' }).click();
   await expect(page.getByTestId('browse-info')).toHaveText(
-    'Moved memos/vegetable patch to memos/kitchen/outdoors/vegetable patch.',
+    'Moved memos/vegetable-patch to memos/kitchen/outdoors/vegetable-patch.',
   );
-  await expect(item(page, /^vegetable patch/)).toBeFocused();
-  expect((await read(page, 'memos/kitchen/outdoors/vegetable patch/Basil.md')).text).toContain(
+  await expect(item(page, /^vegetable-patch/)).toBeFocused();
+  expect((await read(page, 'memos/kitchen/outdoors/vegetable-patch/Basil.md')).text).toContain(
     'Basil',
   );
   expect((await read(page, 'memos/kitchen/Sauce.md')).hash).toBe(sauce.hash);
@@ -396,78 +402,10 @@ test('Browse stays fast with 5,000 notes', async ({ page }, info) => {
   expect(first).toBeLessThan(5_000);
 });
 
-test('"New note here" creates the note in that subfolder', async ({ page }, info) => {
-  await seed(page);
-  await openBrowse(page);
-  const sheet = await actions(page, /^garden/);
-  await sheet.getByRole('button', { name: 'New note here' }).click();
-  await expect(page.getByRole('heading', { level: 1, name: 'New note' })).toBeVisible();
-  const picker = page.getByTestId('folder-picker');
-  await expect(picker.getByRole('radio', { name: /^garden/ })).toBeChecked();
-  await expect(page.getByTestId('folder-gives')).toHaveText('A memo, named from its title.');
-  // No kinds to choose from: what a note is comes from its folder.
-  await expect(page.getByRole('radio', { name: /Blog post|Memo$/ })).toHaveCount(0);
-  await page.getByLabel('Title').fill('Sweet peppers');
-  await expect(page.getByTestId('new-path')).toHaveText('It will be memos/garden/sweet-peppers.md');
-  await page.screenshot({ path: screenshotPath('new', info.project.name), fullPage: true });
-  await page.getByRole('button', { name: 'Start writing' }).click();
-  await expect(page.getByRole('heading', { name: /New note/ })).toContainText(
-    'memos/garden/sweet-peppers.md',
-  );
-  await page.getByRole('button', { name: 'Create' }).click();
-  await expect(page.getByText('Created.')).toBeVisible();
-  expect((await read(page, 'memos/garden/sweet-peppers.md')).text).toBe('# Sweet peppers\n\n');
-
-  // A source says it can't be changed once saved.
-  await clientGo(page, '/new');
-  await expect(picker.getByRole('radio', { name: /^memos/ })).toBeChecked();
-  await picker.getByRole('radio', { name: /^sources/ }).check();
-  await expect(page.getByTestId('folder-gives')).toContainText('can’t be changed once it is saved');
-
-  // "New folder here": the folder is made with its first note.
-  await openBrowse(page);
-  const kitchen = await actions(page, /^kitchen/);
-  await kitchen.getByRole('button', { name: 'New folder here' }).click();
-  const dialog = page.getByRole('dialog', { name: 'New folder' });
-  await dialog.getByLabel(/Name of the new folder/).fill('preserves');
-  await dialog.getByRole('button', { name: 'Next: its first note' }).click();
-  await expect(picker.getByRole('radio', { name: /^preserves/ })).toBeChecked();
-  await page.getByLabel('Title').fill('Plum jam');
-  await expect(page.getByTestId('new-path')).toContainText(
-    'memos/kitchen/preserves/plum-jam.md (its new folder is made with it)',
-  );
-  await page.getByRole('button', { name: 'Start writing' }).click();
-  await page.getByRole('button', { name: 'Create' }).click();
-  await expect(page.getByText('Created.')).toBeVisible();
-  expect((await read(page, 'memos/kitchen/preserves/plum-jam.md')).text).toBe('# Plum jam\n\n');
-});
-
-test('a dated folder gives today’s entry, one per day', async ({ page }) => {
-  await seed(page);
-  await clientGo(page, '/new?folder=diary');
-  await expect(page.getByTestId('folder-gives')).toHaveText(
-    'Today’s entry, named by its date: one entry per day.',
-  );
-  // No title is asked for.
-  await expect(page.getByLabel('Title')).toHaveCount(0);
-  const today = await engineCall<{ path: string }>(page, 'diaryPath');
-  await expect(page.getByTestId('new-path')).toHaveText(`It will be ${today.path}`);
-  await page.getByRole('button', { name: 'Start today’s entry' }).click();
-  await expect(page.getByRole('heading', { name: /Editing/ })).toContainText(today.path);
-
-  // It exists now: the same choice opens it.
-  await clientGo(page, '/new?folder=diary/2026');
-  await expect(page.getByTestId('folder-gives')).toContainText('already started');
-  await page.getByRole('button', { name: 'Open today’s entry' }).click();
-  await expect(page.getByRole('heading', { name: /Editing/ })).toContainText(today.path);
-  const titles = await engineCall<{ path: string }[]>(page, 'noteTitles');
-  expect(titles.filter((t) => t.path === today.path)).toHaveLength(1);
-});
-
-test('the bar has five entries, and the old list addresses pick a tab', async ({ page }, info) => {
+test('the bar has four entries, and the old list addresses pick a tab', async ({ page }, info) => {
   await seed(page);
   const bar = page.getByRole('navigation', { name: 'Main' });
-  const entries = ['Search', 'Browse', 'Hot', 'New', 'More'];
+  const entries = ['Search', 'Browse', 'Hot', 'More'];
   if (info.project.name === 'phone') {
     await expect(bar.getByRole('link').filter({ visible: true })).toHaveText(entries);
   } else {
@@ -475,10 +413,10 @@ test('the bar has five entries, and the old list addresses pick a tab', async ({
     await expect(bar.getByRole('link')).toHaveText([
       ...entries.slice(0, 3),
       'Not written yet',
-      'New',
       'More',
     ]);
   }
+  await page.screenshot({ path: screenshotPath('bar', info.project.name) });
   await nav(page, 'Browse');
   await expect(tree(page)).toBeVisible();
   await nav(page, 'Hot');

@@ -210,6 +210,8 @@ export function createRemoteEngine(client: RemoteClient): RemoteEngine {
       }),
     deleteFolder: (folder, options = {}) =>
       client.brain('POST', 'folders/delete', { body: { folder, ...msg(options.message) } }),
+    createFolder: async () =>
+      unavailable('making an empty folder', 'make it with its first note, or in the web app'),
     folders: async () =>
       (await client.brain<{ folders: engine.FolderView[] }>('GET', 'folders')).folders,
     guidance: async () =>

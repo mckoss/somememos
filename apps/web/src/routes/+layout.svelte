@@ -38,11 +38,13 @@
       also: [resolve('/trending'), resolve('/neglected')],
     },
     { href: resolve('/dangling'), label: 'Not written yet', icon: 'link', wide: true },
-    { href: resolve('/new'), label: 'New', icon: 'new' },
     { href: resolve('/more'), label: 'More', icon: 'more' },
   ];
 
-  const editing = $derived(page.route.id?.startsWith('/edit/') ?? false);
+  // The editor, for a note or a new one (`/new`), gets the whole phone screen.
+  const editing = $derived(
+    (page.route.id?.startsWith('/edit/') ?? false) || page.route.id === '/new',
+  );
   const memoryOnly = $derived(brain.storage?.kind === 'memory');
   // Conflict copies from a sync: worth a line everywhere but where they are listed.
   const conflicts = $derived(syncState.view?.connected ? syncState.view.conflicts : 0);
@@ -87,6 +89,7 @@
       e.preventDefault();
       void focusSearch();
     } else if (e.key === 'n') {
+      // A new memo, straight into the editor.
       e.preventDefault();
       void goto(resolve('/new'));
     }
@@ -309,7 +312,7 @@
 
   .mainnav ul {
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: repeat(4, 1fr);
     margin: 0;
     padding: 0;
     list-style: none;

@@ -1,22 +1,22 @@
 // Paths for new notes, from the brain's folder roles, and route helpers.
 // Pure functions: no engine calls, no DOM.
 
-import { markdown } from '@somememos/core';
+import { markdown, names } from '@somememos/core';
 
 /** A brain's role config, read loosely: the `blog` role may not be in core's types yet. */
 export type RolePatterns = Readonly<Partial<Record<string, readonly string[]>>>;
 
-/** A file name from a title: lower-case words joined by hyphens ("kebab case"). */
-export function slugify(title: string, maxLength = 80): string {
-  const slug = title
-    .normalize('NFKD')
-    .replace(/[̀-ͯ]/g, '')
-    .toLowerCase()
-    .replace(/['’]/g, '')
-    .replace(/[^\p{L}\p{N}]+/gu, '-')
-    .replace(/^-+|-+$/g, '');
-  const cut = slug.length > maxLength ? slug.slice(0, maxLength).replace(/-[^-]*$/, '') : slug;
-  return cut.replace(/-+$/, '') || 'untitled';
+/**
+ * A name from a title: lower-case words joined by hyphens, by core's rule
+ * (`names.slugify`), so every host makes the same name. Never empty.
+ */
+export function slugify(title: string, maxLength?: number): string {
+  return names.slugify(title, maxLength === undefined ? {} : { maxLength }) || 'untitled';
+}
+
+/** A name from typed text: kept when it already is one (`README` too), else made one. Never empty. */
+export function nameFrom(text: string): string {
+  return names.slugName(text) || 'untitled';
 }
 
 /** The fixed folder a pattern starts with (`memos/**` → `memos/`); '' when it starts with a wildcard. */
@@ -77,7 +77,7 @@ export function newBlogPath(title: string, date: string, roles: RolePatterns): s
   const pattern = roles.blog?.[0];
   if (pattern === undefined) return null;
   const [y, m, d] = date.split('-') as [string, string, string];
-  const slug = slugify(title);
+  const slug = nameFrom(title);
   const p = pattern.trim().replace(/^(?:\.\/|\/)+/, '');
   const stars = p.split('*').length - 1;
   if (p.includes('{YYYY}') && stars === 1 && !p.includes('**') && p.endsWith('.md')) {
@@ -108,16 +108,6 @@ export function danglingNotePath(target: string, roles: RolePatterns): string | 
   return rel.startsWith(folder) && folder !== '' ? `${rel}.md` : `${folder}${rel}.md`;
 }
 
-/** `path` with `-2`, `-3`, … before `.md` until it is not in `taken`. */
-export function uniquePath(path: string, taken: ReadonlySet<string>): string {
-  if (!taken.has(path)) return path;
-  const base = path.replace(/\.md$/i, '');
-  for (let n = 2; ; n++) {
-    const candidate = `${base}-${n}.md`;
-    if (!taken.has(candidate)) return candidate;
-  }
-}
-
 /** A sibling path for a copy of `path` set aside after a conflict. */
 export function asidePath(path: string, date: Date = new Date()): string {
   const stamp = `${localDateString(date)}-${String(date.getHours()).padStart(2, '0')}${String(
@@ -129,12 +119,6 @@ export function asidePath(path: string, date: Date = new Date()): string {
 /** A note path as a URL path: each segment percent-encoded, slashes kept. */
 export function encodeNotePath(path: string): string {
   return path.split('/').map(encodeURIComponent).join('/');
-}
-
-/** The first `# Heading` of a new note, from its title. */
-export function initialNoteText(title: string): string {
-  const t = title.trim();
-  return t ? `# ${t}\n\n` : '';
 }
 
 /** The parent folder of a path ('' for the top level), and its file name. */
@@ -156,21 +140,15 @@ export function isBlogPath(path: string, roles: RolePatterns): boolean {
   });
 }
 
-/** A readable title for a new note, from its path's file name. */
-export function titleFromPath(path: string): string {
-  const name = splitPath(path).name.replace(/\.md$/i, '');
-  return name.charAt(0).toUpperCase() + name.slice(1);
-}
-
 /**
- * Where a new note titled `title` goes in `folder` (a folder path, '' for the
- * top level), by what the folder is for (`role`, from the outline). The
- * naming rules are the ones above: a blog post is named by date and title
- * (`newBlogPath` in the blog folder itself, `<date>-<slug>.md` in a folder
- * below it); a skill in the top-level `skills` guidance folder is a folder of
- * its own holding a `SKILL.md`; anything else is named from its title. A
- * dated folder has no title-named notes (its entry comes from
- * `Engine.diaryPath`), so it gives null.
+ * Where a new note named `title` goes in `folder` (a folder path, '' for the
+ * top level), by what the folder is for (`role`, from the outline). The name
+ * is kept when it already follows the rule for names, else made to: a blog
+ * post is named by date and name (`newBlogPath` in the blog folder itself,
+ * `<date>-<name>.md` in a folder below it); a skill in the top-level
+ * `skills` guidance folder is a folder of its own holding a `SKILL.md`;
+ * anything else is `<name>.md`. A dated folder has no named notes (its entry
+ * comes from `Engine.diaryPath`), so it gives null.
  */
 export function newNoteIn(
   folder: string,
@@ -180,7 +158,7 @@ export function newNoteIn(
   roles: RolePatterns,
 ): string | null {
   if (role === 'dated') return null;
-  const slug = slugify(title);
+  const slug = nameFrom(title);
   const prefix = folder === '' ? '' : `${folder}/`;
   if (role === 'blog') {
     const first = roles.blog?.[0];

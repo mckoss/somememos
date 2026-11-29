@@ -86,8 +86,8 @@ Decided with Mike on 28 November: PLAN.md section 4, "Identity"; tasks in IMPLEM
     - [x] A second, independent look at the CLI and web app's sign-in code (7 findings, 3 medium, all in how the CLI trusts a folder's settings)
     - [x] Fix them: trusted folders, `somememos trust`, and the smaller findings (merged on the branch, for v0.9.0)
     - [ ] Mike: the Google OAuth client, then switch production to accounts mode and check it there
-- [x] Milestone B (v0.9.0): the Browse tree with rename, move and delete on each row; a new note starts from a folder; `somememos tree`; the guidance folders offered on Browse; the bottom bar is Search, Browse, Hot, New, More. Left: making an empty folder (B.6).
-- [ ] Milestone B2 (asked for on 29 November, after 0.9.0's screens): a plus sign on each folder in Browse that opens the editor directly; the name is the file name and must be a slug; no New entry in the bar; an empty folder can be made (B.6). For v0.10.0.
+- [x] Milestone B (v0.9.0): the Browse tree with rename, move and delete on each row; a new note starts from a folder; `somememos tree`; the guidance folders offered on Browse; the bottom bar is Search, Browse, Hot, New, More. 
+- [x] Milestone B2 (v0.10.0): a plus sign on each folder in Browse opens the editor directly; the name is the file name and must be lower-case words joined by hyphens; no New entry in the bar; an empty folder can be made. Left: "Add another name" is not held to the rule, and `commit` in remote mode does not warn about new folders.
 - [ ] Notes over 2 MB: the name syncs without the text (found while finishing 0.7.0)
 - [ ] Milestone G: the `guide` role, `preferences/` and `skills/` (backlog)
 

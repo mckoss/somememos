@@ -5,7 +5,7 @@
 // Only rows inside open folders are produced, and a folder shows its entries
 // a page at a time, so a large second brain renders only what is on screen.
 
-import type { engine } from '@somememos/core';
+import { names, type engine } from '@somememos/core';
 
 export type TreeFolder = engine.TreeFolder;
 export type TreeEntry = engine.TreeEntry;
@@ -284,18 +284,26 @@ export function insidePaths(folder: TreeFolder): {
   return out;
 }
 
+/** A name as the name table compares it: Unicode-normalized (NFC), ignoring capitals. */
+export function foldName(name: string): string {
+  return name.normalize('NFC').toLowerCase();
+}
+
 /** The names already used in a folder, folded, to tell whether a new name is free. */
 export function takenNames(folder: TreeFolder, except?: string): Set<string> {
   const out = new Set<string>();
   for (const e of folder.entries ?? []) {
-    if (e.id !== except) out.add(foldText(e.name.normalize('NFC')));
+    if (e.id !== except) out.add(foldName(e.name));
   }
   return out;
 }
 
-/** True when `name` (a folder name, or a file name with `.md`) is free in `folder`. */
+/**
+ * True when `name` (a folder name, or a file name with `.md`) is free in
+ * `folder`, compared as the engine compares names.
+ */
 export function nameIsFree(folder: TreeFolder, name: string, except?: string): boolean {
-  return !takenNames(folder, except).has(foldText(name.normalize('NFC')));
+  return !takenNames(folder, except).has(foldName(name));
 }
 
 /** `folder/name`, or `name` at the top level. */
@@ -309,22 +317,24 @@ export function folderCount(folder: TreeFolder): string {
   return folder.total === 1 ? '1 note' : `${folder.total.toLocaleString('en')} notes`;
 }
 
+/** How the rule for names is put to a person, where it is shown. */
+export const NAME_RULE = 'Use lower-case words joined by hyphens, like sweet-basil.';
+
 /**
- * A folder name a person typed, as the engine takes it, or a reason it
- * can't be used.
+ * A new or changed name a person typed into a name field (#lib/components/
+ * NameField.svelte), as the engine takes it (`.md` added for a note), or a
+ * reason it can't be used. Names must follow core's rule (`names.isSlug`);
+ * this is checked only where someone makes or changes a name.
  */
-export function checkName(
+export function checkNewName(
   typed: string,
   kind: 'folder' | 'note',
 ): { ok: true; name: string } | { ok: false; reason: string } {
-  let name = typed.trim();
-  if (kind === 'note' && name !== '' && !/\.md$/i.test(name)) name = `${name}.md`;
-  if (name === '' || name === '.md') return { ok: false, reason: 'Type a name.' };
-  if (name.includes('/')) return { ok: false, reason: 'A name can’t contain /.' };
-  if (name === '.' || name === '..' || name.startsWith('.')) {
-    return { ok: false, reason: 'A name can’t start with a dot.' };
-  }
-  return { ok: true, name };
+  const name = names.slugName(typed.replace(/\.md$/i, ''));
+  if (typed.trim() === '' || name === '') return { ok: false, reason: 'Type a name.' };
+  if (!names.isSlug(name)) return { ok: false, reason: NAME_RULE };
+  if (names.newNameProblem(name) !== null) return { ok: false, reason: 'That name is too long.' };
+  return { ok: true, name: kind === 'note' ? `${name}.md` : name };
 }
 
 // Copies with one change, for state a page replaces rather than changes in

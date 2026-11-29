@@ -1,9 +1,11 @@
 <script lang="ts">
-  import type { engine } from '@somememos/core';
+  import { names, type engine } from '@somememos/core';
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
   import { page } from '$app/state';
   import Dialog from '#lib/components/Dialog.svelte';
+  import FolderPicker, { type NewFolder } from '#lib/components/FolderPicker.svelte';
+  import NameField from '#lib/components/NameField.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import MarkdownView from '#lib/components/MarkdownView.svelte';
   import PublishControl from '#lib/components/PublishControl.svelte';
@@ -16,6 +18,7 @@
   import { relativeTime } from '#lib/ui/format.ts';
   import { isPublished, setPublished } from '#lib/ui/frontmatter.ts';
   import { encodeNotePath, splitPath } from '#lib/ui/paths.ts';
+  import { checkNewName, findFolder, joinPath, nameIsFree } from '#lib/ui/tree.ts';
 
   type ChangeRecord = Awaited<ReturnType<engine.Engine['log']>>[number];
 
@@ -148,24 +151,61 @@
   let busy = $state(false);
 
   // Rename or move: name records only. No note's text changes; notes that
-  // link here show the new name.
+  // link here show the new name. A new name follows the rule for names; the
+  // name a note has is never checked until it changes.
   let renameOpen = $state(false);
-  let renameTo = $state('');
+  let renameName = $state('');
+  let renameFolder = $state('');
+  let renameAdded = $state<NewFolder[]>([]);
+  let renameTree = $state<engine.TreeView | null>(null);
+  let renamePicking = $state(false);
   let renameMessage = $state('');
   let renameError = $state<string | null>(null);
 
+  const ownName = $derived(note ? splitPath(note.notePath).name.replace(/\.md$/i, '') : '');
+  const ownFolder = $derived(note ? splitPath(note.notePath).folder.replace(/\/$/, '') : '');
+
   function openRename() {
     if (!note) return;
-    renameTo = note.notePath;
+    renameName = ownName;
+    renameFolder = ownFolder;
+    renameAdded = [];
+    renamePicking = false;
     renameMessage = '';
     renameError = null;
+    renameTree = null;
     renameOpen = true;
+    void (async () => {
+      try {
+        renameTree = await (await host()).engine.tree();
+      } catch {
+        renameTree = null;
+      }
+    })();
   }
+
+  const renameChecked = $derived(
+    renameName === ownName
+      ? { ok: true as const, name: `${ownName}.md` }
+      : checkNewName(renameName, 'note'),
+  );
+  const renameTo = $derived(renameChecked.ok ? joinPath(renameFolder, renameChecked.name) : null);
+  const renameProblem = $derived.by(() => {
+    if (!note) return null;
+    if (!renameChecked.ok)
+      return renameName.trim() === '' ? 'Give the note a name.' : renameChecked.reason;
+    const f = renameTree ? findFolder(renameTree.root, renameFolder) : null;
+    if (f && !nameIsFree(f, renameChecked.name, note.id)) {
+      return 'Something in that folder already has that name. Choose another name.';
+    }
+    return null;
+  });
 
   async function doRename(close: () => void) {
     if (!note) return;
-    const to = renameTo.trim();
-    if (!to || to === note.notePath) return close();
+    const to = renameTo;
+    if (!to || renameProblem) return;
+    if (to === note.notePath) return close();
     busy = true;
     try {
       const h = await host();
@@ -461,21 +501,43 @@
 {/if}
 
 <Dialog bind:open={renameOpen} title="Rename or move this note">
-  <form id="rename-form" onsubmit={(e) => e.preventDefault()}>
-    <div class="field">
-      <label for="rename-to">New path</label>
-      <input
-        id="rename-to"
-        type="text"
-        bind:value={renameTo}
-        autocomplete="off"
-        spellcheck="false"
+  <form id="rename-form" class="rename" onsubmit={(e) => e.preventDefault()}>
+    <NameField id="rename-to" label="Name" bind:value={renameName} problem={renameProblem}>
+      {#snippet hint()}
+        {#if renameTo}It becomes <code data-testid="rename-path">{renameTo}</code>.{/if}
+        The note keeps its history, and notes that link to it show the new name; their text doesn’t change.
+      {/snippet}
+    </NameField>
+    {#if !names.isSlug(ownName)}
+      <p class="hint" data-testid="old-name-hint">
+        <code>{ownName}</code> is a name from before names were lower-case words joined by hyphens. It
+        keeps working as it is; a new name follows the rule.
+      </p>
+    {/if}
+    <p class="in-folder">
+      In <code>{renameFolder || 'the top level'}</code>
+      {#if !renamePicking}
+        <button
+          type="button"
+          onclick={() => (renamePicking = true)}
+          disabled={!renameTree}
+          aria-label="Move to another folder (now {renameFolder || 'the top level'})"
+        >
+          Move to another folder
+        </button>
+      {/if}
+    </p>
+    {#if renamePicking && renameTree}
+      <FolderPicker
+        root={renameTree.root}
+        bind:value={renameFolder}
+        bind:added={renameAdded}
+        roles={brain.roles}
+        legend="Choose where it goes"
+        name="rename-folder"
+        allowNew
       />
-      <span class="hint">
-        Folders and a file name ending in .md. The note keeps its history, and notes that link to it
-        show the new name; their text doesn’t change.
-      </span>
-    </div>
+    {/if}
     <div class="field">
       <label for="rename-msg">What changed <span class="hint">(optional)</span></label>
       <input id="rename-msg" type="text" bind:value={renameMessage} />
@@ -488,7 +550,7 @@
       type="submit"
       form="rename-form"
       class="primary"
-      disabled={busy}
+      disabled={busy || !renameTo || !!renameProblem}
       onclick={() => doRename(close)}
     >
       Rename
@@ -547,6 +609,23 @@
 </Dialog>
 
 <style>
+  .rename {
+    display: grid;
+    gap: var(--space-3);
+  }
+
+  .rename .in-folder {
+    margin: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .rename .in-folder code {
+    overflow-wrap: anywhere;
+  }
+
   .note-head {
     display: flex;
     flex-wrap: wrap;
