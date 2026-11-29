@@ -370,7 +370,8 @@ export async function runSync(
           )
         ).map((r) => r.id),
   );
-  const run = new Run(ctx, server.table, done, taken, classifier, client);
+  // The run applies records as it goes: to its own copy (the names handed out are read only).
+  const run = new Run(ctx, server.table.clone(), done, taken, classifier, client);
   for (const op of request.ops) {
     run.results.push(op.op === 'name' ? await run.name(op) : await run.text(op));
   }
