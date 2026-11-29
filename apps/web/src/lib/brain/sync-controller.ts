@@ -8,6 +8,13 @@
 //
 // - The server is the origin the app was loaded from (`/api`); it refuses
 //   cross-origin requests.
+// - On a server in accounts mode (docs/server.md, "Accounts mode") the device
+//   holds no token: requests go with the browser's HttpOnly session cookie
+//   (`credentials: 'same-origin'`), and the connection records only who was
+//   signed in. A session that has ended stops automatic sync until the
+//   person signs in again. While signed in, sync also fetches the names of
+//   the account's clients (`GET /api/clients`) and keeps them in the meta,
+//   so the change log can name who made each change while offline.
 // - The token is stored in the brain's durable meta (the events database in
 //   OPFS), beside the sync record, so "Start over" (reset) wipes it with the
 //   notes. It is never put in a URL, a message the page can display, an
@@ -67,6 +74,10 @@ import type {
   SyncProgress,
   SyncRunSummary,
   SyncView,
+  ClientLabel,
+  ClientLabels,
+  ClientView,
+  SignedInAccount,
 } from '../sync/types.ts';
 
 /** Durable meta: the connection (brain id and token). Removed by Disconnect. */
@@ -76,10 +87,17 @@ export const META_LAST_BRAIN = 'web.sync.brain';
 /** Durable meta: sync notices not yet dismissed (`SyncView.notices`). */
 export const META_NOTICES = 'web.sync.notices';
 const MAX_NOTICES = 50;
+/** Durable meta: the last known names of the account's clients (`ClientLabels`), for offline use. */
+export const META_CLIENTS = 'web.sync.clients';
+/** How often a successful sync refreshes the client names. */
+const CLIENTS_REFRESH_SECONDS = 600;
 
 interface Connection {
   readonly brainId: string;
-  readonly token: string;
+  /** The access token; null when the device syncs with the browser's sign-in (accounts mode). */
+  readonly token: string | null;
+  /** Accounts mode: who was signed in at connect time. */
+  readonly account?: SignedInAccount | null;
   /** Unix seconds. */
   readonly connectedAt: number;
 }
@@ -160,12 +178,21 @@ export const REQUEST_TIMEOUT_MS = 30_000;
 const VERSION_MISMATCH =
   'The server runs a different version of somememos, which this app can’t sync with. Reload the app to get the latest version; if that doesn’t help, the server needs updating.';
 
+/** Words for 403 `client-mismatch` (accounts mode). */
+const CLIENT_MISMATCH =
+  'This device’s copy of your second brain is tied to another sign-in of your account that is still active (for example, this browser was signed in before its cookies were cleared). Revoke that older sign-in on the Clients page, then sync again. Your notes on this device are safe.';
+
 const nowSeconds = (): number => Math.floor(Date.now() / 1000);
 const enc = encodeURIComponent;
 
 /** Removes every occurrence of `secret` from `text`. */
 function scrub(text: string, secret: string | null | undefined): string {
   return secret && secret.length >= 4 ? text.split(secret).join('•••') : text;
+}
+
+/** The credential of a connect call: a token, or null for the browser's sign-in. */
+function checkCredential(token: unknown): string | null {
+  return token === null ? null : checkToken(token);
 }
 
 function checkToken(token: unknown): string {
@@ -197,7 +224,7 @@ function storedConfig(config: storage.BrainConfig): Record<string, unknown> {
 export class SyncController {
   private readonly deps: SyncControllerDeps;
   private conn: Connection | null = null;
-  private previous: { brainId: string; origin: string } | null = null;
+  private previous: Previous | null = null;
   /** Bumped whenever the connection changes, so a run in flight stops applying. */
   private generation = 0;
   private problem: SyncProblem | null = null;
@@ -235,7 +262,7 @@ export class SyncController {
       const meta = this.deps.meta();
       return {
         conn: parseJson<Connection>(await meta.get(META_CONNECTION)),
-        previous: parseJson<{ brainId: string; origin: string }>(await meta.get(META_LAST_BRAIN)),
+        previous: parseJson<Previous>(await meta.get(META_LAST_BRAIN)),
         notices: parseJson<SyncNotice[]>(await meta.get(META_NOTICES)),
       };
     });
@@ -243,7 +270,11 @@ export class SyncController {
     this.notices = Array.isArray(notices) ? notices.slice(-MAX_NOTICES) : [];
     const sync = await this.deps.queue(() => this.deps.engine().syncStatus());
     this.lastSyncAt = sync.lastSyncAt;
-    if (conn && typeof conn.token === 'string' && typeof conn.brainId === 'string') {
+    if (
+      conn &&
+      (typeof conn.token === 'string' || conn.token === null) &&
+      typeof conn.brainId === 'string'
+    ) {
       this.conn = conn;
       this.scheduler.enable();
       this.scheduler.trigger('now');
@@ -274,6 +305,11 @@ export class SyncController {
   hint(kind: unknown): void {
     if (kind === 'online') this.scheduler.trigger('online');
     else if (kind === 'visible') this.scheduler.trigger('visible');
+    // The browser signed in again: a sync stopped by an ended session carries on.
+    else if (kind === 'signed-in' && this.conn && this.conn.token === null) {
+      this.problem = null;
+      this.scheduler.trigger('connect');
+    }
   }
 
   // --- Status ----------------------------------------------------------------
@@ -290,7 +326,9 @@ export class SyncController {
     return {
       connected,
       brainId: this.conn?.brainId ?? null,
-      tokenHint: this.conn ? this.conn.token.slice(-4) : null,
+      tokenHint: this.conn?.token ? this.conn.token.slice(-4) : null,
+      via: this.conn ? (this.conn.token === null ? 'session' : 'token') : null,
+      account: this.conn?.account ?? null,
       previousBrainId: this.previous?.brainId ?? null,
       indicator: indicatorFor({
         connected,
@@ -423,9 +461,17 @@ export class SyncController {
     return json;
   }
 
-  /** Words for a failed request made while connecting (never retried). */
-  private connectError(error: unknown): Error {
+  /**
+   * Words for a failed request made while connecting (never retried).
+   * `token` is the credential the call used (null: the browser's sign-in).
+   */
+  private connectError(error: unknown, token: string | null | undefined = this.conn?.token): Error {
     if (error instanceof ConnectPlanError) return error;
+    if (error instanceof AccountMismatchError) {
+      return new ConnectPlanError(
+        'This browser is signed in to a different account from the one this device’s second brain belongs to. Sign in as that account, or disconnect this device.',
+      );
+    }
     if (error instanceof SyncHttpError) {
       if (error.code === 'timeout') {
         return new ConnectPlanError('The server took too long to answer. Try again in a moment.');
@@ -435,11 +481,15 @@ export class SyncController {
           'The server can’t be reached. Check that this device is online, then try again.',
         );
       }
+      if (error.status === 401 && token === null) {
+        return new ConnectPlanError('Your sign-in has ended. Sign in again, then try once more.');
+      }
       if (error.status === 401) {
         return new ConnectPlanError(
           'The server didn’t accept this access token. Check it and try again.',
         );
       }
+      if (error.code === 'client-mismatch') return new ConnectPlanError(CLIENT_MISMATCH);
       if (error.status === 429) {
         return new ConnectPlanError(
           'Too many attempts with a wrong token. Wait a few minutes, then try again.',
@@ -518,9 +568,9 @@ export class SyncController {
     return { available: true, version: typeof body.version === 'string' ? body.version : null };
   }
 
-  /** The brains a token can see. The token is used for this call only. */
+  /** The brains a token can see (null: the signed-in account's). The token is used for this call only. */
   async listBrains(token: unknown): Promise<RemoteBrain[]> {
-    const t = checkToken(token);
+    const t = checkCredential(token);
     try {
       const body = (await this.api(t, 'GET', '/brains')) as { brains?: RemoteBrain[] };
       return (body.brains ?? []).map((b) => ({
@@ -529,7 +579,7 @@ export class SyncController {
         mutation: Number(b.mutation) || 0,
       }));
     } catch (error) {
-      throw this.connectError(error);
+      throw this.connectError(error, t);
     }
   }
 
@@ -538,16 +588,57 @@ export class SyncController {
     try {
       return (await this.gather(request)).plan;
     } catch (error) {
-      throw this.connectError(error);
+      throw this.connectError(error, request?.token ?? null);
     }
+  }
+
+  /**
+   * Before anything is sent or received with the browser's sign-in: the
+   * browser must still be signed in, and as the account this copy was
+   * connected with. Another account's session (someone else signed in on
+   * this browser) never receives this copy's notes: sync stops and says so.
+   */
+  private async checkAccount(conn: Connection): Promise<void> {
+    if (conn.token !== null) return;
+    const me = (await this.api(null, 'GET', '/auth/me')) as {
+      signedIn?: unknown;
+      via?: unknown;
+      account?: { id?: unknown };
+    };
+    if (me.signedIn !== true || me.via !== 'session' || !me.account) {
+      throw new SyncHttpError(401, 'unauthorized', 'signed out');
+    }
+    if (!conn.account?.id || me.account.id !== conn.account.id) {
+      throw new AccountMismatchError();
+    }
+  }
+
+  /** Who the browser is signed in as (accounts mode); refuses when it is not. */
+  private async signedIn(): Promise<SignedInAccount> {
+    const me = (await this.api(null, 'GET', '/auth/me')) as {
+      mode?: unknown;
+      signedIn?: unknown;
+      via?: unknown;
+      account?: { id?: unknown; email?: unknown; name?: unknown };
+    };
+    if (me.mode !== 'accounts' || me.signedIn !== true || me.via !== 'session' || !me.account) {
+      throw new ConnectPlanError('Sign in first: this server syncs with your sign-in.');
+    }
+    return {
+      id: String(me.account.id ?? ''),
+      email: String(me.account.email ?? ''),
+      name: typeof me.account.name === 'string' ? me.account.name : null,
+    };
   }
 
   private async gather(request: ConnectRequest): Promise<{
     plan: ConnectPlan;
-    token: string;
+    token: string | null;
+    account: SignedInAccount | null;
     serverConfig: Record<string, unknown> | null;
   }> {
-    const token = checkToken(request?.token);
+    const token = checkCredential(request?.token);
+    const account = token === null ? await this.signedIn() : null;
     const brainId = checkBrainId(request?.brainId);
     const create = request.create === true;
     const brains = await this.listBrains(token);
@@ -568,6 +659,18 @@ export class SyncController {
           state.since > 0 || state.pushedEventSeq > 0 || Object.keys(state.bases).length > 0,
       };
     });
+    // A device whose second brain belongs to another account never joins this one.
+    const before = this.previous;
+    if (
+      account !== null &&
+      before?.accountId &&
+      before.accountId !== account.id &&
+      (local.notes > 0 || local.hasSyncState)
+    ) {
+      throw new ConnectPlanError(
+        `The second brain on this device belongs to another account${before.email ? ` (${before.email})` : ''}, so it can’t be synced with this one. Sign in as that account to sync it, or delete everything on this device first (More → Start over) to start afresh with this account.`,
+      );
+    }
     const plan = planConnect({
       brainId,
       create,
@@ -580,7 +683,7 @@ export class SyncController {
       previous: this.previous,
       origin: this.deps.origin,
     });
-    return { plan, token, serverConfig };
+    return { plan, token, account, serverConfig };
   }
 
   /**
@@ -592,7 +695,7 @@ export class SyncController {
   async connect(request: ConnectRequest, confirmed: unknown): Promise<SyncView> {
     let configChanged = false;
     try {
-      const { plan, token, serverConfig } = await this.gather(request);
+      const { plan, token, account, serverConfig } = await this.gather(request);
       if (plan.needsConfirmation && confirmed !== true) {
         throw new ConnectPlanError('This needs your confirmation first.');
       }
@@ -615,8 +718,17 @@ export class SyncController {
       this.generation++;
       this.scheduler.disable();
       if (plan.differentBrain) await this.deps.queue(() => this.deps.engine().resetSync());
-      const conn: Connection = { brainId: plan.brainId, token, connectedAt: nowSeconds() };
-      const previous = { brainId: plan.brainId, origin: this.deps.origin };
+      const conn: Connection = {
+        brainId: plan.brainId,
+        token,
+        ...(account ? { account } : {}),
+        connectedAt: nowSeconds(),
+      };
+      const previous: Previous = {
+        brainId: plan.brainId,
+        origin: this.deps.origin,
+        ...(account ? { accountId: account.id, email: account.email } : {}),
+      };
       await this.deps.queue(async () => {
         const meta = this.deps.meta();
         await meta.set(META_CONNECTION, JSON.stringify(conn));
@@ -632,7 +744,7 @@ export class SyncController {
       return this.view();
     } catch (error) {
       if (configChanged) this.emitStatus('sync', true);
-      throw this.connectError(error);
+      throw this.connectError(error, request?.token ?? null);
     }
   }
 
@@ -653,6 +765,9 @@ export class SyncController {
   async setToken(token: unknown): Promise<SyncView> {
     const conn = this.conn;
     if (!conn) throw new ConnectPlanError('This device isn’t connected to a server.');
+    if (conn.token === null) {
+      throw new ConnectPlanError('This device syncs with your sign-in, not an access token.');
+    }
     const t = checkToken(token);
     try {
       await this.api(t, 'GET', `/brains/${enc(conn.brainId)}`);
@@ -662,7 +777,7 @@ export class SyncController {
           `The server has no second brain called “${conn.brainId}” for this token.`,
         );
       }
-      throw this.connectError(error);
+      throw this.connectError(error, t);
     }
     const next: Connection = { ...conn, token: t };
     await this.deps.queue(() =>
@@ -721,7 +836,8 @@ export class SyncController {
       );
     }
     try {
-      // Only wipe once the server answers for this brain.
+      // Only wipe once the server answers for this brain, as this copy's account.
+      await this.checkAccount(conn);
       await this.api(conn.token, 'GET', `/brains/${enc(conn.brainId)}`);
     } catch (error) {
       throw this.connectError(error);
@@ -822,6 +938,7 @@ export class SyncController {
       dataChanged = true;
     });
     try {
+      await this.checkAccount(conn);
       const stop = await this.upgradeStep(conn);
       if (stop) return stop;
       if (this.restarted) {
@@ -939,6 +1056,7 @@ export class SyncController {
         tooLarge: tooLargePaths,
         notices: notices satisfies SyncNotice[],
       };
+      if (conn.token === null) void this.refreshClients(false).catch(() => undefined);
       return { ok: true };
     } catch (error) {
       if (error instanceof coreSync.ConfigConflictError) this.configConflict = error;
@@ -1077,6 +1195,15 @@ export class SyncController {
           result: { ok: false, kind: 'offline' },
         };
       }
+      if (error.status === 401 && conn.token === null) {
+        return {
+          problem: problem(
+            'auth',
+            'Your sign-in has ended, so automatic sync is stopped. Sign in again to carry on; your changes are kept here.',
+          ),
+          result: { ok: false, kind: 'auth' },
+        };
+      }
       if (error.status === 401) {
         return {
           problem: problem(
@@ -1084,6 +1211,12 @@ export class SyncController {
             'The server didn’t accept this device’s access token. Automatic sync is stopped until you enter a valid one.',
           ),
           result: { ok: false, kind: 'auth' },
+        };
+      }
+      if (error.code === 'client-mismatch') {
+        return {
+          problem: problem('client-mismatch', `${CLIENT_MISMATCH} Automatic sync is stopped.`),
+          result: { ok: false, kind: 'fatal' },
         };
       }
       if (error.status === 426 || error.code === coreSync.PROTOCOL_MISMATCH) {
@@ -1127,6 +1260,16 @@ export class SyncController {
         result: { ok: false, kind: 'server' },
       };
     }
+    if (error instanceof AccountMismatchError) {
+      const who = conn.account?.email ? ` (${conn.account.email})` : '';
+      return {
+        problem: problem(
+          'account-mismatch',
+          `This browser is signed in to a different account from the one this device’s second brain belongs to${who}. Nothing was synced, so the two stay apart. Sign in as that account to carry on, or disconnect this device from the server: your notes stay here and nothing is sent.`,
+        ),
+        result: { ok: false, kind: 'fatal' },
+      };
+    }
     if (error instanceof coreSync.ConfigConflictError) {
       return {
         problem: problem(
@@ -1141,6 +1284,63 @@ export class SyncController {
       problem: problem('other', `Sync failed: ${message}. It will try again shortly.`),
       result: { ok: false, kind: 'server' },
     };
+  }
+
+  // --- Client names (accounts mode) -------------------------------------------
+
+  private async storedClients(): Promise<ClientLabels> {
+    const self = this.deps.config().clientId;
+    const session = this.conn !== null && this.conn.token === null;
+    const stored = await this.deps.queue(async () =>
+      parseJson<ClientLabels>(await this.deps.meta().get(META_CLIENTS)),
+    );
+    if (!stored || typeof stored.labels !== 'object' || stored.labels === null) {
+      return { accounts: session, self, selfClient: null, labels: {}, fetchedAt: null };
+    }
+    return { ...stored, self, accounts: stored.accounts === true || session };
+  }
+
+  /**
+   * The last known names of the account's clients, by every id a record may
+   * carry. With `refresh`, and signed in, asks the server first (a failure
+   * keeps the stored names). Never fails for a network problem.
+   */
+  async clients(refresh: unknown): Promise<ClientLabels> {
+    if (refresh === true) await this.refreshClients(true).catch(() => undefined);
+    return this.storedClients();
+  }
+
+  /** Fetches the account's clients and stores their names (session connections only). */
+  private async refreshClients(force: boolean): Promise<void> {
+    if (this.conn === null || this.conn.token !== null) return;
+    const before = await this.storedClients();
+    if (
+      !force &&
+      before.fetchedAt !== null &&
+      nowSeconds() - before.fetchedAt < CLIENTS_REFRESH_SECONDS
+    ) {
+      return;
+    }
+    const body = (await this.api(null, 'GET', '/clients')) as { clients?: ClientView[] };
+    const labels: Record<string, ClientLabel> = { ...before.labels };
+    let selfClient = before.selfClient;
+    for (const c of body.clients ?? []) {
+      if (typeof c?.id !== 'string' || typeof c.name !== 'string') continue;
+      const label: ClientLabel = { clientId: c.id, name: c.name, kind: c.kind ?? null };
+      labels[c.id] = label;
+      for (const copy of c.copies ?? []) if (typeof copy === 'string') labels[copy] = label;
+      if (c.current) selfClient = c.id;
+    }
+    const next: ClientLabels = {
+      accounts: true,
+      self: this.deps.config().clientId,
+      selfClient,
+      labels,
+      fetchedAt: nowSeconds(),
+    };
+    await this.deps.queue(() =>
+      Promise.resolve(this.deps.meta().set(META_CLIENTS, JSON.stringify(next))),
+    );
   }
 
   // --- Conflicts and notes -------------------------------------------------------
@@ -1268,6 +1468,16 @@ export class SyncController {
   /** Replaces the blog settings. A public name another blog has is refused in words. */
   async saveBlogSettings(input: unknown): Promise<BlogSettingsView> {
     const conn = this.connected();
+    try {
+      await this.checkAccount(conn);
+    } catch (error) {
+      if (error instanceof AccountMismatchError) {
+        throw new ConnectPlanError(
+          'This browser is signed in to a different account from the one this device’s second brain belongs to.',
+        );
+      }
+      throw this.connectError(error);
+    }
     const s = (input ?? {}) as Partial<BlogSettingsInput>;
     const body: BlogSettingsInput = {
       enabled: s.enabled === true,
@@ -1333,6 +1543,20 @@ export class SyncController {
     const state = await this.deps.queue(() => coreSync.readSyncState(this.deps.meta()));
     return state.bases[id] === hash ? 'synced' : 'waiting';
   }
+}
+
+/** The brain (and origin, and account) this device last connected to. */
+interface Previous {
+  readonly brainId: string;
+  readonly origin: string;
+  /** Accounts mode: the account it belonged to. */
+  readonly accountId?: string;
+  readonly email?: string;
+}
+
+/** The browser is signed in as another account than this copy was connected with. */
+class AccountMismatchError extends Error {
+  override name = 'AccountMismatchError';
 }
 
 function parseJson<T>(text: string | undefined): T | null {
