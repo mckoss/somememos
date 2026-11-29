@@ -102,7 +102,7 @@ test('the plus sign opens the editor in that folder, and the name becomes a name
   // The name never touched the text.
   expect((await read(page, 'memos/garden/sweet-basil.md')).text).toBe('Pinch the flowers off.');
   await expect(page).toHaveURL(/\/edit\/memos\/garden\/sweet-basil\.md$/);
-  await expect(page.getByRole('heading', { level: 1 })).toContainText(
+  await expect(page.locator('h1.path-title')).toContainText(
     'Editing memos/garden/sweet-basil.md',
   );
   // Editing goes on as for any note.
@@ -153,14 +153,14 @@ test('in a diary folder the plus sign opens today’s entry, and asks no name', 
   await item(page, /^diary/)
     .getByRole('button', { name: 'Today’s entry in diary' })
     .click();
-  await expect(page.getByRole('heading', { level: 1 })).toContainText(`Editing ${today.path}`);
+  await expect(page.locator('h1.path-title')).toContainText(`Editing ${today.path}`);
   await expect(nameField(page)).toHaveCount(0);
   // Again: the same entry, one per day.
   await openBrowse(page);
   await item(page, /^diary/)
     .getByRole('button', { name: 'Today’s entry in diary' })
     .click();
-  await expect(page.getByRole('heading', { level: 1 })).toContainText(`Editing ${today.path}`);
+  await expect(page.locator('h1.path-title')).toContainText(`Editing ${today.path}`);
   const titles = await engineCall<{ path: string }[]>(page, 'noteTitles');
   expect(titles.filter((t) => t.path === today.path)).toHaveLength(1);
 });
@@ -288,7 +288,7 @@ test('renaming holds to the rule; a name from before it opens, saves and can be 
   // The old-style note opens and saves exactly as before.
   const old = await read(page, 'memos/Reading list.md');
   await clientGo(page, '/edit/memos/Reading list.md');
-  await expect(page.getByRole('heading', { level: 1 })).toContainText(
+  await expect(page.locator('h1.path-title')).toContainText(
     'Editing memos/Reading list.md',
   );
   await expect(nameField(page)).toHaveCount(0);
