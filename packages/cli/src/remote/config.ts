@@ -10,8 +10,10 @@
 // - `.somememos/remote.json` in a local-mode brain made by `somememos clone`:
 //   the server it syncs with. The brain's own config.json stays core's shape.
 //
-// No file ever holds the token: it comes from SOMEMEMOS_TOKEN, or from a
-// token file outside the working folder whose path may be recorded.
+// No file here ever holds the token: it comes from SOMEMEMOS_TOKEN, from a
+// token file outside the working folder whose path may be recorded, or from
+// the user's credentials file that `somememos login` writes
+// (./credentials.ts), outside every brain and working folder.
 
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -20,6 +22,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { CommandError } from '../brain/output.js';
 import { UsageError } from '../context.js';
 import { SIDECAR_DIR } from '../store/open.js';
+import { type StoredLogin, storedLogin } from './credentials.js';
 
 export const CONFIG_FILE = 'config.json';
 export const MANIFEST_FILE = 'manifest.json';
@@ -289,9 +292,19 @@ export function writeCloneRemote(brainRoot: string, remote: CloneRemote): string
 // ---------------------------------------------------------------------------
 // Environment-only mode
 
-/** True when the three variables of environment-only remote mode are all set. */
+/**
+ * True when environment-only remote mode is configured: SOMEMEMOS_SERVER and
+ * SOMEMEMOS_BRAIN_ID, with a token in SOMEMEMOS_TOKEN or stored by
+ * `somememos login` for that server.
+ */
 export function envRemoteConfigured(env: Env): boolean {
-  return Boolean(env[ENV.server] && env[ENV.brainId] && env[ENV.token]);
+  if (!env[ENV.server] || !env[ENV.brainId]) return false;
+  if (env[ENV.token]) return true;
+  try {
+    return storedLogin(env, normalizeServerUrl(env[ENV.server] as string)) !== null;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -345,34 +358,67 @@ export function isInside(dir: string, path: string): boolean {
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
+/** Where a token came from: the variable, a token file, or `somememos login`. */
+export type CredentialSource = 'env' | 'file' | 'login';
+
+export interface Credential {
+  /** The bearer token. Never printed. */
+  readonly token: string;
+  readonly source: CredentialSource;
+  /** The stored login, when the token came from `somememos login`. */
+  readonly login: StoredLogin | null;
+}
+
 /**
  * The bearer token: SOMEMEMOS_TOKEN, else the token file (recorded, or
- * SOMEMEMOS_TOKEN_FILE). Never printed: errors name the variable or the file,
- * never the value.
+ * SOMEMEMOS_TOKEN_FILE), else the token `somememos login` stored for
+ * `server`. Never printed: errors name the variable or the file, never the
+ * value.
  */
-export function resolveToken(env: Env, tokenFile: string | null, cwd: string): string {
+export function resolveCredential(
+  env: Env,
+  tokenFile: string | null,
+  cwd: string,
+  server?: string,
+): Credential {
   const fromEnv = env[ENV.token]?.trim();
-  if (fromEnv) return fromEnv;
+  if (fromEnv) return { token: fromEnv, source: 'env', login: null };
   const file =
     tokenFile ?? (env[ENV.tokenFile] ? resolve(cwd, env[ENV.tokenFile] as string) : null);
-  if (file) {
-    let text: string;
-    try {
-      text = readFileSync(file, 'utf8');
-    } catch (error) {
-      throw new CommandError(
-        `cannot read the token file ${file}: ${(error as NodeJS.ErrnoException).code ?? 'error'}`,
-      );
-    }
-    const token = text.trim();
-    if (token === '' || /\s/.test(token)) {
-      throw new CommandError(`the token file ${file} must hold one token on one line`);
-    }
-    return token;
+  if (file) return { token: readTokenFile(file), source: 'file', login: null };
+  if (server !== undefined) {
+    const login = storedLogin(env, server);
+    if (login) return { token: login.token, source: 'login', login };
   }
   throw new CommandError(
-    `no token: set ${ENV.token} (or pass --token-file <path> to connect or clone)`,
+    `no token: set ${ENV.token} (or pass --token-file <path> to connect or clone), or for a server with sign-in run 'somememos login${server === undefined ? '' : ` ${server}`}' to ask the brain's owner for one`,
   );
+}
+
+/** The bearer token alone (see `resolveCredential`). */
+export function resolveToken(
+  env: Env,
+  tokenFile: string | null,
+  cwd: string,
+  server?: string,
+): string {
+  return resolveCredential(env, tokenFile, cwd, server).token;
+}
+
+function readTokenFile(file: string): string {
+  let text: string;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (error) {
+    throw new CommandError(
+      `cannot read the token file ${file}: ${(error as NodeJS.ErrnoException).code ?? 'error'}`,
+    );
+  }
+  const token = text.trim();
+  if (token === '' || /\s/.test(token)) {
+    throw new CommandError(`the token file ${file} must hold one token on one line`);
+  }
+  return token;
 }
 
 /** A `--token-file` value, checked: it must exist and lie outside `folder`. */

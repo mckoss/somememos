@@ -17,13 +17,9 @@ import {
 import type { Brain, RemoteSession, Session } from '../brain/index.js';
 import type { Context } from '../context.js';
 import { EXIT_OK, UsageError } from '../context.js';
-import { RemoteError, createRemoteClient } from '../remote/client.js';
-import {
-  type CloneRemote,
-  insecureAllowed,
-  readCloneRemote,
-  resolveToken,
-} from '../remote/config.js';
+import { checkTokenExpiry, openClient } from '../remote/auth.js';
+import { RemoteError } from '../remote/client.js';
+import { type CloneRemote, readCloneRemote } from '../remote/config.js';
 import { type RemoteEngine, type RemoteNoteVersion, createRemoteEngine } from '../remote/engine.js';
 import { names, sync as coreSync } from '@somememos/core';
 import { syncWithServer } from './clone.js';
@@ -89,6 +85,8 @@ interface VersionServer {
   readonly remote: RemoteSession | null;
   /** An offline copy: the brain and its server. */
   readonly clone: { readonly brain: Brain; readonly remote: CloneRemote } | null;
+  /** An offline copy: the token's expiry warning (remote mode warns in withSession). */
+  readonly expiry?: () => Promise<void>;
 }
 
 function needsServer(ctx: Context, session: Session, what: string): VersionServer {
@@ -100,14 +98,18 @@ function needsServer(ctx: Context, session: Session, what: string): VersionServe
       `${what} needs a server: only the server keeps a note's versions, and this local brain has none; run it in a working folder (somememos connect, or SOMEMEMOS_SERVER) or an offline copy (somememos clone); see somememos help setup`,
     );
   }
-  const client = createRemoteClient({
+  const { client, credential } = openClient(ctx, {
     server: remote.server,
     brainId: remote.brainId,
-    token: resolveToken(ctx.env, remote.tokenFile, ctx.cwd),
     clientId: brain.config.clientId,
-    allowInsecure: insecureAllowed(ctx.env),
+    tokenFile: remote.tokenFile,
   });
-  return { engine: createRemoteEngine(client), remote: null, clone: { brain, remote } };
+  return {
+    engine: createRemoteEngine(client),
+    remote: null,
+    clone: { brain, remote },
+    expiry: () => checkTokenExpiry(ctx, client, credential),
+  };
 }
 
 /** Runs `fn`; a server that can't be reached is one clear line naming what needs it. */

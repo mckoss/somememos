@@ -9,7 +9,7 @@
 
 import { engine, sync } from '@somememos/core';
 import { CommandError } from '../brain/output.js';
-import { checkServerTransport } from './config.js';
+import { type CredentialSource, checkServerTransport } from './config.js';
 
 /** The engine's error codes: a server error with one of these becomes an `EngineError`. */
 const ENGINE_CODES: ReadonlySet<string> = new Set<engine.EngineErrorCode>([
@@ -68,6 +68,11 @@ export interface RemoteClientOptions {
    * a server is refused before any request (`checkServerTransport`).
    */
   readonly allowInsecure?: boolean;
+  /**
+   * Where the token came from, for the message when the server refuses it
+   * (401). Default 'env'.
+   */
+  readonly credentialSource?: CredentialSource;
 }
 
 export interface RequestOptions {
@@ -129,6 +134,13 @@ export function createRemoteClient(options: RemoteClientOptions): RemoteClient {
   const doFetch = options.fetch ?? fetchOverride ?? fetch;
   const defaultTimeout = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const origin = new URL(server).host;
+  const refusal: RefusalContext = {
+    origin,
+    server,
+    clientId,
+    source: options.credentialSource ?? 'env',
+    clientToken: token.startsWith(CLIENT_TOKEN_PREFIX),
+  };
 
   const once = async (
     method: string,
@@ -217,7 +229,7 @@ export function createRemoteClient(options: RemoteClientOptions): RemoteClient {
     const errorBody = (parsed as { error?: { code?: unknown; message?: unknown; path?: unknown } })
       ?.error;
     if (ok && parsed !== undefined && !errorBody) return parsed as T;
-    throw toError(response.status, errorBody, origin);
+    throw toError(response.status, errorBody, refusal);
   };
 
   return {
@@ -234,18 +246,53 @@ export function createRemoteClient(options: RemoteClientOptions): RemoteClient {
   };
 }
 
+/** The start of a client token (accounts mode, docs/server.md "Clients and copies"). */
+export const CLIENT_TOKEN_PREFIX = 'smm_';
+
+/** What the error messages need to know about the request's credential (never the token). */
+interface RefusalContext {
+  readonly origin: string;
+  readonly server: string;
+  readonly clientId: string;
+  readonly source: CredentialSource;
+  /** The token has a client token's form. */
+  readonly clientToken: boolean;
+}
+
+/**
+ * The message for a 401. A token from `somememos login`, or any client token
+ * on a server with sign-in, has expired or been revoked: the way back is a
+ * new login, which the owner approves. A single-user server's token is
+ * simply wrong.
+ */
+function unauthorizedMessage(r: RefusalContext, serverMessage: string): string {
+  const login = `run 'somememos login ${r.server}' to ask for a new one; the brain's owner approves it on the server`;
+  if (r.source === 'login') {
+    return `the server no longer accepts this machine's token: it has expired or the owner revoked it; ${login}`;
+  }
+  const where = r.source === 'env' ? 'SOMEMEMOS_TOKEN' : 'the token file';
+  if (r.clientToken || /client token/.test(serverMessage)) {
+    return `the server refused the token in ${where}: it has expired, was revoked, or is not a token of this server; ${login}, and remove ${where}, which is used before a login; or ask the owner for a new token to put there`;
+  }
+  return `the server refused the token (check SOMEMEMOS_TOKEN or the token file)`;
+}
+
 function toError(
   status: number,
   body: { code?: unknown; message?: unknown; path?: unknown } | undefined,
-  origin: string,
+  r: RefusalContext,
 ): Error {
+  const origin = r.origin;
   const code = typeof body?.code === 'string' ? body.code : '';
   const message = typeof body?.message === 'string' ? body.message : '';
   if (status === 401) {
+    return new RemoteError(unauthorizedMessage(r, message), status, 'unauthorized');
+  }
+  if (code === 'client-mismatch') {
     return new RemoteError(
-      `the server refused the token (check SOMEMEMOS_TOKEN or the token file)`,
+      `the server refused this copy's client id ${r.clientId}: another client of the account (another machine, or an earlier login of this one) still uses it, and each client id belongs to one client. If this machine was approved again, the owner can revoke the old client on the Clients page, and its ids pass to this one; otherwise give this copy an id of its own (a new working folder: somememos connect … --name <new name>; environment-only mode: set SOMEMEMOS_CLIENT_ID; an offline copy: clone it again)`,
       status,
-      'unauthorized',
+      code,
     );
   }
   if (code !== '' && ENGINE_CODES.has(code)) {

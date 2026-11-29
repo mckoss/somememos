@@ -24,6 +24,32 @@ export interface Context {
    * `clockOf(ctx)` to read it (defaults to the system clock).
    */
   now?: () => number;
+  /**
+   * Waits `ms` milliseconds, rejecting when `signal` aborts. Optional so
+   * tests can skip real waits (`somememos login` polling); use
+   * `sleepOf(ctx)`.
+   */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Aborts a waiting command, as Ctrl-C does (tests). */
+  signal?: AbortSignal;
+}
+
+/** The context's sleep, or a real timer that an abort signal cuts short. */
+export function sleepOf(ctx: Context): (ms: number, signal?: AbortSignal) => Promise<void> {
+  if (ctx.sleep) return ctx.sleep;
+  return (ms, signal) =>
+    new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) return reject(signal.reason);
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(signal?.reason);
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
 }
 
 export function processContext(): Context {

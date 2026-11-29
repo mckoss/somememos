@@ -25,17 +25,15 @@ import {
 } from '../brain/index.js';
 import type { Context } from '../context.js';
 import { EXIT_OK, UsageError } from '../context.js';
-import { createRemoteClient } from '../remote/client.js';
+import { checkTokenExpiry, openClient } from '../remote/auth.js';
 import {
   type CloneRemote,
   ENV,
   checkBrainId,
   checkDeviceName,
   checkTokenFile,
-  insecureAllowed,
   normalizeServerUrl,
   readCloneRemote,
-  resolveToken,
   writeCloneRemote,
 } from '../remote/config.js';
 import { type RemoteEngine, createRemoteEngine } from '../remote/engine.js';
@@ -207,13 +205,12 @@ export async function syncWithServer(
 ): Promise<SyncRecord> {
   const converted = await brain.stores.meta.get(META_V1_CLONE);
   if (converted !== undefined) throw convertedCloneError(brain, remote);
-  const token = resolveToken(ctx.env, remote.tokenFile, ctx.cwd);
-  const client = createRemoteClient({
+  const { client, credential } = openClient(ctx, {
     server: remote.server,
     brainId: remote.brainId,
-    token,
     clientId: brain.config.clientId,
-    allowInsecure: insecureAllowed(ctx.env, allowInsecure),
+    tokenFile: remote.tokenFile,
+    allowInsecure,
   });
   const server = createRemoteEngine(client);
   const shared = cloneConfigSync(brain, server);
@@ -226,6 +223,7 @@ export async function syncWithServer(
     if (error instanceof coreSync.ConfigConflictError) throw configConflictError(error);
     throw error;
   }
+  await checkTokenExpiry(ctx, client, credential);
   const sum = (pick: (o: engine.SyncOutcome) => number) =>
     result.outcomes.reduce((n, o) => n + pick(o), 0);
   const named = async (ids: readonly string[]): Promise<engine.NoteName[]> => {
@@ -445,13 +443,12 @@ async function checkSameRoles(
   remote: CloneRemote,
   allowInsecure: boolean,
 ): Promise<void> {
-  const token = resolveToken(ctx.env, remote.tokenFile, ctx.cwd);
-  const client = createRemoteClient({
+  const { client } = openClient(ctx, {
     server: remote.server,
     brainId: remote.brainId,
-    token,
     clientId: brain.config.clientId,
-    allowInsecure: insecureAllowed(ctx.env, allowInsecure),
+    tokenFile: remote.tokenFile,
+    allowInsecure,
   });
   const info = await createRemoteEngine(client).brainInfo();
   const canonical = (roles: object) => JSON.stringify(sortDeep(roles));
