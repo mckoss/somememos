@@ -70,9 +70,9 @@ Decided with Mike on 28 November: PLAN.md section 4, "Identity"; tasks in IMPLEM
 - [x] I.3 SQLite and Postgres stores
 - [x] I.4 Server and sync protocol version 2
 - [x] I.5 CLI, including `mv` for folders and `ln`
-- [x] I.6 Web app (client side; end-to-end run against the real server in progress)
-- [~] I.7 Replica property tests and docs (in progress: core speed and convergence fixes, web and server end to end)
-- [ ] I.8 Links: a second name for a note
+- [x] I.6 Web app
+- [x] I.7 Replica property tests and docs (v0.7.0, with the second security review's fixes)
+- [x] I.8 Links: a second name for a note (v0.7.0)
 - [x] The web app says "second brain" wherever a person reads it
 
 ## Next, in order (asked for on 28 November)
