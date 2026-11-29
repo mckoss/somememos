@@ -27,6 +27,11 @@ import {
 // hooks.server.ts reads $app/env, which only the SvelteKit plugin provides.
 vi.mock('$app/env', () => ({ building: false }));
 
+// Every test here starts a server on a real database and stores notes through
+// it; on a busy machine one passed the default five seconds (it stores 44
+// notes), so the file gets room.
+vi.setConfig({ testTimeout: 30_000 });
+
 type Handler = (event: unknown) => Promise<Response>;
 const ORIGIN = 'https://blog.example';
 

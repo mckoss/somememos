@@ -9,5 +9,9 @@ export default defineProject({
     name: 'cli',
     include: ['src/**/*.test.ts'],
     environment: 'node',
+    // These tests start processes, write real files and, where a database is
+    // given, run a real server. On a shared CI runner a test that takes four
+    // seconds here passes the default five, so every test gets room.
+    testTimeout: 30_000,
   },
 });
