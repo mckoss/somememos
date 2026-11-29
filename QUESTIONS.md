@@ -120,3 +120,8 @@ Collected while Mike was away overnight (from 2026-11-27). None of these blocked
     - `AGENTS`, `CLAUDE`, `GEMINI`, `SKILL` and `README` are allowed in capitals, because tools look for those names.
     - **A side effect to know about:** with slug names, a link reads as the slug. If a note says `[[Compost Tea]]` and you then write that note, it is named `compost-tea` and the link shows as `[[compost-tea]]`. To keep prose reading naturally you would write `[[compost-tea|Compost Tea]]`. Say if you want links to show a note's first heading instead of its name; that is a larger change to how links are shown.
 
+27. **A sync fault that could lose an edit, fixed in 0.10.2** (PLAN.md section 4, "As built").
+    - If one device had deleted a note but not yet synced, and you tapped "Compare again" on it while another device edited that note, the edit was deleted from every device with nothing reported. On a server it stayed in the note's history, so it could be restored, but nothing told you to look.
+    - Now the edited text is kept as a conflict copy. A delete made by 0.10.1 or earlier that has not synced yet still behaves the old way.
+    - It needed "Compare again" (or connecting to a different server) at just that moment, so it is unlikely to have happened to you. The server in production holds no second brain yet.
+

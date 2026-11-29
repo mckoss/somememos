@@ -73,7 +73,8 @@ describePg('the outline over HTTP', () => {
     const mutation = Number(r.headers.get('x-somememos-mutation'));
     const tree = r.body as engine.TreeView;
     expect(tree.namesRevision).toBe(mutation);
-    expect(JSON.stringify(tree)).not.toMatch(/vault|tq|marmot|lynx/i);
+    // `-tq`, not `tq`: a random id can contain the letters "tq", never a hyphen.
+    expect(JSON.stringify(tree)).not.toMatch(/vault|-tq|marmot|lynx/i);
     expect(JSON.stringify(tree)).not.toContain(hiddenId);
     expect(paths(tree.root)).toEqual([
       '',
