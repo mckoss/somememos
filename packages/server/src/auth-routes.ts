@@ -22,7 +22,7 @@
 
 import { type Accounts, DEFAULT_TOKEN_DAYS, TOKEN_DAYS, type TokenDays } from './accounts.js';
 
-import { approvalPage, codeEntryPage, messagePage } from './auth-pages.js';
+import { approvalPage, approvedPage, codeEntryPage, messagePage } from './auth-pages.js';
 import {
   type Authorizer,
   type FailureLimiter,
@@ -400,11 +400,7 @@ export class AuthRoutes {
       days: days as TokenDays,
     });
     if (!done) return missed(404);
-    return messagePage(
-      200,
-      'Approved',
-      `"${name.slice(0, 100)}" can now finish signing in, and its token works for ${days} days. You can close this page.`,
-    );
+    return approvedPage(name, days);
   }
 
   // --- JSON

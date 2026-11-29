@@ -309,7 +309,7 @@ Per account, over all its brains, each configurable ([deploy.md](deploy.md#varia
 
 ### Sign-in pages
 
-Browser navigations, answered with redirects or plain HTML pages (no script, `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`, never cached). In single-user mode every `/auth/…` address is a 404 page.
+Browser navigations, answered with redirects or plain HTML pages (no script, `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`, never cached). They are styled like the web app (its palette in light and dark, following the device), with an inline style sheet, and names a machine or person chose are shown in `<bdi>`. In single-user mode every `/auth/…` address is a 404 page.
 
 | Route | Does |
 |---|---|
