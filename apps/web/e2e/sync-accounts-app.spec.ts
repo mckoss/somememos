@@ -401,7 +401,8 @@ test('a token to copy is shown once; Clients renames, renews and revokes', async
     await expect(owl.getByRole('button', { name: /^Revoke/ })).toHaveCount(0);
     // Ended clients are folded into a closed section, after the active ones.
     const ended = page.getByTestId('clients-ended');
-    await expect(ended.locator('summary')).toHaveText('No longer active (1)');
+    // Earlier sign-ins of this invented person on the shared test server end up there too.
+    await expect(ended.locator('summary')).toHaveText(/^No longer active \(\d+\)$/);
     await expect(owl).toBeHidden();
     await expect(page.getByTestId('clients').getByTestId('client-current')).toBeVisible();
     await ended.locator('summary').click();
