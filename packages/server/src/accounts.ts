@@ -102,12 +102,14 @@ const infoOf = (r: ClientRow): ClientInfo => ({
 
 /** A client name as given: trimmed, control characters removed, at most `MAX_CLIENT_NAME`. */
 export function cleanClientName(name: string): string {
-  return name
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u001f\u007f]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, MAX_CLIENT_NAME);
+  return (
+    name
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\u0000-\u001f\u007f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, MAX_CLIENT_NAME)
+  );
 }
 
 /** A browser client's name, from its user agent: "Firefox on Mac", "Safari on iPhone", … */

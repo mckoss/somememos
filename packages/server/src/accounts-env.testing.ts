@@ -102,6 +102,7 @@ export async function accountsServer(
     config?: Partial<ServerConfig>;
     pool?: Awaited<ReturnType<typeof testPool>>;
     dataDir?: string;
+    log?: Partial<Pick<Console, 'error' | 'info' | 'warn'>>;
   } = {},
 ): Promise<AccountsServer> {
   const issuer = await startStubIssuer();
@@ -127,7 +128,7 @@ export async function accountsServer(
     pool,
     now,
     limiter: new FailureLimiter({ perAddress: 10_000, total: 100_000 }),
-    log: { error: () => undefined, info: () => undefined, warn: () => undefined },
+    log: { error: () => undefined, info: () => undefined, warn: () => undefined, ...options.log },
   });
   await app.start();
 
