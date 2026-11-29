@@ -37,9 +37,10 @@ export function describePg(name: string, fn: () => void): void {
 }
 
 const cleanups: (() => Promise<void> | void)[] = [];
+// Many generated seeds (SOMEMEMOS_SYNC_SEEDS) leave many servers to close.
 afterAll(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn();
-});
+}, 600_000);
 
 /** A temporary directory, removed after the test file. */
 export function tempDir(prefix = 'somememos-server-'): string {
