@@ -9,7 +9,6 @@ import MarkdownIt from 'markdown-it';
 import type { MarkdownIt as Renderer, StateCore, StateInline, Token } from 'markdown-it';
 import DOMPurify from 'dompurify';
 import { markdown as md } from '@somememos/core';
-import { slugify } from './paths.ts';
 
 /** What the renderer needs to know about a `[[link]]` target. */
 export interface WikiLinkInfo {
@@ -38,9 +37,21 @@ export function splitFrontMatter(text: string): FrontMatterSplit {
   return { frontMatter: m[1] ?? '', body: text.slice(m[0].length) };
 }
 
-/** A heading's anchor id. Prefixed so it can never clobber a DOM property. */
+/**
+ * A heading's anchor id. Prefixed so it can never clobber a DOM property.
+ * Its own rule, not the one for names (core's `names.slugify`): anchors in
+ * links already written must keep meaning the same heading.
+ */
 export function headingId(text: string): string {
-  return `h-${slugify(text, 60)}`;
+  const slug = text
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/['’]/g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, '-')
+    .replace(/^-+|-+$/g, '');
+  const cut = slug.length > 60 ? slug.slice(0, 60).replace(/-[^-]*$/, '') : slug;
+  return `h-${cut.replace(/-+$/, '') || 'untitled'}`;
 }
 
 /**

@@ -67,5 +67,13 @@ export {
   type RespellResult,
   type TargetResolution,
 } from './text.js';
+export {
+  CONVENTIONAL_NAMES,
+  MAX_SLUG_LENGTH,
+  isSlug,
+  slugName,
+  slugify,
+  type SlugifyOptions,
+} from './slug.js';
 export { sha256HexSync } from './sha256.js';
 export { normalizeDanglingKey } from '../markdown/resolve.js';

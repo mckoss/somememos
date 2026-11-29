@@ -1,22 +1,17 @@
 // Paths for new notes, from the brain's folder roles, and route helpers.
 // Pure functions: no engine calls, no DOM.
 
-import { markdown } from '@somememos/core';
+import { markdown, names } from '@somememos/core';
 
 /** A brain's role config, read loosely: the `blog` role may not be in core's types yet. */
 export type RolePatterns = Readonly<Partial<Record<string, readonly string[]>>>;
 
-/** A file name from a title: lower-case words joined by hyphens ("kebab case"). */
-export function slugify(title: string, maxLength = 80): string {
-  const slug = title
-    .normalize('NFKD')
-    .replace(/[̀-ͯ]/g, '')
-    .toLowerCase()
-    .replace(/['’]/g, '')
-    .replace(/[^\p{L}\p{N}]+/gu, '-')
-    .replace(/^-+|-+$/g, '');
-  const cut = slug.length > maxLength ? slug.slice(0, maxLength).replace(/-[^-]*$/, '') : slug;
-  return cut.replace(/-+$/, '') || 'untitled';
+/**
+ * A name from a title: lower-case words joined by hyphens, by core's rule
+ * (`names.slugify`), so every host makes the same name. Never empty.
+ */
+export function slugify(title: string, maxLength?: number): string {
+  return names.slugify(title, maxLength === undefined ? {} : { maxLength }) || 'untitled';
 }
 
 /** The fixed folder a pattern starts with (`memos/**` → `memos/`); '' when it starts with a wildcard. */
