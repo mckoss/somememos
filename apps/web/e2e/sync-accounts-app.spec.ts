@@ -433,7 +433,8 @@ test('the change log and a note’s history name the client, and filter by it', 
       headers: {
         authorization: `Bearer ${token}`,
         'content-type': 'application/json',
-        'x-somememos-client': 'hermes-copy',
+        // A copy id belongs to one account on the whole server, so each project uses its own.
+        'x-somememos-client': `hermes-copy-${tag}`,
         ...PROTOCOL,
       },
       body: JSON.stringify({

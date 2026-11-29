@@ -142,12 +142,12 @@ I.2 to I.6 land as one release (0.7.0): the stored format changes, so no half of
 Goal: PLAN.md section 8, "Sign-in and client tokens". Starts when milestone I is done.
 
 - [ ] **S.0 Mike: a Google OAuth client.** Create it in the Google Cloud console with the site's callback address, and set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` on the Railway service. Nothing below can be tried in production without it.
-- [ ] **S.1 Accounts and sessions.** Postgres tables for accounts, sessions and clients; brains owned by an account and scoped to it (ids, repository directories); every API route authorised by owner; the client on every record bound to the token's client; storage errors that reveal nothing; limits per account (PLAN.md section 8, "Before a second person can sign in"). Single-user mode with the environment token kept for servers without Google configured.
-- [ ] **S.2 Sign in with Google.** The OpenID Connect flow on the server, the session cookie, sign-out, the optional allowed-addresses list, and a second brain created on first sign-in. *Done when* tests cover a forged state, a replayed code, a wrong audience and an expired session.
-- [ ] **S.3 Client tokens.** Tokens stored hashed, one per named client, with expiry; `somememos login` with a code the owner approves; a token to copy from Settings; renew and revoke; the CLI's expiry warning.
-- [ ] **S.4 Clients page and attribution.** The list of clients with last use and last change; the change log and note history showing and filtering by client; browsers registered as clients.
-- [ ] **S.5 Web app.** Sign-in and sign-out in the app, sync using the session, and the signed-out offline case unchanged.
-- [ ] **S.6 Security review** of the whole flow by an independent agent, with fixes, and the guides updated.
+- [x] **S.1 Accounts and sessions.** Postgres tables for accounts, sessions and clients; brains owned by an account and scoped to it (ids, repository directories); every API route authorised by owner; the client on every record bound to the token's client; storage errors that reveal nothing; limits per account (PLAN.md section 8, "Before a second person can sign in"). Single-user mode with the environment token kept for servers without Google configured.
+- [x] **S.2 Sign in with Google.** The OpenID Connect flow on the server, the session cookie, sign-out, the optional allowed-addresses list, and a second brain created on first sign-in. *Done when* tests cover a forged state, a replayed code, a wrong audience and an expired session.
+- [x] **S.3 Client tokens.** Tokens stored hashed, one per named client, with expiry; `somememos login` with a code the owner approves; a token to copy from Settings; renew and revoke; the CLI's expiry warning.
+- [x] **S.4 Clients page and attribution.** The list of clients with last use and last change; the change log and note history showing and filtering by client; browsers registered as clients.
+- [x] **S.5 Web app.** Sign-in and sign-out in the app, sync using the session, and the signed-out offline case unchanged.
+- [x] **S.6 Security review** of the whole flow by an independent agent, with fixes, and the guides updated.
 
 ## Milestone B — Browse the whole second brain
 
