@@ -34,6 +34,7 @@ export const ENGINE_METHODS = [
   'move',
   'deleteNote',
   'deleteFolder',
+  'createFolder',
   'folders',
   'tree',
   'guidance',

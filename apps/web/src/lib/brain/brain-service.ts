@@ -100,6 +100,7 @@ const CHANGE_METHODS: ReadonlySet<string> = new Set([
   'move',
   'deleteNote',
   'deleteFolder',
+  'createFolder',
   'createLink',
   'retargetLink',
   'deleteLink',
