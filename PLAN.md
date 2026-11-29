@@ -790,6 +790,16 @@ Decided 2026-11-28; milestone S in IMPLEMENTATION.md, built straight after the i
 - Storage errors pass git and filesystem messages, which may contain server paths, back to the caller. Replace them with a plain message and log the detail.
 - Limits per account: notes, name records, bytes and requests.
 
+**As built on the server** (29 November; the contract is docs/server.md, "Accounts mode"):
+
+- **Two modes.** With `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` unset the server is in single-user mode with the environment token, unchanged. With them set it is in accounts mode and the environment token is not accepted. `/api/health` and `GET /api/auth/me` say which.
+- **Second brains belong to an account.** A second brain made by an account gets a random internal key (`b_…`) for its rows and its repository directory; its name is unique only within the account, and another account's second brain answers exactly as one that does not exist. The first sign-in makes one called `main`. Blog names stay unique across the server.
+- **Switching an existing server.** Second brains from single-user mode have no account. The account whose verified address equals `SOMEMEMOS_OWNER_EMAIL` adopts them when it signs in; otherwise they are out of reach in accounts mode.
+- **Clients.** Each browser sign-in is a client; signing out revokes it. A token client is approved through the device flow (`POST /api/auth/device`, the owner's approval page at `/auth/device`, the CLI polling `POST /api/auth/device/token`) or made from Settings and shown once. A token reaches every second brain of its account. Expiry counts from when the token is handed out or renewed. Only a signed-in session can list, rename, renew or revoke clients.
+- **Copies and clients.** An offline copy keeps its own id for its local sequence and conflict names. In accounts mode the first client to use a copy id claims it; another active client using it is refused (`client-mismatch`), and it passes on when its client is revoked, expired or signed out. Every event, change record and note version also stores the authenticated client, and commits are authored by it. A record id already held by another client is refused, not treated as a duplicate.
+- **Limits per account**, changeable in the environment: 100 second brains, 100,000 notes, 1,000,000 name records, 5 GiB, 600 requests a minute; 30 a minute per address on sign-in routes. Rates are counted in memory per server process.
+- **Storage errors** answer with a plain message; the detail is logged on the server.
+
 **What this changes elsewhere:** every row is already keyed by brain; brains gain an owner account. The public blog address uses the owner's chosen name, as now. Holding other people's notes makes the privacy items of section 8 (data policy, export, account deletion, how long the event log is kept) due before the service is announced, not after.
 
 ### Publishing a blog
