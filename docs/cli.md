@@ -214,6 +214,8 @@ $ somememos mv memos/beekeeping/frame-log.md "memos/beekeeping/Frame Journal.md"
 somememos: mv: the new name "Frame Journal" is not lower-case words joined by hyphens; use memos/beekeeping/frame-journal.md
 ```
 
+A folder the move makes on the way is held to the same rule (`the new folder "Frame Logs" is not lower-case words joined by hyphens; use memos/frame-logs/frame-journal.md`); a folder that exists is never checked, whatever its name.
+
 A move that keeps the name is never refused, so a note named before this rule (or imported with spaces or capitals) can still move, and keeps its name until you rename it. `commit` checks new notes and folders the same way, but only warns (`somememos: warning: memos/Field Notes: the name of this new folder is not lower-case words joined by hyphens; committed as it is …`) and commits them.
 
 `mv` moves a whole folder too, on disk, with everything in it (pictures and other files as well), and rewrites the folder roles in `.somememos/config.json` that name it:

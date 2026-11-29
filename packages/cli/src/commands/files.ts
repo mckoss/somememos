@@ -79,7 +79,8 @@ files with uncommitted edits; that is not an edit and logs nothing.
 - A new name is lower-case words joined by hyphens (sweet-basil.md, or
   AGENTS.md, CLAUDE.md, GEMINI.md, SKILL.md and README.md as they are). A
   move that keeps the name keeps any name, so notes named before this rule
-  can still move.
+  can still move. A folder the move makes on the way follows the rule too;
+  folders that exist are never checked.
 - If you already renamed the file with another tool, somememos reports the
   old path as missing and the new one as new; run mv with both to say it was
   a rename.
@@ -151,23 +152,49 @@ const isNotePath = (path: string) => markdown.isMarkdownPath(path);
 
 /**
  * Why `to` can't be the new path of `from`: its name changes and is not
- * lower-case words joined by hyphens (core's `names.isSlug`). The message
- * shows the path that would be accepted. A move that keeps the name is
- * never refused, whatever the name.
+ * lower-case words joined by hyphens (core's `names.isSlug`), or a folder
+ * the move would make on the way there is not. Folders that exist
+ * (`folders`, compared as the brain compares names) are never checked, nor
+ * is a name the move keeps, whatever it is. The message shows the path
+ * that would be accepted.
  */
-export function newNameProblem(from: string, to: string): string | null {
+export function newNameProblem(
+  from: string,
+  to: string,
+  folders: readonly string[] = [],
+): string | null {
   const note = isNotePath(to);
   const nameOf = (p: string) => {
     const base = markdown.baseName(p);
     return note ? base.replace(/\.md$/i, '') : base;
   };
+  const existing = new Set(folders.map((f) => markdown.foldName(f)));
+  // The folders on the way: each one the move would make must follow the rule.
+  const parts = markdown.dirName(to) === '' ? [] : markdown.dirName(to).split('/');
+  const fixed: string[] = [];
+  let bad: string | null = null;
+  let at = '';
+  for (const part of parts) {
+    at = at === '' ? part : `${at}/${part}`;
+    if (existing.has(markdown.foldName(at)) || names.isSlug(part)) {
+      fixed.push(part);
+      continue;
+    }
+    bad ??= part;
+    fixed.push(names.slugify(part));
+  }
   const name = nameOf(to);
-  if (name === nameOf(from) || names.isSlug(name)) return null;
-  const slug = names.slugify(name);
-  const rule = `the new name "${name}" is not lower-case words joined by hyphens`;
-  if (slug === '') return `${rule}; give a name with letters or digits`;
-  const folder = markdown.dirName(to);
-  const accepted = `${folder === '' ? '' : `${folder}/`}${slug}${note ? '.md' : ''}`;
+  const nameBad = name !== nameOf(from) && !names.isSlug(name);
+  if (bad === null && !nameBad) return null;
+  const slug = nameBad ? names.slugify(name) : name;
+  const rule =
+    bad !== null
+      ? `the new folder "${bad}" is not lower-case words joined by hyphens`
+      : `the new name "${name}" is not lower-case words joined by hyphens`;
+  if (slug === '' || fixed.some((f) => f === '')) {
+    return `${rule}; give a name with letters or digits`;
+  }
+  const accepted = `${fixed.length === 0 ? '' : `${fixed.join('/')}/`}${slug}${note ? '.md' : ''}`;
   return `${rule}; use ${accepted}`;
 }
 
@@ -349,7 +376,7 @@ export const mvCommand: Command = {
             : `a folder's new path cannot end in .md`,
         );
       }
-      const problem = newNameProblem(from, to);
+      const problem = newNameProblem(from, to, await folders());
       if (problem !== null) throw new UsageError(problem);
       if (session.remote) {
         const record = await remoteMove(session, session.remote, from, to, message);
