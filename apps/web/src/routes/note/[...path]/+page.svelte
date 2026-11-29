@@ -231,24 +231,50 @@
     }
   }
 
-  // Other names (links): one note reached by more than one name.
+  // Other names (links): one note reached by more than one name. A new
+  // name follows the rule for names, as a rename does, in a folder chosen
+  // with the folder picker (the note's own folder to start with).
   let nameOpen = $state(false);
-  let nameTo = $state('');
+  let nameName = $state('');
+  let nameFolder = $state('');
+  let nameAdded = $state<NewFolder[]>([]);
+  let nameTree = $state<engine.TreeView | null>(null);
+  let namePicking = $state(false);
   let nameError = $state<string | null>(null);
 
   function openAddName() {
     if (!note) return;
-    const { folder: f } = splitPath(note.notePath);
-    nameTo = f;
+    nameName = '';
+    nameFolder = ownFolder;
+    nameAdded = [];
+    namePicking = false;
     nameError = null;
+    nameTree = null;
     nameOpen = true;
+    void (async () => {
+      try {
+        nameTree = await (await host()).engine.tree();
+      } catch {
+        nameTree = null;
+      }
+    })();
   }
+
+  const nameChecked = $derived(checkNewName(nameName, 'note'));
+  const nameTo = $derived(nameChecked.ok ? joinPath(nameFolder, nameChecked.name) : null);
+  const nameProblem = $derived.by(() => {
+    if (!nameChecked.ok) return nameName.trim() === '' ? null : nameChecked.reason;
+    const f = nameTree ? findFolder(nameTree.root, nameFolder) : null;
+    if (f && !nameIsFree(f, nameChecked.name)) {
+      return 'Something in that folder already has that name. Choose another name.';
+    }
+    return null;
+  });
 
   async function doAddName(close: () => void) {
     if (!note) return;
-    let to = nameTo.trim();
-    if (!to) return;
-    if (!/\.md$/i.test(to)) to = `${to}.md`;
+    const to = nameTo;
+    if (!to || nameProblem) return;
     busy = true;
     try {
       const r = await (await host()).engine.createLink(note.id, to, { message: null });
@@ -582,23 +608,38 @@
 </Dialog>
 
 <Dialog bind:open={nameOpen} title="Add another name">
-  <form id="name-form" onsubmit={(e) => e.preventDefault()}>
-    <div class="field">
-      <label for="name-to">Another path for this note</label>
-      <input
-        id="name-to"
-        type="text"
-        bind:value={nameTo}
-        autocomplete="off"
-        spellcheck="false"
-        placeholder="folder/Other name.md"
+  <form id="name-form" class="rename" onsubmit={(e) => e.preventDefault()}>
+    <NameField id="name-to" label="Another name" bind:value={nameName} problem={nameProblem}>
+      {#snippet hint()}
+        {#if nameTo}It is <code data-testid="name-path">{nameTo}</code>.{/if}
+        Opening, editing and linking by this name reach this same note: one text, one history. Links typed
+        with it show the note’s own name once saved. Removing the name later leaves the note as it is.
+      {/snippet}
+    </NameField>
+    <p class="in-folder">
+      In <code>{nameFolder || 'the top level'}</code>
+      {#if !namePicking}
+        <button
+          type="button"
+          onclick={() => (namePicking = true)}
+          disabled={!nameTree}
+          aria-label="Choose another folder (now {nameFolder || 'the top level'})"
+        >
+          Choose another folder
+        </button>
+      {/if}
+    </p>
+    {#if namePicking && nameTree}
+      <FolderPicker
+        root={nameTree.root}
+        bind:value={nameFolder}
+        bind:added={nameAdded}
+        roles={brain.roles}
+        legend="Choose the folder for this name"
+        name="name-folder"
+        allowNew
       />
-      <span class="hint">
-        Opening, editing and linking by this name reach this same note: one text, one history. Links
-        typed with it show the note’s own name once saved. Removing the name later leaves the note
-        as it is.
-      </span>
-    </div>
+    {/if}
     {#if nameError}<p class="notice error" role="alert">{nameError}</p>{/if}
   </form>
   {#snippet actions(close)}
@@ -607,7 +648,7 @@
       type="submit"
       form="name-form"
       class="primary"
-      disabled={busy || nameTo.trim() === ''}
+      disabled={busy || !nameTo || !!nameProblem}
       onclick={() => doAddName(close)}
     >
       Add name

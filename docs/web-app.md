@@ -81,7 +81,7 @@ Opening a note shows it rendered, with its role, **Linked from** (backlinks), it
 
 A note can be reached by more than one name, in any folder, and stays one note: one text, one history, one score. (A typical use: `AGENTS.md` and `CLAUDE.md` as one note.)
 
-- **Add another name** on the note's page takes a path such as `memos/kitchen/Sweet basil.md`. Opening, editing or linking by that name reaches the same note, and the page says when you opened it by its other name.
+- **Add another name** on the note's page takes a name by the same rule as a rename (lower-case words joined by hyphens, turned so as you type), in the note's own folder or one you choose with **Choose another folder** (where you can also make a new one). Opening, editing or linking by that name reaches the same note, and the page says when you opened it by its other name.
 - A link typed with the other name, `[[Sweet basil]]`, is the same note, and shows the note's own name once saved.
 - **Remove** beside a name takes the name away and leaves the note.
 - Deleting the note leaves its other names leading nowhere. **Not written yet** lists them under "Names that lead nowhere", each with **Remove**.
