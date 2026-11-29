@@ -81,3 +81,10 @@ Collected while Mike was away overnight (from 2026-11-27). None of these blocked
     - Instructions, `preferences/` and `skills/` get a new `guide` role: searchable, but left out of hot, trending and neglected, because agents read them every session.
     - Skills that include files other than markdown (scripts, templates) can't be stored yet. That waits on the attachments decision.
 
+23. **Identity as built: things to know** (PLAN.md section 4, "As built").
+    - Opening a second brain is about 2.5 times slower than before (126 ms against 50 ms at 5,000 notes). Everything else is faster than before. A saved snapshot of the name table would fix opening; say if you want it now.
+    - Two rare cases around excluded folders leave other devices needing a full resync: excluding a folder and later including it again, and moving a note out of an excluded folder.
+    - A clone made by the CLI before 0.7.0 cannot keep syncing after it converts; `sync` says how to start a fresh copy. Nothing is lost locally.
+    - Run `import-git` before anything else indexes a folder, or the history of names before that point is not recorded (scores and change records still are).
+    - An independent security review of the new server code found three high-severity leaks of excluded notes' text and several smaller ones. All were fixed before release; see docs/security-review-2026-11-29.md. Its list of things that are safe only with one user is now part of the sign-in milestone.
+

@@ -155,7 +155,7 @@ Each item keeps one log score per half-life:
 
 ### Identity: permanent ids and names
 
-Decided 2026-11-28, replacing identity by path. Until it is built (IMPLEMENTATION.md, milestone I), the code still keys notes by path with rename records; wherever this section and older text in this plan disagree, this section is the design.
+Decided 2026-11-28, replacing identity by path, and built in 0.7.0. Wherever this section and older text in this plan disagree, this section is the design. "As built" at the end of this section lists where the code differs from the text.
 
 **Why.** With identity by path, renaming a folder is one rename per note. A replica that was offline at the time can then create a note in the old folder, edit a note at its old path, or log reads against it, and each of those has to be guessed at. Git has the same problem and answers it with heuristics. somememos records the rename instead, and makes names a property of an object that never changes identity.
 
@@ -238,6 +238,18 @@ Decided 2026-11-28, replacing identity by path. Until it is built (IMPLEMENTATIO
 - **A conflict copy records the id of its original** in its change record, in place of naming it in the message.
 - **A folder rename that rewrites a role pattern** sends the config with the name operations, applied in one transaction. Whether a note is excluded is judged by its path as of each operation.
 - **Upgrading.** A brain with no server converts in place. A server on protocol 2 refuses protocol 1 clients plainly. A synced copy with nothing waiting to send starts again from the server; one with unsent changes is told to export them first. No brain is on the production server yet, so nothing more elaborate is built.
+
+**As built (0.7.0).**
+
+- **Merged ids and stored text.** Stored text is never rewritten *by* a merge, but text that names a merged id would hash differently on different replicas. So the replica that wrote such a version corrects its own: after a sync it maps the alias to the survivor, stores that without an event, and sends it as an ordinary write next round.
+- **Merged ids and scores.** Events logged under an alias count for the survivor. Scores are folded together with the names; when the set of merges changes, the log is refolded, so the result depends only on the events and the merges, never on the order they arrived. The burst rule treats both ids as one note.
+- **A reset re-sends names.** After "Compare again", or connecting to a different second brain, a client sends every name it holds again. The same server answers "duplicate"; another applies the ordinary rules.
+- **A move or link never commits an edit.** A note with uncommitted changes stays uncommitted through a rename.
+- **Activity counts** (`status().activity`) leave name records out; `status().events` counts every log entry.
+- **Speed** (SQLite, 5,000 notes, medians): a save 12 ms, a read 2.7 ms, a create 15 ms, renaming a folder of 500 notes 226 ms, all nearly independent of size. Opening and the first read take 126 ms, about 2.5 times the time before ids, because the name log is replayed once; a saved snapshot of the name table would remove that.
+- **Not built:** a role pattern rewritten by a folder move is sent through the shared-settings step, not in the same request as the rename. Two edge cases around excluded folders need a full resync of other replicas: a folder excluded and later included again, and an object created inside an excluded folder and later moved out.
+- **The CLI** reads a note in local mode exactly as it is on disk, runs `import-git` best before anything else has indexed the folder (only then is the full history of names recorded), and refuses to sync a clone that was converted from the old format, explaining how to start a fresh copy.
+- **The web app** names files that clash only by case `name (2).md` on import, and names the kept copy of a conflict `name (copy <date>).md`.
 
 **Choices made while writing this, for Mike to confirm** (QUESTIONS.md): the `id:` link syntax and id format; working folders holding visible text with no stored copy beside them; notes stored by id in the server's repository; folders merging on a name clash; the stored form in an export being visible text (so an export stays a plain folder of notes, with the name records in `events.jsonl`).
 
@@ -765,6 +777,13 @@ Decided 2026-11-28; milestone S in IMPLEMENTATION.md, built straight after the i
 - **Tokens are stored hashed**, are shown once, and are sent only as a bearer header over HTTPS.
 - **Every browser that signs in is a client too,** named from its device and browser, so the same list covers phones and laptops.
 - **Every change says which client made it.** Events and change records already carry a client; that becomes the client's id from this list. The change log and a note's history show the client by name, and can be filtered by it.
+
+**Before a second person can sign in** (from the security review of 2026-11-29; each is safe today only because there is one user):
+
+- Brain ids are one namespace for the whole server, and creating one that exists answers "exists", so ids can be probed. Scope them to their owner, in the API and in the repository directories.
+- The client named on events, change records and commits is whatever the request says. Bind it to the token's client, so one client cannot write as another, and so a name record that reuses another client's record id is refused, not dropped as a duplicate.
+- Storage errors pass git and filesystem messages, which may contain server paths, back to the caller. Replace them with a plain message and log the detail.
+- Limits per account: notes, name records, bytes and requests.
 
 **What this changes elsewhere:** every row is already keyed by brain; brains gain an owner account. The public blog address uses the owner's chosen name, as now. Holding other people's notes makes the privacy items of section 8 (data policy, export, account deletion, how long the event log is kept) due before the service is announced, not after.
 
