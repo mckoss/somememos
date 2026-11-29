@@ -149,15 +149,22 @@ Goal: PLAN.md section 8, "Sign-in and client tokens". Starts when milestone I is
 - [x] **S.5 Web app.** Sign-in and sign-out in the app, sync using the session, and the signed-out offline case unchanged.
 - [x] **S.6 Security review** of the whole flow by an independent agent, with fixes, and the guides updated.
 
+## Follow-up to milestone S — the security review of the CLI and web app
+
+Goal: fix the seven findings of the client-side review (PLAN.md section 8, "Trusted folders"). Released with milestone B as 0.9.0.
+
+- [ ] **S.7 Trusted folders in the CLI,** credentials sent only where the user set them up, `somememos trust`, and `login` checking the approval address.
+- [ ] **S.8 The smaller findings:** terminal-safe output, changes credited by the server's record and not by copy id, the credentials file's permissions and locking, the account sent with every sync request, the copy-once token cleared when the page is left.
+
 ## Milestone B — Browse the whole second brain
 
 Goal: PLAN.md section 6, "Browse". Asked for on 29 November; starts when the web app's sign-in work (S.4, S.5) has landed, because it changes the same screens.
 
-- [ ] **B.1 The tree in core and the engine.** One call that returns the outline (folders, notes, second names, each folder's role and counts), fast at 5,000 notes, the same on every host.
+- [x] **B.1 The tree in core and the engine.** One call that returns the outline (folders, notes, second names, each folder's role and counts), fast at 5,000 notes, the same on every host.
 - [ ] **B.2 Browse screen in the web app.** The outline, opening and closing, with open, rename, move, delete, "new note here" and "new folder here" on each row. It replaces the Folders page. *Done when* it is usable by keyboard and on a phone, in both themes.
 - [ ] **B.3 New note from a folder.** The New screen takes a folder and a title and says what that folder's role gives you (today's entry, a post, a source, a memo).
-- [ ] **B.4 `somememos tree`** in the CLI, local and remote, with `--json`.
-- [ ] **B.5 Guidance folders** (G.1): the `guide` role in core, the default layout with `AGENTS.md`, `preferences/` and `skills/`, offered to an existing second brain from Browse.
+- [x] **B.4 `somememos tree`** in the CLI, local and remote, with `--json`.
+- [x] **B.5 Guidance folders** (G.1): the `guide` role in core, the default layout with `AGENTS.md`, `preferences/` and `skills/`, offered to an existing second brain from Browse. *(Core and CLI done; the offer in the web app comes with B.2.)*
 
 ## Milestone G — Guidance for agents (backlog)
 

@@ -612,7 +612,15 @@ Deferred to milestone 5, where it arrives as a remote endpoint with authenticati
 - **Act where you are.** Each row offers what applies to it: open, rename, move, delete, and for a folder "new note here" and "new folder here". Renames and moves are the name records of section 4, so nothing here is a new mechanism. Browse replaces the separate Folders page.
 - **A new note starts from a folder, not from a kind.** The New screen asks where the note goes (the folder you were browsing, else the memos folder) and for a title. Notes are not typed: what a note *is* comes only from the role of the folder it is in. The screen says what that folder gives you: in a dated folder, today's entry, named by its date, one per day; in a blog folder, a post named by date and title that can be published; in a sources folder, a source that cannot be changed once committed; anywhere else, a memo named from its title.
 - **The CLI gets the same view:** `somememos tree` prints the outline, with roles, for agents and people.
-- **Guidance folders come with it** (milestone G.1 brought forward): new second brains start with `AGENTS.md`, `preferences/` and `skills/` beside `memos/`, `diary/`, `blog/` and `sources/`, and an existing second brain is offered them on the Browse screen, never given them unasked.
+- **Guidance folders come with it** (milestone G.1 brought forward): a second brain made by `somememos init` starts with `AGENTS.md`, `preferences/` and `skills/` beside `memos/`, `diary/`, `blog/` and `sources/`. Everywhere else (an existing second brain, and one started in the web app, which may be about to import a folder that has its own) they are offered on the Browse screen and by `somememos init --guidance`, never made unasked.
+- **The bottom bar becomes Search, Browse, Hot, New, More.** Trending and Neglected become tabs of the Hot screen; their addresses keep working. (Chosen 2026-11-29 to make room for Browse; the alternative was Browse at the top of More.)
+
+**As built in core and the CLI** (29 November):
+
+- `engine.tree()` returns the outline: folders (role, notes directly inside, notes at any depth), notes and second names, folders first, in the order that makes names unique. A start folder and a depth limit are options. At 5,000 notes it takes 16 ms in memory, 29 ms on SQLite and 26 ms on Postgres. The remote CLI reads it from `GET /api/brains/{b}/tree`.
+- `somememos tree [folder]` prints it, with `--depth`, `--folders`, `--empty` and `--json`. Empty folders are hidden unless asked for.
+- **The `guide` role.** A guide note is searchable and its reads are logged, but it is left out of hot, trending and neglected, and its edits and links to it log nothing. In search it ranks on its words alone. A folder's role is that of the deepest pattern naming it or a folder above it.
+- `engine.guidance()` reports which of the three places exist; `engine.createGuidance()` adds the missing ones with one change record. A place claimed by another role or excluded is left alone and reported as blocked. `CLAUDE.md` is not made as a second name of `AGENTS.md`; that is a choice for the owner (`somememos ln`).
 
 ## 7. Clients, sync and offline use
 
@@ -815,6 +823,7 @@ Decided 2026-11-28; milestone S in IMPLEMENTATION.md, built straight after the i
     - Limits are checked before anything is stored and atomically per account, and stored events have a limit too (10,000,000 by default).
     - Over https the cookies carry the `__Host-` prefix and answers send `Strict-Transport-Security`.
     - **Not built:** suspending an account, and rate limits shared between server processes.
+- **Trusted folders** (from the security review of the CLI and web app, docs/security-review-2026-11-29-clients.md; being built for 0.9.0). A folder's server settings are the folder's word, and the folder may have been prepared by someone else. The CLI honours them, and uses any credential for them, only for a folder set up on this machine by `connect`, `clone`, `init` or `somememos trust`. The list is kept in the user's configuration folder, with the server, the second brain and the account for each folder. Elsewhere the CLI refuses before reading or sending a credential. `SOMEMEMOS_TOKEN` goes only to `SOMEMEMOS_SERVER` when that is set. `somememos login` refuses an approval address that is not on the server it asked.
 - **The CLI** keeps a login's token in `credentials.json` in the user's configuration folder (`~/.config/somememos` by default), readable by its owner only. A token given in the environment or a token file is used first.
 - **The web app** keeps no token in accounts mode, only the session cookie. Signing out also disconnects the device from the server; the notes stay on it.
 

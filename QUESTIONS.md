@@ -101,8 +101,13 @@ Collected while Mike was away overnight (from 2026-11-27). None of these blocked
     - An independent security review of the new server code found three high-severity leaks of excluded notes' text and several smaller ones. All were fixed before release; see docs/security-review-2026-11-29.md. Its list of things that are safe only with one user is now part of the sign-in milestone.
 
 24. **Browse and creating notes: choices to confirm** (PLAN.md section 6, "Browse"; asked for on 29 November).
-    - Browse replaces the Folders page. Where it sits in the bottom bar on a phone is open: the bar already has six entries. I will have the screens drawn both ways (Browse in the bar with Trending and Neglected as tabs of Hot, or Browse at the top of More) and show you.
+    - Browse replaces the Folders page. I gave it a place in the bottom bar, which becomes Search, Browse, Hot, New, More; Trending and Neglected become tabs of Hot. I did not draw the other option (Browse at the top of More) as I said I would; say if you would rather have it and I will switch.
     - Notes stay untyped: a note is a diary entry, a post, a source or a memo only because of the folder it is in. The New screen will ask for the folder and tell you what that folder gives you.
-    - The guidance folders (`AGENTS.md`, `preferences/`, `skills/`) are created for new second brains and only offered to an existing one.
+    - The guidance folders (`AGENTS.md`, `preferences/`, `skills/`) are created by `somememos init` for a new second brain, and offered (never made unasked) in the web app and for an existing one. `CLAUDE.md` as a second name of `AGENTS.md` is left for you to add with `somememos ln`.
     - Whether creating a memo should weigh more than an ordinary edit needs a new `create` event kind and an experiment. Not started.
+
+25. **Trusted folders in the CLI: a change you will notice** (PLAN.md section 8, "Trusted folders"; from the security review of the CLI and web app).
+    - The review showed that a folder prepared by someone else, such as a cloned repository, could make the CLI send your token to another server, or use your login to copy private notes into that folder. Agents run inside other people's repositories, so I am having it fixed properly.
+    - After the fix, the CLI uses a folder's server settings only for a folder set up on this machine. **Each folder you connected before 0.9.0 needs `somememos trust` run in it once.** The refusal message says so.
+    - A softer rule (warn but continue) would leave the leak open, so I did not choose it. Say if you want a different trade.
 
