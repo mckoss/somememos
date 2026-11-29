@@ -39,7 +39,13 @@
 // never records a commit that is not already in the repository, because git
 // commits first. (If the data volume is restored from a backup older than
 // the database, the recorded commit is missing; requests then fail with a
-// clear error rather than guess.)
+// clear error rather than guess.) A request the server refuses itself (an
+// HttpError, BrainError or EngineError answered in the 400s) is put back at
+// once and keeps no ref: it was refused, so nothing it made is worth keeping.
+// Its objects are not pruned (`git prune` walks the whole repository, too
+// costly per refused request); the limits are checked before `git add`, so
+// a write refused at a limit writes no object at all, and anything else
+// left unreferenced goes with git's own gc.
 //
 // Names revisions. On the server the names revision a client sees is the
 // mutation number (./server-names.ts): every route that returns visible text
@@ -58,8 +64,12 @@
 // (`RequestOptions.authClient`) records that client on every entry it
 // numbers (`auth_client` on events, name entries, change records and note
 // versions), authors its git commits, and updates the client's last change.
-// Limits per account (`BrainServiceOptions.limits`) are checked before the
-// database commit of any request that grew what a brain holds.
+// Limits per account (`BrainServiceOptions.limits`) are checked before each
+// git commit, from what the working tree is about to store (so a refused
+// write leaves nothing in the repository), and again before the database
+// commit. Each check holds the account's own advisory lock until the
+// transaction ends, so writes to different brains of one account cannot
+// pass a limit together.
 //
 // Pure reads take neither the lock nor the repository check. `readBrain`
 // runs a request that logs nothing (search, lists, status, titles, dangling
@@ -131,6 +141,29 @@ interface Usage {
   readonly notes: number;
   readonly names: number;
   readonly bytes: number;
+}
+
+const USAGE_KEYS = ['notes', 'names', 'bytes'] as const;
+
+/** What a brain held when a request began (unmeasured: nothing). */
+function usageOf(row: BrainRow): Usage {
+  return {
+    notes: Number(row.usage_notes ?? 0),
+    names: Number(row.usage_names ?? 0),
+    bytes: Number(row.usage_bytes ?? 0),
+  };
+}
+
+/** Runs before a commit's files are staged, with the accepted name records; throws to refuse. */
+type CommitGuard = (acceptedNames: number) => Promise<void>;
+
+/**
+ * True for an error that is the server refusing the request (a 4xx answer),
+ * not a failure: the commits of a refused request are not worth keeping.
+ */
+function refusedByServer(error: unknown): boolean {
+  if (error instanceof HttpError || error instanceof BrainError) return error.status < 500;
+  return error instanceof coreEngine.EngineError;
 }
 
 /** A brain-level failure, with the HTTP status it maps to. Never names a note. */
@@ -617,6 +650,16 @@ export class BrainService {
         const session = this.namesCache.session(id, stores.events, q);
         const names = () => session.names();
         published = session.publish;
+        // An account's brain: a commit that would take it over a limit is refused before it is made.
+        const guard: CommitGuard | null =
+          owner === OWNER_ID
+            ? null
+            : async (accepted) => {
+                await this.checkLimits(client, owner, id, row, {
+                  ...(await this.workingUsage(text)),
+                  names: accepted,
+                });
+              };
         const ctx: BrainContext = {
           brainId: id,
           get engine() {
@@ -638,7 +681,7 @@ export class BrainService {
           names,
           revisionAt: async (asOf) => revisionAt(stores, await names(), asOf, await counter()),
           commitChanges: (input, mutations) =>
-            this.commitChanges(id, auth, repo, stores, text, names, input, mutations),
+            this.commitChanges(id, auth, repo, text, names, guard, input, mutations),
           numberEntries: async () => {
             crossed ||= (await this.stampNames(id, auth)).crossed500;
             crossed ||= (await this.stampEntries(id, auth)).crossed500;
@@ -654,7 +697,7 @@ export class BrainService {
           }
         }
         crossed ||= (await this.stampNames(id, auth)).crossed500;
-        await this.commitLeftovers(id, auth, repo, stores, text, names, clientId, now);
+        await this.commitLeftovers(id, auth, repo, stores, text, names, guard, clientId, now);
         crossed ||= (await this.stampEntries(id, auth)).crossed500;
         const head = await repo.head();
         if (head !== recorded) {
@@ -688,8 +731,10 @@ export class BrainService {
         if (head !== recorded && crossed) await repo.maintain();
         return { result, mutation };
       } catch (error) {
-        // Still holding the lock: put the working tree back before the rollback.
-        await repo.recover(recorded).catch(() => undefined);
+        // Still holding the lock: put the working tree back before the rollback. A
+        // commit made for a request the server refused itself is not kept: only a
+        // failure (a crash, a database error) leaves a commit worth keeping.
+        await repo.recover(recorded, { keep: !refusedByServer(error) }).catch(() => undefined);
         throw error;
       }
     });
@@ -814,9 +859,9 @@ export class BrainService {
     brainId: string,
     auth: string | null,
     repo: BrainRepo,
-    stores: storage.Stores,
     text: storage.NoteTextStore,
     names: () => Promise<ServerNames>,
+    guard: CommitGuard | null,
     input: CommitInput,
     mutations: ReadonlyMap<string, number> = new Map(),
   ): Promise<CommittedChanges | null> {
@@ -828,6 +873,8 @@ export class BrainService {
       const last = entries.at(-1)?.mutation ?? 0;
       writeFileSync(file, serializeNamesFile(namesFileOf(table, last)));
     }
+    // Before anything reaches git's object store (`git add` writes the blobs).
+    await guard?.(entries.length);
     const changes = await repo.stageAll();
     if (changes.length === 0) return null;
     // An authenticated client authors its own commits, whatever the request said.
@@ -877,6 +924,7 @@ export class BrainService {
     stores: storage.Stores,
     text: storage.NoteTextStore,
     names: () => Promise<ServerNames>,
+    guard: CommitGuard | null,
     clientId: string,
     now: number,
   ): Promise<void> {
@@ -892,7 +940,7 @@ export class BrainService {
       { client: string; message: string | null; time: string; notes: string } | undefined;
     const author = change?.client ?? clientId;
     const n = Number(change?.notes ?? 0);
-    await this.commitChanges(brainId, auth, repo, stores, text, names, {
+    await this.commitChanges(brainId, auth, repo, text, names, guard, {
       author,
       time: Math.min(change ? Number(change.time) : now, now),
       message:
@@ -916,11 +964,7 @@ export class BrainService {
     recorded: string | null,
     names: number,
   ): Promise<void> {
-    const before: Usage = {
-      notes: Number(row.usage_notes ?? 0),
-      names: Number(row.usage_names ?? 0),
-      bytes: Number(row.usage_bytes ?? 0),
-    };
+    const before = usageOf(row);
     let { notes, bytes } = before;
     const unmeasured = row.usage_notes === null || row.usage_bytes === null;
     if (head !== null && (head !== recorded || unmeasured)) {
@@ -933,24 +977,56 @@ export class BrainService {
       }
     }
     const after: Usage = { notes, names, bytes };
-    const keys = ['notes', 'names', 'bytes'] as const;
-    if (unmeasured || row.usage_names === null || keys.some((k) => after[k] !== before[k])) {
+    if (unmeasured || row.usage_names === null || USAGE_KEYS.some((k) => after[k] !== before[k])) {
       await client.query(
         `UPDATE server_brains SET usage_notes = $2, usage_names = $3, usage_bytes = $4
          WHERE brain_id = $1`,
         [brainId, after.notes, after.names, after.bytes],
       );
     }
+    await this.checkLimits(client, owner, brainId, row, after);
+  }
+
+  /** What the working tree is about to store: notes with text and their bytes (git's blob sizes). */
+  private async workingUsage(text: storage.NoteTextStore): Promise<Omit<Usage, 'names'>> {
+    let notes = 0;
+    let bytes = 0;
+    for (const entry of await text.list()) {
+      notes++;
+      bytes += entry.size;
+    }
+    return { notes, bytes };
+  }
+
+  /**
+   * Refuses (403 `limit-exceeded`) when the account would hold more than a
+   * limit that `after`, this brain's usage, grows past what the brain held
+   * when the request began. A check that finds something grown first takes
+   * the account's advisory lock, held until the transaction ends: the other
+   * brains' usage it reads is committed and cannot change until this
+   * request is done, so measuring and committing are one step per account.
+   */
+  private async checkLimits(
+    client: pg.PoolClient,
+    owner: string,
+    brainId: string,
+    row: BrainRow,
+    after: Usage,
+  ): Promise<void> {
     const limits = this.options.limits;
-    const grew = keys.filter((k) => after[k] > before[k]);
+    const before = usageOf(row);
+    const grew = USAGE_KEYS.filter((k) => after[k] > before[k]);
     if (!limits || grew.length === 0) return;
-    const { rows } = await client.query<{ notes: string; names: string; bytes: string }>(
+    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+      `somememos-account:${owner}`,
+    ]);
+    const { rows } = await client.query<Record<keyof Usage, string>>(
       `SELECT coalesce(sum(usage_notes), 0) AS notes, coalesce(sum(usage_names), 0) AS names,
               coalesce(sum(usage_bytes), 0) AS bytes
-       FROM server_brains WHERE owner_id = $1`,
-      [owner],
+       FROM server_brains WHERE owner_id = $1 AND brain_id <> $2`,
+      [owner, brainId],
     );
-    const total = rows[0] as { notes: string; names: string; bytes: string };
+    const others = rows[0] as Record<keyof Usage, string>;
     const limit: Record<keyof Usage, readonly [number, string]> = {
       notes: [limits.notes, 'notes'],
       names: [limits.nameRecords, 'name records'],
@@ -958,7 +1034,7 @@ export class BrainService {
     };
     for (const k of grew) {
       const [max, what] = limit[k];
-      if (Number(total[k]) > max) {
+      if (Number(others[k]) + after[k] > max) {
         throw new HttpError(
           403,
           'limit-exceeded',
