@@ -5,12 +5,50 @@ import { names } from '@somememos/core';
 import { describe, expect, it } from 'vitest';
 import { ADA, GRACE, accountsServer, setCookie } from './accounts-env.testing.js';
 import { cleanClientName } from './accounts.js';
-import { safeReturn } from './auth-routes.js';
+import { safeReturn, sameOrigin } from './auth-routes.js';
 import { loadServerConfig } from './config.js';
 import { describePg } from './test-env.testing.js';
 
 const DAY = 86400;
 const NOTE = names.generateId('note');
+
+describePg('the same-origin checks compare whole origins (finding 10)', () => {
+  it('refuses another scheme or port on the same host', async () => {
+    const s = await accountsServer();
+    const ada = await s.signIn(ADA);
+    const post = (url: string, origin: string, path = '/api/clients') =>
+      s.app.handle(
+        new Request(`${url}${path}`, {
+          method: 'POST',
+          headers: {
+            cookie: `somememos_session=${ada}`,
+            origin,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ name: 'made elsewhere' }),
+        }),
+        { clientAddress: '127.0.0.1' },
+      );
+    // The handler's own check, for every API request.
+    expect((await post('https://localhost:4173', 'http://localhost:4173')).status).toBe(403);
+    expect((await post('http://localhost:4173', 'http://localhost:4174')).status).toBe(403);
+    expect((await post('http://localhost:4173', 'null')).status).toBe(403);
+    expect((await post('http://localhost:4173', 'http://localhost:4173')).status).toBe(201);
+    // The sign-in pages' check (sign-out from a page with no script).
+    const out = await s.app.handle(
+      new Request('http://localhost:4173/auth/sign-out', {
+        method: 'POST',
+        headers: { cookie: `somememos_session=${ada}`, origin: 'https://localhost:4173' },
+      }),
+      { clientAddress: '127.0.0.1' },
+    );
+    expect(out.status).toBe(403);
+    expect((await s.api('GET', '/api/brains', { session: ada })).status).toBe(200);
+    expect(
+      sameOrigin('https://memos.example.test:443', new URL('https://memos.example.test/x')),
+    ).toBe(true);
+  });
+});
 
 describe('client and machine names (finding 9)', () => {
   it('drops format characters, C1 controls and other invisible characters', () => {

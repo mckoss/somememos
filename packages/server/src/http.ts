@@ -74,7 +74,8 @@
 //
 // Errors are `{ error: { code, message, path? } }` with a proper status.
 // Cross-origin browser requests are refused: there are no CORS headers, and
-// a request whose Origin is another host gets 403.
+// a request whose Origin is another host (in accounts mode, another origin:
+// scheme, host and port) gets 403.
 
 import { VERSION, engine as coreEngine, markdown, names, storage, sync } from '@somememos/core';
 import { ensureMigrated, MIGRATIONS } from '@somememos/pg-store';
@@ -91,7 +92,7 @@ import {
   type Principal,
 } from './auth.js';
 import { messagePage } from './auth-pages.js';
-import { AuthRoutes, sameSite } from './auth-routes.js';
+import { AuthRoutes, sameOrigin, sameSite } from './auth-routes.js';
 import { OidcClient } from './oidc.js';
 import { PublicBlogs } from './blog.js';
 import { parseBlogSettings, readBlogSettings, writeBlogSettings } from './blog-settings.js';
@@ -218,6 +219,15 @@ function atMutation<T>(value: T, mutation: number): T {
     return { ...value, namesRevision: mutation };
   }
   return value;
+}
+
+/** True when `origin` names the host of `url` (a single-user server's same-site check). */
+function sameHost(origin: string, url: URL): boolean {
+  try {
+    return new URL(origin).host === url.host;
+  } catch {
+    return false; // "null" (a sandboxed page or file) or garbage
+  }
 }
 
 /** Removes `undefined` entries, for options objects under `exactOptionalPropertyTypes`. */
@@ -902,16 +912,14 @@ export function createApp(options: AppOptions): App {
     try {
       // Same origin only: browsers on other origins get no CORS headers, and
       // a cross-origin request that would not need a preflight is refused here.
+      // Accounts mode compares the whole origin (scheme, host and port); a
+      // single-user server, as before, the host.
       const origin = request.headers.get('origin');
-      if (origin !== null) {
-        let host: string | null = null;
-        try {
-          host = new URL(origin).host;
-        } catch {
-          host = null; // "null" (a sandboxed page or file) or garbage
-        }
-        if (host !== url.host)
-          throw new HttpError(403, 'cross-origin', 'cross-origin requests are not allowed');
+      if (
+        origin !== null &&
+        !(mode === 'accounts' ? sameOrigin(origin, url) : sameHost(origin, url))
+      ) {
+        throw new HttpError(403, 'cross-origin', 'cross-origin requests are not allowed');
       }
       if (request.method === 'OPTIONS') {
         throw new HttpError(405, 'method-not-allowed', 'cross-origin requests are not allowed');

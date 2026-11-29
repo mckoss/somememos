@@ -112,16 +112,24 @@ export function safeReturn(value: string | null): string {
   return encoded.length > 3000 ? '/' : encoded;
 }
 
+/**
+ * True when `origin` (an `Origin` header) is the origin of `url`: the same
+ * scheme, host and port. `null` (a sandboxed page or a file) and anything
+ * that is not an origin are never this site.
+ */
+export function sameOrigin(origin: string, url: URL): boolean {
+  try {
+    const parsed = new URL(origin);
+    return parsed.origin !== 'null' && parsed.origin === url.origin;
+  } catch {
+    return false;
+  }
+}
+
 /** True when a cookie-authenticated request that changes state comes from this site. */
 export function sameSite(request: Request): boolean {
   const origin = request.headers.get('origin');
-  if (origin !== null) {
-    try {
-      return new URL(origin).host === new URL(request.url).host;
-    } catch {
-      return false;
-    }
-  }
+  if (origin !== null) return sameOrigin(origin, new URL(request.url));
   return request.headers.get('sec-fetch-site') === 'same-origin';
 }
 
