@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from '@playwright/test';
 import {
+  activityTab,
   clientGo,
   engineCall,
   expectNoHorizontalScroll,
@@ -75,8 +76,13 @@ test('import a folder, search, and explain a rank', async ({ page }) => {
 
 test('hot, trending, neglected and not-written-yet lists', async ({ page }) => {
   await importBrain(page);
+  await nav(page, 'Hot');
   for (const name of ['Hot', 'Trending', 'Neglected']) {
-    await nav(page, name);
+    await activityTab(page, name);
+    // The bar's Hot entry stays current on every tab.
+    await expect(
+      page.getByRole('navigation', { name: 'Main' }).getByRole('link', { name: 'Hot' }),
+    ).toHaveAttribute('aria-current', 'page');
     await expect(page.getByRole('heading', { level: 1, name })).toBeVisible();
     await expect(page.getByRole('list', { name }).getByRole('article').first()).toBeVisible();
   }
@@ -290,8 +296,13 @@ test('no screen scrolls sideways', async ({ page }) => {
   await importBrain(page);
   await expectNoHorizontalScroll(page);
   const note = await someMemo(page);
-  for (const name of ['Search', 'Hot', 'Trending', 'Neglected', 'New', 'More']) {
+  for (const name of ['Search', 'Browse', 'Hot', 'New', 'More']) {
     await nav(page, name);
+    await page.waitForTimeout(150);
+    await expectNoHorizontalScroll(page);
+  }
+  for (const name of ['Trending', 'Neglected']) {
+    await clientGo(page, `/${name.toLowerCase()}`);
     await page.waitForTimeout(150);
     await expectNoHorizontalScroll(page);
   }

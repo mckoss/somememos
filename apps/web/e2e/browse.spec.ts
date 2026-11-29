@@ -5,7 +5,14 @@
 // old Folders address. Invented notes only.
 
 import { expect, test, type Page } from '@playwright/test';
-import { clientGo, engineCall, expectNoHorizontalScroll, screenshotPath } from './fixtures.ts';
+import {
+  activityTab,
+  clientGo,
+  engineCall,
+  expectNoHorizontalScroll,
+  nav,
+  screenshotPath,
+} from './fixtures.ts';
 
 interface Note {
   id: string;
@@ -455,4 +462,37 @@ test('a dated folder gives today’s entry, one per day', async ({ page }) => {
   await expect(page.getByRole('heading', { name: /Editing/ })).toContainText(today.path);
   const titles = await engineCall<{ path: string }[]>(page, 'noteTitles');
   expect(titles.filter((t) => t.path === today.path)).toHaveLength(1);
+});
+
+test('the bar has five entries, and the old list addresses pick a tab', async ({ page }, info) => {
+  await seed(page);
+  const bar = page.getByRole('navigation', { name: 'Main' });
+  const entries = ['Search', 'Browse', 'Hot', 'New', 'More'];
+  if (info.project.name === 'phone') {
+    await expect(bar.getByRole('link').filter({ visible: true })).toHaveText(entries);
+  } else {
+    // The sidebar also lists Not written yet.
+    await expect(bar.getByRole('link')).toHaveText([
+      ...entries.slice(0, 3),
+      'Not written yet',
+      'New',
+      'More',
+    ]);
+  }
+  await nav(page, 'Browse');
+  await expect(tree(page)).toBeVisible();
+  await nav(page, 'Hot');
+  const tabs = page.getByRole('navigation', { name: 'Activity lists' });
+  await expect(tabs.getByRole('link')).toHaveText(['Hot', 'Trending', 'Neglected']);
+  await expect(tabs.getByRole('link', { name: 'Hot' })).toHaveAttribute('aria-current', 'page');
+  await activityTab(page, 'Trending');
+  await expect(page).toHaveURL(/\/trending$/);
+  await expect(page.getByRole('heading', { level: 1, name: 'Trending' })).toBeVisible();
+  await page.screenshot({ path: screenshotPath('hot-tabs', info.project.name) });
+  for (const name of ['Neglected', 'Trending', 'Hot']) {
+    await page.goto(`/${name.toLowerCase()}`);
+    await expect(page.getByRole('heading', { level: 1, name })).toBeVisible();
+    await expect(tabs.getByRole('link', { name })).toHaveAttribute('aria-current', 'page');
+    await expect(bar.getByRole('link', { name: 'Hot' })).toHaveAttribute('aria-current', 'page');
+  }
 });

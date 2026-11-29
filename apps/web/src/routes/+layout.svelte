@@ -23,13 +23,20 @@
     icon: IconName;
     /** Shown in the desktop sidebar only. */
     wide?: boolean;
+    /** Other addresses this entry is current for. */
+    also?: string[];
   }
 
   const nav: NavItem[] = [
     { href: resolve('/'), label: 'Search', icon: 'search' },
-    { href: resolve('/hot'), label: 'Hot', icon: 'hot' },
-    { href: resolve('/trending'), label: 'Trending', icon: 'trending' },
-    { href: resolve('/neglected'), label: 'Neglected', icon: 'neglected' },
+    { href: resolve('/browse'), label: 'Browse', icon: 'browse' },
+    // Trending and Neglected are tabs of the Hot screen.
+    {
+      href: resolve('/hot'),
+      label: 'Hot',
+      icon: 'hot',
+      also: [resolve('/trending'), resolve('/neglected')],
+    },
     { href: resolve('/dangling'), label: 'Not written yet', icon: 'link', wide: true },
     { href: resolve('/new'), label: 'New', icon: 'new' },
     { href: resolve('/more'), label: 'More', icon: 'more' },
@@ -51,9 +58,11 @@
     await applyUpdate();
   }
 
-  function isCurrent(href: string): boolean {
+  function isCurrent(item: NavItem): boolean {
     const path = page.url.pathname;
-    return href === resolve('/') ? path === href : path === href || path.startsWith(`${href}/`);
+    return [item.href, ...(item.also ?? [])].some((href) =>
+      href === resolve('/') ? path === href : path === href || path.startsWith(`${href}/`),
+    );
   }
 
   function typingIn(target: EventTarget | null): boolean {
@@ -125,7 +134,7 @@
     <ul>
       {#each nav as item (item.href)}
         <li class:wide={item.wide}>
-          <a href={item.href} aria-current={isCurrent(item.href) ? 'page' : undefined}>
+          <a href={item.href} aria-current={isCurrent(item) ? 'page' : undefined}>
             <Icon name={item.icon} />
             <span>{item.label}</span>
           </a>
@@ -300,7 +309,7 @@
 
   .mainnav ul {
     display: grid;
-    grid-template-columns: repeat(6, 1fr);
+    grid-template-columns: repeat(5, 1fr);
     margin: 0;
     padding: 0;
     list-style: none;

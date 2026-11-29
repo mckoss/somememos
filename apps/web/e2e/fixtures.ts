@@ -131,6 +131,14 @@ export async function nav(page: Page, name: string): Promise<void> {
     .click();
 }
 
+/** Clicks a tab of the Hot screen (Hot, Trending, Neglected). */
+export async function activityTab(page: Page, name: string): Promise<void> {
+  await page
+    .getByRole('navigation', { name: 'Activity lists' })
+    .getByRole('link', { name, exact: true })
+    .click();
+}
+
 /** The page is no wider than the viewport. */
 export async function expectNoHorizontalScroll(page: Page): Promise<void> {
   const { scroll, width } = await page.evaluate(() => ({
