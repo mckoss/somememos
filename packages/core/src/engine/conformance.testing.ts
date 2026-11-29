@@ -131,7 +131,8 @@ export function describeEngineConformance(
         await host.stores.close();
         await host.dispose?.();
       }
-    });
+      // A property at a high run count leaves thousands of hosts to close.
+    }, timeout);
 
     /** A fresh brain: host, engine, and a settable clock. */
     const brain = async (
