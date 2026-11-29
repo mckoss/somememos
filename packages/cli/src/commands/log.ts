@@ -1,7 +1,7 @@
 // `somememos log [path]`: the change log, newest first (PLAN.md section 4,
 // "The change log"; IMPLEMENTATION.md task 1.16b).
 
-import type { storage } from '@somememos/core';
+import type { engine, storage } from '@somememos/core';
 import {
   GLOBAL_OPTIONS_HELP,
   brainOptions,
@@ -46,8 +46,11 @@ Output: per change, one line, then its notes indented:
   <YYYY-MM-DD HH:MM>  <op or ->  <message subject, or (no message)>
     <path>
 With more than ${LOG_PATHS_SHOWN} notes, the first ${LOG_PATHS_SHOWN - 1} are listed and the rest counted. Times
-are local. No changes prints nothing. With --json: {changes: [{id, seq, time,
-client, message, op, paths}]}, newest first.
+are local. Each note is shown at its path now, so a note renamed since is
+listed under its new name; its history follows it, because a note keeps its
+id for life. No changes prints nothing. With --json: {changes: [{id, seq,
+time, client, message, op, notes, paths, conflictOf}]}, newest first: notes
+are permanent note ids, paths their paths now (null when not in a folder).
 
 Examples:
   somememos log
@@ -75,11 +78,13 @@ export function messageSubject(change: storage.ChangeRecord): string {
   return oneLineText(first, 100);
 }
 
-export function formatChange(brain: Session, change: storage.ChangeRecord): string[] {
+export function formatChange(brain: Session, change: engine.ChangeView): string[] {
   const lines = [`${formatLocalTime(change.time)}  ${change.op ?? '-'}  ${messageSubject(change)}`];
-  const paths = change.paths;
+  const paths = change.paths
+    .map((p, i) => p ?? `(no longer in a folder) ${change.notes[i]}`)
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const shown = paths.length > LOG_PATHS_SHOWN ? paths.slice(0, LOG_PATHS_SHOWN - 1) : paths;
-  for (const p of shown) lines.push(`  ${brain.displayPath(p)}`);
+  for (const p of shown) lines.push(`  ${p.startsWith('(') ? p : brain.displayPath(p)}`);
   if (shown.length < paths.length) lines.push(`  … and ${paths.length - shown.length} more`);
   return lines;
 }
@@ -113,7 +118,7 @@ export const logCommand: Command = {
       const path =
         positionals[0] === undefined ? undefined : resolveNotePath(brain, positionals[0]);
       const changes = await brain.engine.log({
-        ...(path === undefined ? {} : { path }),
+        ...(path === undefined ? {} : { note: path }),
         ...(values.op === undefined ? {} : { op: values.op }),
         ...(values.query === undefined ? {} : { query: values.query }),
         ...(since === undefined ? {} : { since }),

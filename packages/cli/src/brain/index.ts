@@ -11,14 +11,19 @@ export {
   BRAIN_BUSY_TIMEOUT_MS,
   type Brain,
   BrainNotFoundError,
+  type LocalBrain,
+  META_V1_CLONE,
   type WithBrainOptions,
   brainOptions,
   findBrainRoot,
   isBrainRoot,
   isDirectory,
+  openLocalBrain,
   remindUncommitted,
+  unmatchedLines,
   withBrain,
 } from './brain.js';
+export { META_LINK_FILES, type LinkFilesReport, reconcileLinkFiles } from './link-files.js';
 export { CommandError, emit, oneLine, plural, printJson, printLines, warn } from './output.js';
 export {
   type BrainLocation,

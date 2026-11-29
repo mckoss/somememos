@@ -41,7 +41,7 @@ export async function loadLinkGraph(
 }
 
 async function noteMap(stores: Stores): Promise<Map<string, NoteMeta>> {
-  return new Map((await stores.notes.listNotes()).map((n) => [n.path, n]));
+  return new Map((await stores.notes.listNotes()).map((n) => [n.id, n]));
 }
 
 export interface RankSearchOptions extends RankingParamsInput {
@@ -71,12 +71,12 @@ export async function rankSearch(
   const notes = await noteMap(stores);
   let links: LinkGraph | undefined;
   if (spreadingActive(p)) {
-    const paths = new Set<string>();
+    const ids = new Set<string>();
     for (const h of hits) {
       const sid = parseSectionId(h.id);
-      if (sid) paths.add(sid.path);
+      if (sid) ids.add(sid.note);
     }
-    links = await loadLinkGraph(stores, paths, p);
+    links = await loadLinkGraph(stores, ids, p);
   }
   const ranked = rankKeywordHits(hits, { scores, notes, ...(links ? { links } : {}) }, mode, p);
   const out: RankedResult[] = [];
@@ -98,17 +98,20 @@ export async function rankSearch(
 }
 
 /**
- * The keyword-less list for `mode`: memo notes and dangling items ranked by
- * activation alone (dangling ones flagged).
+ * The keyword-less list for `mode`: memo notes and dangling targets ranked by
+ * activation alone (dangling ones flagged). `dangling` is the set of dangling
+ * targets (`NoteStore.danglingTargets`); default: read from the stores.
  */
 export async function rankActivation(
   stores: Stores,
   mode: RankMode = 'hot',
-  options: RankingParamsInput = {},
+  options: RankingParamsInput & { readonly dangling?: ReadonlySet<string> } = {},
 ): Promise<RankedResult[]> {
-  const p = resolveRankingParams(options);
+  const { dangling: given, ...input } = options;
+  const p = resolveRankingParams(input);
   const scores = await stores.scores.getAll();
   const notes = await noteMap(stores);
+  const dangling = given ?? new Set((await stores.notes.danglingTargets()).map((d) => d.id));
   const links = spreadingActive(p) ? await loadLinkGraph(stores, scores.keys(), p) : undefined;
-  return rankByActivation({ scores, notes, ...(links ? { links } : {}) }, mode, p);
+  return rankByActivation({ scores, notes, dangling, ...(links ? { links } : {}) }, mode, p);
 }

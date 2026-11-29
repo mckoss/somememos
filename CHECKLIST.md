@@ -66,13 +66,13 @@ Decided with Mike on 28 November: PLAN.md section 4, "Identity"; tasks in IMPLEM
 
 - [x] Design written into PLAN.md, IMPLEMENTATION.md and the ground rules (v0.6.4)
 - [x] I.1 Names module in core (v0.6.5; nothing uses it yet)
-- [ ] I.2 Core keyed by id, with the version 1 log conversion
-- [ ] I.3 SQLite and Postgres stores
-- [ ] I.4 Server and sync protocol version 2
-- [ ] I.5 CLI
-- [ ] I.6 Web app
-- [ ] I.7 Replica property tests and docs
-- [ ] I.8 Links: a second name for a note
+- [x] I.2 Core keyed by id, with the version 1 log conversion
+- [x] I.3 SQLite and Postgres stores
+- [x] I.4 Server and sync protocol version 2
+- [x] I.5 CLI, including `mv` for folders and `ln`
+- [x] I.6 Web app
+- [x] I.7 Replica property tests and docs (v0.7.0, with the second security review's fixes)
+- [x] I.8 Links: a second name for a note (v0.7.0)
 - [x] The web app says "second brain" wherever a person reads it
 
 ## Next, in order (asked for on 28 November)

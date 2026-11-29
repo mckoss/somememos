@@ -6,11 +6,11 @@
 // a database unless that variable is set.
 
 import { randomUUID } from 'node:crypto';
-import { storage } from '@somememos/core';
+import { names, storage } from '@somememos/core';
 import pg from 'pg';
 import { afterAll, describe, it } from 'vitest';
 import { query } from './db.js';
-import { createPgContentStore, createPgStores } from './stores.js';
+import { createPgStores, createPgTextStore } from './stores.js';
 
 export const TEST_DATABASE_URL = process.env.SOMEMEMOS_TEST_DATABASE_URL || undefined;
 
@@ -131,11 +131,17 @@ export const BRAIN_TABLES = [
   'burst_last',
   'index_meta',
   'index_state',
+  'change_notes',
   'change_paths',
   'changes',
   'events',
+  'name_revisions',
   'brain_meta',
   'content',
+  'content_v1',
+  'note_versions',
+  'note_versions_v1',
+  'v1_dangling_names',
   'brains',
 ];
 
@@ -163,9 +169,10 @@ export async function deleteBrain(pool: pg.Pool, brainId: string): Promise<void>
 export async function snapshotBrain(pool: pg.Pool, brainId: string): Promise<string> {
   const out: Record<string, string[]> = {};
   for (const table of BRAIN_TABLES) {
+    const generated = table === 'sections' ? `'id'` : table === 'postings' ? `'section'` : `'-'`;
     const { rows } = await query<{ r: string }>(
       pool,
-      `SELECT (to_jsonb(t) - 'id' - 'section')::text AS r FROM ${table} t WHERE brain_id = $1 ORDER BY 1`,
+      `SELECT (to_jsonb(t) - ${generated})::text AS r FROM ${table} t WHERE brain_id = $1 ORDER BY 1`,
       [brainId],
     );
     out[table] = rows.map((row) => row.r);
@@ -175,34 +182,62 @@ export async function snapshotBrain(pool: pg.Pool, brainId: string): Promise<str
 
 const NOW = 1_800_000_000;
 
+/** A note id for invented noise data: `n_` and 16 id characters from `key`. */
+function noiseId(prefix: 'n' | 'f', key: string): string {
+  return `${prefix}_${key
+    .replace(/[^0-9a-hjkmnp-tv-z]/g, '')
+    .padEnd(16, '0')
+    .slice(0, 16)}`;
+}
+
 /**
- * Fills a brain with data that overlaps what the conformance suites write
- * (the same event ids, paths, terms and meta keys), so a query that forgets
- * its brain id changes their results, and returns its snapshot.
+ * Fills a brain with data that overlaps what the conformance suite writes
+ * (the same entry ids, note ids, terms and meta keys), so a query that
+ * forgets its brain id changes its results, and returns its snapshot.
  */
 export async function populateNoiseBrain(pool: pg.Pool, brainId: string): Promise<string> {
   const s = await createPgStores({ pool, brainId, now: () => NOW });
-  const ids = ['a', 'b', 'c', 'd', 'e', ...Array.from({ length: 30 }, (_, i) => `e${i}`)];
+  // The suite's own ids (`testId`): x, y, z, alpha … and the notes-and-links ones.
+  const notes = ['x', 'y', 'z', 'a1pha', 'beta', 'a', 'b', 'c', 'garden', '0ne', 'tw0'].map((k) =>
+    noiseId('n', k),
+  );
+  const ids = [
+    'a',
+    'b',
+    'c',
+    'd',
+    'e',
+    'p1',
+    'p2',
+    'ea',
+    'eb',
+    ...Array.from({ length: 30 }, (_, i) => `e${i}`),
+  ];
   await s.events.append(
-    ids.map((id, i) =>
+    ids.map((id, i): storage.LogInput =>
       i % 7 === 3
         ? {
             id,
-            kind: 'rename',
-            item: 'memos/x.md',
-            to: `memos/noise-${i}.md`,
+            kind: 'name',
+            record: names.createNoteRecord(
+              notes[i % notes.length] as string,
+              names.ROOT_FOLDER_ID,
+              `noise ${i}`,
+            ),
             time: NOW - i,
             client: 'noise',
+            ...(i % 2 ? { mutation: i } : {}),
           }
         : {
             id,
             kind: (['read', 'edit', 'mention'] as const)[i % 3] as 'read',
-            item: i % 2 ? 'memos/x.md' : 'tundra',
+            item: notes[i % notes.length] as string,
             time: NOW - 100 - i,
             client: 'noise',
           },
     ),
   );
+  await s.events.settleNames([{ id: 'ea', state: 'rejected', reason: 'name-taken' }]);
   await s.events.appendChanges(
     ['c1', 'c2', 'x'].map((id, i) => ({
       id,
@@ -210,37 +245,48 @@ export async function populateNoiseBrain(pool: pg.Pool, brainId: string): Promis
       client: 'noise',
       message: 'update noise',
       op: 'update',
-      paths: ['memos/x.md', 'memos/y.md'],
+      notes: notes.slice(0, 3),
+      conflictOf: i === 1 ? (notes[4] as string) : null,
     })),
   );
+  const record = names.createFolderRecord(noiseId('f', 'mem0s'), names.ROOT_FOLDER_ID, 'memos');
+  await s.names.advance({
+    fromHead: 0,
+    revisions: [
+      { revision: 1, parent: 0, entry: 'ea', record },
+      { revision: 2, parent: 1, entry: 'eb', record: { ...record, op: 'rename', name: 'Memos' } },
+    ],
+    head: 2,
+  });
   await s.meta.set('k', 'noise');
   await s.meta.set('client', 'noise');
   await s.indexMeta.set('k', 'noise');
   await s.indexMeta.set('scan', 'noise');
-  for (const path of ['memos/x.md', 'memos/y.md', 'memos/one.md', 'memos/two.md']) {
+  for (const [i, id] of notes.slice(0, 6).entries()) {
     await s.notes.upsertNote({
-      path,
+      id,
+      path: `memos/noise-${i}.md`,
       title: 'Noise',
       contentHash: 'noise',
       mtime: NOW,
       role: 'memo',
       date: null,
     });
-    await s.notes.replaceLinks(path, [
-      { target: 'ember plan', dangling: true, display: 'Ember Plan' },
-      { target: 'saffron', dangling: true },
-      { target: 'memos/x.md', dangling: false },
+    await s.notes.replaceLinks(id, [
+      { target: notes[7] as string, dangling: true },
+      { target: notes[8] as string, dangling: true },
+      { target: notes[0] as string, dangling: false },
     ]);
-    await s.terms.replaceSections(path, 'Harbor lantern', [
+    await s.terms.replaceSections(id, 'Harbor lantern', [
       { heading: null, body: 'maple compost harbor lantern planting quartz pebble tundra glacier' },
       { heading: 'Meadow', body: 'violin falcon maple compost planting' },
     ]);
   }
   await storage.foldPending(s.events, s.scores, { burstWindow: storage.DEFAULT_BURST_WINDOW });
   await s.close();
-  const content = await createPgContentStore({ pool, brainId, now: () => NOW });
-  for (const path of ['memos/x.md', 'memos/a.md', 'diary/2027/01/2027-01-15.md']) {
-    await content.write(path, `# Noise\n\nmaple compost [[ember plan]]\n`);
+  const text = await createPgTextStore({ pool, brainId, now: () => NOW });
+  for (const id of notes.slice(0, 3)) {
+    await text.write(id, `# Noise\n\nmaple compost [[id:${notes[7]}]]\n`);
   }
   return snapshotBrain(pool, brainId);
 }

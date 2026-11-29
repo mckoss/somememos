@@ -36,6 +36,14 @@ export type SyncProblemKind =
    * which to keep (`SyncHost.resolveConfigConflict`).
    */
   | 'config-conflict'
+  /**
+   * This copy was upgraded from the version that kept notes by path and has
+   * changes the server never received. Sync stays stopped until the person
+   * exports them and starts again from the server.
+   */
+  | 'upgrade'
+  /** The server speaks another sync protocol (one side needs updating). Automatic sync stops. */
+  | 'version'
   | 'other';
 
 export interface SyncProblem {
@@ -62,12 +70,37 @@ export interface SyncRunSummary {
   readonly rounds: number;
   readonly received: { readonly notes: number; readonly events: number; readonly changes: number };
   readonly pushed: { readonly edits: number; readonly events: number; readonly changes: number };
-  /** Edits the server refused this run (each kept as a conflict copy). */
+  /** Changes the server did not apply this run (stale edits kept as conflict copies, refused renames). */
   readonly conflicts: number;
-  /** Notes too large to sync: they stay on this device only. */
+  /** Notes too large to sync, by path: they stay on this device only. */
   readonly tooLarge: readonly string[];
-  /** Notes the server cannot store beside a folder of the same name: on this device only. */
-  readonly nameClash: readonly string[];
+  /**
+   * What the person should know about this run, in plain words: each change
+   * the server did not apply (what happened, what was kept, what they can
+   * do), and anything else sync did on its own (starting again from the
+   * server after an upgrade).
+   */
+  readonly notices: readonly SyncNotice[];
+}
+
+/** One thing a sync did that the person should know about. */
+export interface SyncNotice {
+  /**
+   * `conflict`: an edit made here and elsewhere, kept twice; `deleted`: a
+   * delete here of a note changed elsewhere, which was kept; `rejected`: a
+   * rename, move or other change the server refused; `renamed`: a note
+   * made here whose name another device took first, kept under a conflict
+   * name; `restarted`: this copy was downloaded again from the server.
+   */
+  readonly kind: 'conflict' | 'deleted' | 'rejected' | 'renamed' | 'restarted';
+  /** The note or folder concerned, as it is now (null when it has no path). */
+  readonly path: string | null;
+  /** The copy that keeps this device's version, when one was made. */
+  readonly copyPath: string | null;
+  /** The server's reason for a refusal (`name-taken`, `cycle`, …); null otherwise. */
+  readonly reason: string | null;
+  /** What happened, what was kept and what the person can do. */
+  readonly message: string;
 }
 
 /** Where this device stands with the server. */
@@ -91,12 +124,26 @@ export interface SyncView {
   /** When the next automatic attempt is due, Unix milliseconds; null when none is planned. */
   readonly nextAttemptAt: number | null;
   readonly problem: SyncProblem | null;
-  /** What the next sync would push (`Engine.syncStatus().pending`). */
-  readonly pending: { readonly notes: number; readonly events: number; readonly changes: number };
+  /** What the next sync would push (`Engine.syncStatus().pending`): renames and moves (`names`), notes, events, change records. */
+  readonly pending: {
+    readonly names: number;
+    readonly notes: number;
+    readonly events: number;
+    readonly changes: number;
+  };
   readonly progress: SyncProgress | null;
   /** Conflict copies (`*.conflict-<client>-<date>.md`) on this device. */
   readonly conflicts: number;
   readonly lastRun: SyncRunSummary | null;
+  /**
+   * After an upgrade from the version that kept notes by path: `restart` while
+   * this copy waits to be downloaded again from the server (it happens at the
+   * next sync); `export-first` when it has changes the server never received,
+   * which starting again would lose. Null otherwise.
+   */
+  readonly upgrade: 'restart' | 'export-first' | null;
+  /** What past syncs could not apply, and anything else they did on their own, until dismissed (oldest first). */
+  readonly notices: readonly SyncNotice[];
 }
 
 /** Whether the origin the app came from offers sync (`GET /api/health`). */
@@ -162,10 +209,12 @@ export interface ConnectPlan {
 
 /** A conflict copy beside the note it conflicts with. */
 export interface SyncConflictView {
-  /** The conflict copy's path. */
+  /** The conflict copy's note id, and its path. */
+  readonly id: string;
   readonly path: string;
-  /** The note it is a version of; the server's version is (or was) there. */
-  readonly original: string;
+  /** The note it is a version of (its id, and its path now; null when that note is gone). */
+  readonly originalId: string | null;
+  readonly original: string | null;
   /** The client id in the name (the device that kept it), and the date. */
   readonly client: string;
   readonly date: string;

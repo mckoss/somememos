@@ -2,7 +2,7 @@
 // shared with apps/web's page tests: an invented brain with published posts,
 // drafts, private memos, a diary entry and a source. All content is invented.
 
-import { engine as coreEngine, storage, type sync } from '@somememos/core';
+import { engine as coreEngine, markdown, names, storage, type sync } from '@somememos/core';
 import { OWNER_ID } from './auth.js';
 import { TEST_ROLES, type TestServer } from './test-env.testing.js';
 
@@ -69,19 +69,46 @@ export async function brainWithBlog(
   if (r.status !== 200) throw new Error(`blog: ${JSON.stringify(r.body)}`);
 }
 
-/** Commits a file straight into the brain's repository, bypassing the engine (and its role checks). */
-export async function plant(server: TestServer, brain: string, path: string, text: string) {
-  await server.app.service!.withBrain(OWNER_ID, brain, {}, async (ctx) => {
-    await ctx.content.write(path, text);
+/**
+ * Puts a note straight into the brain (its names and its `<id>.md` file),
+ * bypassing the engine and its role checks. Returns its id.
+ */
+export async function plant(
+  server: TestServer,
+  brain: string,
+  path: string,
+  text: string,
+): Promise<string> {
+  return server.app.service!.withBrain(OWNER_ID, brain, {}, async (ctx) => {
+    const { table } = await ctx.names();
+    const newId = names.idGenerator();
+    const folders = names.ensureFolders(table, markdown.dirName(path), newId);
+    if (!folders.ok) throw new Error('cannot place the planted note');
+    const id = newId('note');
+    const records = [
+      ...folders.records,
+      names.createNoteRecord(id, folders.folder, markdown.stripMd(markdown.baseName(path))),
+    ];
+    await ctx.stores.events.append(
+      records.map((record) => ({
+        id: storage.newId(),
+        kind: 'name' as const,
+        record,
+        time: ctx.now,
+        client: 'planted',
+      })),
+    );
+    await ctx.text.write(id, text);
+    return id;
   });
 }
 
 /** An offline copy with the blog layout, syncing through the app (as `testClient`). */
 export function blogClient(server: TestServer, brainId: string, id: string) {
   const stores = storage.createMemoryStores({ now: server.now });
-  const content = storage.createMemoryContentStore({ now: server.now });
+  const text = storage.createMemoryTextStore({ now: server.now });
   const config = storage.parseBrainConfig({ clientId: id, roles: BLOG_ROLES });
-  const engine = coreEngine.createEngine({ stores, content, config, now: server.now });
+  const engine = coreEngine.createEngine({ stores, text, config, now: server.now });
   const send = async (request: sync.SyncRequest): Promise<sync.SyncResponse> => {
     const r = await server.request('POST', `/api/brains/${brainId}/sync`, request);
     if (r.status !== 200) throw new Error(`sync failed: ${r.status} ${JSON.stringify(r.body)}`);

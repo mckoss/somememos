@@ -1,18 +1,55 @@
-// The working-folder flow in remote mode (PLAN.md section 6): `read` places a
-// note in the folder and records its base hash; `commit` sends each edited or
-// new file with its base; a stale base is refused for that file only, and the
-// server's version is saved beside it as `<name>.server.md`.
+// The working-folder flow in remote mode (PLAN.md section 6; section 7,
+// "Sync protocol, version 2": the engine routes send and receive visible
+// text with the names revision it was rendered at). `read` places a note in
+// the folder and records its base (the stored form's hash); `commit` sends
+// every edited or new file as one change set (`POST …/changes`), with each
+// file's base and the names revision the folder is rendered at (`asOf`); a
+// stale base refuses the whole set, and the server's version of each stale
+// file is saved beside it as `<name>.server.md`. Whenever the server's
+// names move on, the folder's copy of the name table is extended
+// (`GET …/names?since=`) and every file is respelled.
 
-import { existsSync } from 'node:fs';
-import { engine, markdown, type sync } from '@somememos/core';
+import { existsSync, symlinkSync } from 'node:fs';
+import { join, posix } from 'node:path';
+import { engine, markdown, names, type storage, type sync } from '@somememos/core';
 import type { RemoteSession } from '../brain/session.js';
-import { pendingFiles, serverCopyPath } from './workfolder.js';
+import { existsAny } from '../indexer/index.js';
+import { extendNamesCache, writeNamesCache } from './names.js';
+import { type FileState, type FolderRespell, pendingFiles, serverCopyPath } from './workfolder.js';
+
+/**
+ * Brings the folder's names to at least `mutation` (the server's names
+ * revision a response was rendered at; omitted: whatever the server has
+ * now), and respells the files. Returns the respell, or null when nothing
+ * changed.
+ */
+export async function syncNames(
+  remote: RemoteSession,
+  mutation?: number,
+): Promise<FolderRespell | null> {
+  const { folder } = remote;
+  let cache = folder.names();
+  if (mutation === undefined || cache.mutation < mutation) {
+    const response = await remote.engine.namesSince(cache.mutation);
+    const next = extendNamesCache(cache, response);
+    if (next !== cache) {
+      writeNamesCache(folder.root, next);
+      cache = folder.names();
+    }
+  }
+  const to = mutation === undefined ? cache.mutation : Math.min(mutation, cache.mutation);
+  const manifest = folder.read();
+  if (to <= manifest.namesRevision) return null;
+  return folder.respell(to);
+}
 
 export interface FetchResult {
   /** What `read` prints: the server's text, or the local file when it was edited. */
   readonly text: string;
   /** The server's view, or null when the server has no such note (a new local file). */
   readonly note: engine.NoteView | null;
+  /** Where the note's file is in the working folder. */
+  readonly path: string;
   /** True when the working-folder file was written (fetched anew). */
   readonly wrote: boolean;
   /** One-line notices for stderr. */
@@ -20,58 +57,81 @@ export interface FetchResult {
 }
 
 /**
- * Fetches `path` (logging a read unless `record` is false), places it in the
- * working folder unless the local file was edited, and records its base.
+ * Fetches `ref` (a path, or an id; logging a read unless `record` is false),
+ * places it in the working folder unless the local file was edited, and
+ * records its base.
  */
 export async function fetchIntoFolder(
   remote: RemoteSession,
-  path: string,
+  ref: string,
   options: { readonly record?: boolean; readonly display?: (path: string) => string } = {},
 ): Promise<FetchResult> {
   const { folder } = remote;
   const show = options.display ?? ((p: string) => p);
-  const state = await folder.stateOf(path);
   let note: engine.NoteView | null = null;
   try {
-    note = await remote.engine.readNote(path, options.record === false ? { record: false } : {});
+    note = await remote.engine.readNote(ref, options.record === false ? { record: false } : {});
   } catch (error) {
-    const localCopy = state && (state.kind === 'new' || state.kind === 'edited');
+    const local = markdown.isMarkdownPath(ref) ? folder.stateOf(ref) : null;
+    const localCopy = local && (local.kind === 'new' || local.kind === 'edited');
     if (!(engine.isEngineError(error) && error.code === 'not-found' && localCopy)) throw error;
-  }
-  if (note === null) {
-    // Only reached with a local file the server does not have.
-    const local = state as Extract<typeof state, { kind: 'new' | 'edited' }>;
     if (local.kind === 'edited') {
       folder.update((notes) => {
-        delete notes[path];
+        delete notes[local.id];
       });
       return {
         text: local.text,
         note: null,
+        path: ref,
         wrote: false,
         notices: [
-          `the server no longer has ${show(path)}; your copy is kept, and somememos commit adds it again`,
+          `the server no longer has ${show(ref)}; your copy is kept, and somememos commit adds it again`,
         ],
       };
     }
     return {
       text: local.text,
       note: null,
+      path: ref,
       wrote: false,
-      notices: [`${show(path)} is not on the server yet; somememos commit adds it`],
+      notices: [`${show(ref)} is not on the server yet; somememos commit adds it`],
     };
   }
 
+  // The folder follows the server's names first (respelling and moving files).
+  await syncNames(remote, note.namesRevision);
+  const manifest = folder.read();
+  const cache = folder.names();
+  const path = note.notePath;
+  // The text as it renders at the folder's names revision.
+  let text = note.text;
+  if (note.namesRevision !== manifest.namesRevision) {
+    text = names.respell(
+      text,
+      cache.at(note.namesRevision),
+      cache.at(manifest.namesRevision),
+      note.id,
+    ).text;
+  }
+  const notices: string[] = [];
+  if (note.path !== note.notePath) {
+    notices.push(
+      `${show(note.path)} is another name (a link) for ${show(path)}: the file is ${show(path)}`,
+    );
+    linkInFolder(folder.root, note.path, path);
+  }
+
+  const at = folder.entryAt(path, manifest);
+  const state: FileState | null = folder.stateOf(path, manifest);
   if (state?.kind === 'edited' || state?.kind === 'new') {
     if (note.hash === state.hash) {
       // The server has exactly this text: the local file is now untouched.
       const fp = folder.fingerprintOf(path);
       folder.update((notes) => {
-        notes[path] = { base: note.hash, fingerprint: fp };
+        notes[note.id] = { path, base: note.hash, fingerprint: fp };
       });
-      return { text: state.text, note, wrote: false, notices: [] };
+      return { text: state.text, note, path, wrote: false, notices };
     }
-    const notices: string[] = [];
     if (state.kind === 'new') {
       notices.push(
         `kept the local file at ${show(path)}, which was not fetched from the server and differs from its version`,
@@ -81,7 +141,7 @@ export async function fetchIntoFolder(
         `the server has a newer version of ${show(path)} than the one you edited; somememos commit will save it beside yours to merge`,
       );
     }
-    return { text: state.text, note, wrote: false, notices };
+    return { text: state.text, note, path, wrote: false, notices };
   }
 
   // Not here yet, untouched, or missing: (re)place the server's version.
@@ -90,19 +150,32 @@ export async function fetchIntoFolder(
   if (state?.kind === 'untouched' && state.base === note.hash) {
     fp = folder.fingerprintOf(path);
   } else {
-    fp = folder.writeText(path, note.text);
+    fp = folder.writeText(path, text);
     wrote = true;
   }
   const hash = note.hash;
   folder.update((notes) => {
-    notes[path] = { base: hash, fingerprint: fp };
+    if (at && at.id !== note.id) delete notes[at.id];
+    notes[note.id] = { path, base: hash, fingerprint: fp };
   });
-  return { text: note.text, note, wrote, notices: [] };
+  return { text, note, path, wrote, notices };
+}
+
+/** Makes a relative symbolic link at `linkPath` to `notePath` in the folder, when nothing is there (best effort). */
+function linkInFolder(root: string, linkPath: string, notePath: string): void {
+  const full = join(root, ...linkPath.split('/'));
+  if (existsAny(full)) return;
+  try {
+    symlinkSync(posix.relative(posix.dirname(linkPath), notePath), full);
+  } catch {
+    // No symbolic links here: the notice names the note's file.
+  }
 }
 
 export interface CommitOutcome {
   readonly committed: boolean;
   readonly saved: {
+    readonly id: storage.NoteId;
     readonly path: string;
     readonly hash: string;
     readonly created: boolean;
@@ -115,7 +188,7 @@ export interface CommitOutcome {
     readonly serverCopy: string | null;
     readonly instruction: string;
   }[];
-  /** Refused for another reason (excluded, no role, source-immutable…). */
+  /** Refused for another reason (excluded, no role, source-immutable, a name taken…). */
   readonly failed: { readonly path: string; readonly code: string; readonly message: string }[];
   /** New files never sent: they are in excluded folders. */
   readonly skipped: string[];
@@ -126,11 +199,18 @@ export interface CommitOutcome {
    * conflicted: nothing of it landed; they are sent again by the next commit.
    */
   readonly heldBack: string[];
+  /**
+   * New files not sent because a note's file is missing at the same time (it
+   * may have been renamed with another tool): name them to commit them.
+   */
+  readonly undecided: { readonly missing: string[]; readonly unknown: string[] };
 }
 
 /**
  * Sends every edited or new file covered by `filters` (brain paths or
- * folders; none means all) with its base hash and `message`.
+ * folders; none means all) with its base hash and `message`, as one change
+ * set. A new file is held back while a note's file is missing, unless a
+ * filter names it (PLAN.md section 4: renames are never inferred).
  */
 export async function commitFolder(
   remote: RemoteSession,
@@ -142,14 +222,25 @@ export async function commitFolder(
 ): Promise<CommitOutcome> {
   const { folder } = remote;
   const show = options.display ?? ((p: string) => p);
+  await syncNames(remote);
   const classifier = markdown.createRoleClassifier((await remote.engine.brainConfig()).roles);
-  const all = pendingFiles(await folder.scan());
+  const manifest = folder.read();
+  const states = folder.scan(manifest);
+  const missing = states.filter((s) => s.kind === 'missing').map((s) => s.path);
+  const named = (p: string) => options.filters.some((f) => f !== '' && engine.pathCovers(f, p));
   const covered = (p: string) =>
     options.filters.length === 0 || options.filters.some((f) => engine.pathCovers(f, p));
-  const chosen = all.filter((s) => covered(s.path));
-  const remaining = all.filter((s) => !covered(s.path)).map((s) => s.path);
+  const all = pendingFiles(states);
+  const undecidedNew =
+    missing.length === 0
+      ? []
+      : all.filter((s) => s.kind === 'new' && !named(s.path)).map((s) => s.path);
+  const chosen = all.filter((s) => covered(s.path) && !undecidedNew.includes(s.path));
+  const remaining = all
+    .filter((s) => !covered(s.path) && !undecidedNew.includes(s.path))
+    .map((s) => s.path);
 
-  const saved: CommitOutcome['saved'] = [];
+  const saved: CommitOutcome['saved'][number][] = [];
   const unchanged: string[] = [];
   const conflicts: CommitOutcome['conflicts'][number][] = [];
   const failed: CommitOutcome['failed'][number][] = [];
@@ -198,17 +289,19 @@ export async function commitFolder(
 
   // --- One change set: all of it lands, as one change record, or none.
   const heldBack: string[] = [];
+  let mutation: number | null = null;
   if (sending.length > 0) {
+    const ops: sync.BatchOp[] = sending.map(({ file, base }) =>
+      file.kind === 'edited'
+        ? { op: 'write' as const, id: file.id, text: file.text, baseHash: base }
+        : { op: 'write' as const, path: file.path, text: file.text, baseHash: base },
+    );
     let result: sync.BatchResult;
     try {
       result = await remote.engine.changes({
+        asOf: manifest.namesRevision,
         ...(options.message !== null ? { message: options.message } : {}),
-        ops: sending.map(({ file, base }) => ({
-          op: 'write' as const,
-          path: file.path,
-          text: file.text,
-          baseHash: base,
-        })),
+        ops,
       });
     } catch (error) {
       if (!engine.isEngineError(error)) throw error;
@@ -219,73 +312,91 @@ export async function commitFolder(
           failed.push({ path: file.path, code: refused.code, message: refused.message });
         } else heldBack.push(file.path);
       }
-      result = { status: 'saved', change: null, results: [] };
+      result = { status: 'conflict', conflicts: [] };
     }
     if (result.status === 'conflict') {
-      const stale = new Map(result.conflicts.map((c) => [c.path, c]));
-      for (const { file } of sending) {
-        const c = stale.get(file.path);
+      const byIndex = new Map(result.conflicts.map((c) => [c.index, c]));
+      sending.forEach(({ file }, index) => {
+        const c = byIndex.get(index);
         if (!c) {
-          heldBack.push(file.path);
-          continue;
+          if (!failed.some((f) => f.path === file.path)) heldBack.push(file.path);
+          return;
         }
-        if (c.currentHash === file.hash) {
+        const id = file.kind === 'edited' ? file.id : (c.id ?? file.id);
+        if (c.status === 'rejected') {
+          failed.push({
+            path: file.path,
+            code: c.reason ?? 'rejected',
+            message: `the server refused it (${c.reason ?? 'rejected'})`,
+          });
+          return;
+        }
+        if (c.currentHash !== null && c.currentHash === file.hash && id !== null) {
           // The server has exactly this text already.
           const fp = folder.fingerprintOf(file.path);
           unchanged.push(file.path);
           folder.update((notes) => {
-            notes[file.path] = { base: file.hash, fingerprint: fp };
+            notes[id] = { path: file.path, base: file.hash, fingerprint: fp };
           });
-          continue;
+          return;
         }
         if (c.currentText === null || c.currentHash === null) {
-          folder.update((notes) => {
-            delete notes[file.path];
-          });
+          if (file.kind === 'edited') {
+            folder.update((notes) => {
+              delete notes[file.id];
+            });
+          }
           conflicts.push({
             path: file.path,
             serverCopy: null,
-            instruction: `${show(file.path)}: not committed: the server no longer has this note (deleted or renamed meanwhile); your copy is kept, and committing again adds it back`,
+            instruction: `${show(file.path)}: not committed: the server no longer has this note (deleted meanwhile); your copy is kept, and committing again adds it back as a new note`,
           });
-          continue;
+          return;
         }
         const copy = serverCopyPath(file.path);
         folder.writeText(copy, c.currentText);
         const current = c.currentHash;
-        folder.update((notes) => {
-          notes[file.path] = {
-            base: file.kind === 'edited' ? file.base : '',
-            fingerprint: null,
-            conflict: current,
-          };
-        });
+        if (id !== null) {
+          folder.update((notes) => {
+            notes[id] = {
+              path: file.path,
+              base: file.kind === 'edited' ? file.base : '',
+              fingerprint: null,
+              conflict: current,
+            };
+          });
+        }
         conflicts.push({
           path: file.path,
           serverCopy: copy,
           instruction: `${show(file.path)}: not committed: the server has a newer version, saved as ${show(copy)}; merge it into ${show(file.path)}, delete ${show(copy)}, then commit again`,
         });
-      }
+      });
     } else {
-      const byPath = new Map(result.results.map((r) => [r.path, r]));
-      for (const { file } of sending) {
-        const r = byPath.get(file.path);
-        if (!r) continue;
+      mutation = result.mutation;
+      sending.forEach(({ file }, index) => {
+        const r = result.results[index];
+        if (!r) return;
         const fp = folder.fingerprintOf(file.path);
         const hash = r.hash ?? file.hash;
         folder.update((notes) => {
-          notes[file.path] = { base: hash, fingerprint: fp };
+          if (file.kind === 'edited' && file.id !== r.id) delete notes[file.id];
+          notes[r.id] = { path: file.path, base: hash, fingerprint: fp };
         });
         if (r.status === 'unchanged') unchanged.push(file.path);
         else
           saved.push({
-            path: file.path,
+            id: r.id,
+            path: r.path ?? file.path,
             hash,
             created: file.kind === 'new' || (file.kind === 'edited' && file.base === ''),
             change: result.change,
           });
-      }
+      });
     }
   }
+  // New notes (and the dangling targets they name) added name records.
+  if (mutation !== null) await syncNames(remote, mutation);
 
   return {
     committed: saved.length > 0,
@@ -296,6 +407,7 @@ export async function commitFolder(
     skipped,
     remaining,
     heldBack,
+    undecided: { missing: undecidedNew.length > 0 ? missing : [], unknown: undecidedNew },
   };
 }
 
@@ -309,7 +421,7 @@ export async function refreshFromServer(
   path: string,
   display: (path: string) => string,
 ): Promise<string | null> {
-  const state = await remote.folder.stateOf(path);
+  const state = remote.folder.stateOf(path);
   if (state?.kind === 'edited' || state?.kind === 'new') {
     return `kept your edited ${display(path)}; the server's version changed (somememos read it after committing or reverting your edits)`;
   }

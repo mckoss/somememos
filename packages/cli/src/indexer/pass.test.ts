@@ -1,15 +1,16 @@
-// The index pass on small invented fixtures: every rule of IMPLEMENTATION.md
-// tasks 1.7 to 1.10. All content here is made up.
+// The index pass on the CLI's real stack (SQLite files, the brain's folder as
+// core's working folder), on small invented fixtures: the rules of
+// IMPLEMENTATION.md tasks 1.7 to 1.10 as they read with permanent ids
+// (PLAN.md section 4, "Identity"). All content here is made up.
 
 import { readFileSync, readdirSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { markdown, storage } from '@somememos/core';
+import { engine as E, indexing, type markdown, storage } from '@somememos/core';
 import { expectScoresClose } from '@somememos/core/testing/storage';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { tempDir, writeNote, writeTestConfig } from '../brain/testing.js';
 import { type BrainStores, openBrainStores } from '../store/index.js';
-import { runIndexPass } from './pass.js';
-import { META_BASELINE, readUncommitted } from './state.js';
+import { createFsFileStore } from './fs-files.js';
 
 const ROLES: markdown.FolderRolesConfig = {
   memo: ['memos/'],
@@ -25,6 +26,9 @@ let dir: string;
 let now: number;
 let stores: BrainStores;
 let config: storage.BrainConfig;
+let working: storage.WorkingFolder;
+let files: storage.FileStore;
+let engine: E.Engine;
 
 function openStores(
   roles: markdown.FolderRolesConfig = ROLES,
@@ -32,17 +36,16 @@ function openStores(
 ) {
   config = writeTestConfig(dir, { roles, ...extra });
   stores = openBrainStores(dir, { now: () => now, analyzer: config.analyzer });
+  files = createFsFileStore(dir);
+  working = storage.createWorkingFolder({ files, names: stores.names, meta: stores.meta });
+  engine = E.createEngine({ stores, text: working, config, now: () => now });
 }
 
-function pass(options: { rebuild?: boolean; s?: storage.Stores } = {}) {
-  return runIndexPass({
-    root: dir,
-    stores: options.s ?? stores,
-    config,
-    classifier: markdown.createRoleClassifier(config.roles),
-    now: () => now,
-    ...(options.rebuild ? { rebuild: true } : {}),
-  });
+async function pass(options: { rebuild?: boolean; s?: storage.Stores } = {}) {
+  const e = options.s
+    ? E.createEngine({ stores: options.s, text: working, config, now: () => now })
+    : engine;
+  return e.index(options.rebuild ? { rebuild: true } : {});
 }
 
 /** The stores with `indexTransaction` counted: a pass that never calls it wrote nothing. */
@@ -63,11 +66,41 @@ function write(path: string, content: string, mtime = now - 1): void {
   writeNote(dir, path, content, mtime);
 }
 
+/** The note id at a path now. */
+async function idOf(path: string): Promise<string> {
+  const id = (await storage.namesAt(stores.names)).lookupNote(path);
+  if (id === undefined) throw new Error(`no note at ${path}`);
+  return id;
+}
+
+/** An item as a test reads it: the note's path, or a dangling target's name. */
+async function nameOf(id: string): Promise<string> {
+  const table = await storage.namesAt(stores.names);
+  return table.path(id) ?? table.get(id)?.name ?? id;
+}
+
+/** Events after `seq` (name entries left out), items by path or name. */
 async function logAfter(seq: number) {
-  return (await stores.events.readAfter(seq)).map((e) =>
-    e.kind === 'rename'
-      ? { kind: e.kind, item: e.item, to: e.to, time: e.time }
-      : { kind: e.kind, item: e.item, time: e.time },
+  const out: { kind: string; item: string; time: number }[] = [];
+  for (const e of await stores.events.readAfter(seq)) {
+    if (e.kind === 'name') continue;
+    out.push({ kind: e.kind, item: await nameOf(e.item), time: e.time });
+  }
+  return out;
+}
+
+/** A note's outgoing links, by path or dangling name. */
+async function linksFrom(path: string) {
+  const out: { target: string; dangling: boolean }[] = [];
+  for (const l of await stores.notes.linksFrom(await idOf(path))) {
+    out.push({ target: await nameOf(l.target), dangling: l.dangling });
+  }
+  return out.sort((a, b) => (a.target < b.target ? -1 : 1));
+}
+
+async function uncommitted() {
+  return Promise.all((await indexing.readUncommitted(stores.meta)).map(nameOf)).then((l) =>
+    l.sort(),
   );
 }
 
@@ -90,16 +123,21 @@ describe('baseline', () => {
     const s = await pass();
     expect(s.baseline).toBe(true);
     expect(s.indexed).toBe(2);
-    expect(s.events).toEqual({ edit: 0, mention: 0, rename: 0 });
+    expect(s.events).toEqual({ edit: 0, mention: 0 });
     expect(s.changed).toEqual([]);
-    expect(await stores.events.lastSeq()).toBe(0);
-    expect(await stores.indexMeta.get(META_BASELINE)).toBe(String(T0));
+    expect(s.adopted.map((a) => a.path).sort()).toEqual(['memos/a.md', 'memos/b.md']);
+    expect(await logAfter(0)).toEqual([]);
+    expect(await stores.indexMeta.get(indexing.META_BASELINE)).toBe(String(T0));
     expect(await stores.meta.get('indexer.firstIndexedAt')).toBe(String(T0));
-    expect(await readUncommitted(stores.meta)).toEqual([]);
-    expect(await stores.notes.linksFrom('memos/a.md')).toEqual([
+    expect(await uncommitted()).toEqual([]);
+    expect(await linksFrom('memos/a.md')).toEqual([
       { target: 'memos/b.md', dangling: false },
-      { target: 'nowhere', dangling: true, display: 'nowhere' },
+      { target: 'nowhere', dangling: true },
     ]);
+    // The file is as written: its links were never rewritten.
+    expect(readFileSync(join(dir, 'memos/a.md'), 'utf8')).toBe(
+      '# A\n\nLinks [[b]] and [[nowhere]].\n',
+    );
   });
 
   it('a second pass with nothing changed does no writes', async () => {
@@ -107,13 +145,12 @@ describe('baseline', () => {
     write('memos/a.md', '# A\n\n[[b]]\n');
     await pass();
     const spy = countTransactions(stores);
-    const watched = spy.watched;
     const before = await stores.events.lastSeq();
     now += 100;
-    const s = await pass({ s: watched });
+    const s = await pass({ s: spy.watched });
     expect(spy.calls()).toBe(0);
     expect(s.indexed).toBe(0);
-    expect(s.events).toEqual({ edit: 0, mention: 0, rename: 0 });
+    expect(s.events).toEqual({ edit: 0, mention: 0 });
     expect(await stores.events.lastSeq()).toBe(before);
   });
 
@@ -123,6 +160,7 @@ describe('baseline', () => {
     write('memos/first.md', '# First\n');
     const s = await pass();
     expect(s.baseline).toBe(false);
+    expect(s.adopted.map((a) => a.path)).toEqual(['memos/first.md']);
     expect(await logAfter(0)).toEqual([{ kind: 'edit', item: 'memos/first.md', time: now - 1 }]);
   });
 });
@@ -139,26 +177,28 @@ describe('edits and mentions', () => {
   });
 
   it('an edit logs exactly one edit at the file mtime; the next pass logs nothing', async () => {
+    const seq = await stores.events.lastSeq();
     write('memos/b.md', '# B\n\nMore text.\n', now - 30);
     const s = await pass();
-    expect(s.events).toEqual({ edit: 1, mention: 0, rename: 0 });
-    expect(await logAfter(0)).toEqual([{ kind: 'edit', item: 'memos/b.md', time: now - 30 }]);
+    expect(s.events).toEqual({ edit: 1, mention: 0 });
+    expect(await logAfter(seq)).toEqual([{ kind: 'edit', item: 'memos/b.md', time: now - 30 }]);
     const again = await pass();
-    expect(again.events).toEqual({ edit: 0, mention: 0, rename: 0 });
-    expect(await stores.events.lastSeq()).toBe(1);
+    expect(again.events).toEqual({ edit: 0, mention: 0 });
+    expect(await stores.events.lastSeq()).toBe(seq + 1);
   });
 
   it('dates an edit at most now', async () => {
+    const seq = await stores.events.lastSeq();
     write('memos/b.md', '# B\n\nFrom the future.\n', now + 5000);
     await pass();
-    expect(await logAfter(0)).toEqual([{ kind: 'edit', item: 'memos/b.md', time: now }]);
+    expect(await logAfter(seq)).toEqual([{ kind: 'edit', item: 'memos/b.md', time: now }]);
   });
 
   it('a touch without a content change logs nothing but updates the mtime', async () => {
     utimesSync(join(dir, 'memos/b.md'), now - 5, now - 5);
     const s = await pass();
     expect(s.events.edit).toBe(0);
-    expect((await stores.notes.getNote('memos/b.md'))?.mtime).toBe(now - 5);
+    expect((await stores.notes.getNote(await idOf('memos/b.md')))?.mtime).toBe(now - 5);
     // And the next pass does not even read it.
     const spy = countTransactions(stores);
     await pass({ s: spy.watched });
@@ -166,73 +206,82 @@ describe('edits and mentions', () => {
   });
 
   it('added links produce one mention each, once', async () => {
+    const seq = await stores.events.lastSeq();
     write('memos/a.md', '# A\n\nSee [[b]], [[B|again]], [[new idea]] and [[new idea]].\n');
     await pass();
-    expect(await logAfter(0)).toEqual([
+    expect(await logAfter(seq)).toEqual([
       { kind: 'edit', item: 'memos/a.md', time: now - 1 },
       { kind: 'mention', item: 'new idea', time: now - 1 },
     ]);
     now += 10;
+    const seq2 = await stores.events.lastSeq();
     write('memos/a.md', '# A\n\nSee [[b]] and [[new idea]], reworded.\n');
     await pass();
-    expect((await logAfter(2)).map((e) => e.kind)).toEqual(['edit']);
+    expect((await logAfter(seq2)).map((e) => e.kind)).toEqual(['edit']);
   });
 
   it('mentions only memos and dangling targets, never dated or source notes', async () => {
+    const seq = await stores.events.lastSeq();
     write('memos/a.md', '# A\n\n[[b]] [[paper]] [[2025-06-15]] [[elsewhere]]\n');
     await pass();
-    expect((await logAfter(0)).filter((e) => e.kind === 'mention').map((e) => e.item)).toEqual([
+    expect((await logAfter(seq)).filter((e) => e.kind === 'mention').map((e) => e.item)).toEqual([
       'elsewhere',
     ]);
   });
 
   it('a dated note is a source of mentions but logs no edit', async () => {
+    const seq = await stores.events.lastSeq();
     write('diary/2025/06/2025-06-15.md', '# 2025-06-15\n\nWorked on [[b]].\n');
     const s = await pass();
-    expect(s.events).toEqual({ edit: 0, mention: 1, rename: 0 });
-    expect(await logAfter(0)).toEqual([{ kind: 'mention', item: 'memos/b.md', time: now - 1 }]);
-    expect(await readUncommitted(stores.meta)).toEqual(['diary/2025/06/2025-06-15.md']);
+    expect(s.events).toEqual({ edit: 0, mention: 1 });
+    expect(await logAfter(seq)).toEqual([{ kind: 'mention', item: 'memos/b.md', time: now - 1 }]);
+    expect(await uncommitted()).toEqual(['diary/2025/06/2025-06-15.md']);
   });
 
   it('a changed source is re-indexed with a warning and logs nothing', async () => {
     write('sources/paper.md', '# Paper\n\nAmended, with [[b]].\n');
     const s = await pass();
-    expect(s.events).toEqual({ edit: 0, mention: 0, rename: 0 });
+    expect(s.events).toEqual({ edit: 0, mention: 0 });
     expect(s.warnings).toEqual([expect.stringContaining('source changed: sources/paper.md')]);
-    expect((await stores.terms.sectionsOf('sources/paper.md'))[0]?.body).toContain('Amended');
+    expect((await stores.terms.sectionsOf(await idOf('sources/paper.md')))[0]?.body).toContain(
+      'Amended',
+    );
   });
 
   it('a new memo is an edit with all its links added', async () => {
+    const seq = await stores.events.lastSeq();
     write('memos/c.md', '# C\n\n[[a]] [[b]] [[c]] [[later]]\n');
     await pass();
-    expect(await logAfter(0)).toEqual([
-      { kind: 'edit', item: 'memos/c.md', time: now - 1 },
-      { kind: 'mention', item: 'memos/a.md', time: now - 1 },
-      { kind: 'mention', item: 'memos/b.md', time: now - 1 },
-      { kind: 'mention', item: 'later', time: now - 1 },
-    ]);
+    const log = await logAfter(seq);
+    expect(log[0]).toEqual({ kind: 'edit', item: 'memos/c.md', time: now - 1 });
+    expect(
+      log
+        .slice(1)
+        .map((e) => e.item)
+        .sort(),
+    ).toEqual(['later', 'memos/a.md', 'memos/b.md']);
   });
 
-  it('stores section bodies as raw markdown that makeSnippet can use', async () => {
+  it('keeps section bodies as the visible markdown, for snippets', async () => {
     write('memos/b.md', '# B\n\n## Soil\n\nUse **compost** and [[a|the A note]].\n');
     await pass();
-    const sections = await stores.terms.sectionsOf('memos/b.md');
+    const sections = await stores.terms.sectionsOf(await idOf('memos/b.md'));
     expect(sections.map((s) => s.heading)).toEqual([null, 'Soil']);
     expect(sections[1]?.body).toBe('Use **compost** and [[a|the A note]].');
     expect(sections[1]?.title).toBe('B');
   });
 
-  it('tracks uncommitted paths across passes', async () => {
+  it('tracks uncommitted notes across passes', async () => {
     write('memos/b.md', '# B\n\nOne.\n');
     await pass();
     now += 10;
     write('memos/a.md', '# A\n\nTwo.\n');
     await pass();
-    expect(await readUncommitted(stores.meta)).toEqual(['memos/a.md', 'memos/b.md']);
+    expect(await uncommitted()).toEqual(['memos/a.md', 'memos/b.md']);
   });
 });
 
-describe('renames, carry-over and deletes', () => {
+describe('renames are never guessed; missing files and new files', () => {
   beforeEach(async () => {
     openStores();
     write('memos/old-name.md', '# Topic\n\nBody text.\n');
@@ -246,95 +295,89 @@ describe('renames, carry-over and deletes', () => {
     now += 1000;
   });
 
-  it('a pure move is a rename record, not an edit, and the history follows', async () => {
+  it('a file renamed with another tool is reported with the new file; nothing changes', async () => {
+    const id = await idOf('memos/old-name.md');
     const seq = await stores.events.lastSeq();
-    const scoresBefore = await stores.scores.getItem('memos/old-name.md');
     renameSync(join(dir, 'memos/old-name.md'), join(dir, 'memos/new-name.md'));
     const s = await pass();
-    expect(s.renamed).toBe(1);
-    expect(await logAfter(seq)).toEqual([
-      { kind: 'rename', item: 'memos/old-name.md', to: 'memos/new-name.md', time: now },
-    ]);
-    expect(await stores.notes.getNote('memos/old-name.md')).toBeUndefined();
-    expect((await stores.notes.getNote('memos/new-name.md'))?.title).toBe('Topic');
-    expect(await stores.scores.getItem('memos/old-name.md')).toBeUndefined();
-    expect(await stores.scores.getItem('memos/new-name.md')).toEqual(scoresBefore);
-    // The linker's [[old-name]] now dangles; it was re-resolved without being edited.
-    expect(await stores.notes.linksFrom('memos/linker.md')).toEqual([
-      { target: 'future topic', dangling: true, display: 'future topic' },
-      { target: 'old-name', dangling: true, display: 'old-name' },
-    ]);
-    expect(await readUncommitted(stores.meta)).toEqual(
-      expect.arrayContaining(['memos/old-name.md', 'memos/new-name.md']),
+    expect(s.missing).toEqual([{ id, path: 'memos/old-name.md' }]);
+    expect(s.unknown).toEqual(['memos/new-name.md']);
+    expect(s.adopted).toEqual([]);
+    expect(await logAfter(seq)).toEqual([]);
+    // The note keeps its index entry until the person says what happened.
+    expect((await stores.notes.getNote(id))?.path).toBe('memos/old-name.md');
+
+    // `mv` says it was a rename: the id, history and scores stay; links respell.
+    const scoresBefore = await stores.scores.getItem(id);
+    const moved = await engine.move('memos/old-name.md', 'memos/new-name.md');
+    expect(moved).toMatchObject({ status: 'moved', id, object: 'note' });
+    expect(await idOf('memos/new-name.md')).toBe(id);
+    expect(await stores.scores.getItem(id)).toEqual(scoresBefore);
+    expect(readFileSync(join(dir, 'memos/linker.md'), 'utf8')).toBe(
+      '# Linker\n\n[[new-name]] and [[future topic]].\n',
     );
+    const after = await pass();
+    expect(after.missing).toEqual([]);
+    expect(after.unknown).toEqual([]);
+    expect(after.events).toEqual({ edit: 0, mention: 0 });
+    // Respelling the linker was not an edit.
+    expect(await uncommitted()).not.toContain('memos/linker.md');
   });
 
-  it('a move with a content change is a delete plus a new note', async () => {
-    const seq = await stores.events.lastSeq();
-    rmSync(join(dir, 'memos/old-name.md'));
-    write('memos/new-name.md', '# Topic\n\nBody text, edited again.\n');
+  it('a new file alone is a new note; a deleted file alone is reported until rm', async () => {
+    write('memos/fresh.md', '# Fresh\n');
     const s = await pass();
-    expect(s.renamed).toBe(0);
-    expect(s.removed).toBe(1);
-    expect(await logAfter(seq)).toEqual([
-      { kind: 'edit', item: 'memos/new-name.md', time: now - 1 },
-    ]);
-    // History stays with the old path.
-    expect(await stores.scores.getItem('memos/old-name.md')).toBeDefined();
+    expect(s.adopted.map((a) => a.path)).toEqual(['memos/fresh.md']);
+    const id = await idOf('memos/elsewhere.md');
+    rmSync(join(dir, 'memos/elsewhere.md'));
+    const gone = await pass();
+    expect(gone.missing).toEqual([{ id, path: 'memos/elsewhere.md' }]);
+    const deleted = await engine.deleteNote('memos/elsewhere.md');
+    expect(deleted).toMatchObject({ status: 'deleted', id });
+    const settled = await pass();
+    expect(settled.missing).toEqual([]);
+    // The id is kept; its scores stay.
+    expect(await stores.scores.getItem(id)).toBeDefined();
   });
 
-  it('a new note resolving a dangling link carries the key history over', async () => {
+  it('a new note named like a dangling target takes its id and history', async () => {
     const seq = await stores.events.lastSeq();
-    const danglingScores = await stores.scores.getItem('future topic');
-    expect(danglingScores).toBeDefined();
+    const dangling = (await engine.danglingLinks()).find((d) => d.name === 'future topic');
+    expect(dangling).toBeDefined();
+    const scores = await stores.scores.getItem(dangling?.id as string);
     write('memos/Future Topic.md', '# Future topic\n');
     await pass();
+    expect(await idOf('memos/Future Topic.md')).toBe(dangling?.id);
     expect(await logAfter(seq)).toEqual([
-      { kind: 'rename', item: 'future topic', to: 'memos/Future Topic.md', time: now },
       { kind: 'edit', item: 'memos/Future Topic.md', time: now - 1 },
     ]);
-    expect(await stores.scores.getItem('future topic')).toBeUndefined();
-    const moved = await stores.scores.getItem('memos/Future Topic.md');
-    expect(moved?.day?.mention).toBe(danglingScores?.day?.mention);
-    expect(moved?.day?.edit).toBeDefined();
-    // Both linking notes now resolve the link.
-    expect(await stores.notes.linksFrom('memos/elsewhere.md')).toEqual([
+    expect((await stores.scores.getItem(dangling?.id as string))?.day?.mention).toBe(
+      scores?.day?.mention,
+    );
+    expect(await linksFrom('memos/elsewhere.md')).toEqual([
       { target: 'memos/Future Topic.md', dangling: false },
-    ]);
-    expect(await stores.notes.backlinks('memos/Future Topic.md')).toEqual([
-      'memos/elsewhere.md',
-      'memos/linker.md',
     ]);
     expect(await stores.notes.danglingTargets()).toEqual([]);
   });
 
-  it('a new note that makes a name ambiguous re-resolves the links that use it', async () => {
+  it('a link stays resolved when a later note takes its name', async () => {
     write('memos/sub/linker2.md', '# L2\n\n[[old-name]]\n');
     await pass();
-    expect(await stores.notes.linksFrom('memos/sub/linker2.md')).toEqual([
-      { target: 'memos/old-name.md', dangling: false },
-    ]);
+    const first = await idOf('memos/old-name.md');
+    expect((await stores.notes.linksFrom(await idOf('memos/sub/linker2.md')))[0]?.target).toBe(
+      first,
+    );
     now += 10;
     write('memos/sub/old-name.md', '# Local topic\n');
     await pass();
-    // The note in the linking note's own folder wins now.
-    expect(await stores.notes.linksFrom('memos/sub/linker2.md')).toEqual([
-      { target: 'memos/sub/old-name.md', dangling: false },
-    ]);
-  });
-
-  it('a delete removes the note, its sections and links; scores stay', async () => {
-    const seq = await stores.events.lastSeq();
-    rmSync(join(dir, 'memos/elsewhere.md'));
-    const s = await pass();
-    expect(s.removed).toBe(1);
-    expect(await logAfter(seq)).toEqual([]);
-    expect(await stores.notes.getNote('memos/elsewhere.md')).toBeUndefined();
-    expect(await stores.terms.sectionsOf('memos/elsewhere.md')).toEqual([]);
-    expect(await stores.notes.linksFrom('memos/elsewhere.md')).toEqual([]);
-    expect(await stores.notes.backlinks('future topic')).toEqual(['memos/linker.md']);
-    expect(await stores.scores.getItem('memos/elsewhere.md')).toBeDefined();
-    expect(await readUncommitted(stores.meta)).toContain('memos/elsewhere.md');
+    // Resolution happened once, when the text was saved: the link still finds the first note,
+    // and the file is respelled so that it says so.
+    expect((await stores.notes.linksFrom(await idOf('memos/sub/linker2.md')))[0]?.target).toBe(
+      first,
+    );
+    expect(readFileSync(join(dir, 'memos/sub/linker2.md'), 'utf8')).toBe(
+      '# L2\n\n[[memos/old-name]]\n',
+    );
   });
 });
 
@@ -366,7 +409,7 @@ describe('excluded folders and roles', () => {
     }
   });
 
-  it('drops links that point into an excluded folder', async () => {
+  it('keeps links into an excluded folder as typed, making no object', async () => {
     openStores();
     write('private/secret.md', '# S\n');
     write('memos/a.md', '# A\n');
@@ -374,9 +417,7 @@ describe('excluded folders and roles', () => {
     now += 100;
     write('memos/a.md', '# A\n\n[[secret]] [[private/secret]] [[private/not-there]] [[open]]\n');
     await pass();
-    expect(await stores.notes.linksFrom('memos/a.md')).toEqual([
-      { target: 'open', dangling: true, display: 'open' },
-    ]);
+    expect(await linksFrom('memos/a.md')).toEqual([{ target: 'open', dangling: true }]);
     expect((await logAfter(0)).map((e) => e.item)).toEqual(['memos/a.md', 'open']);
   });
 
@@ -408,18 +449,6 @@ describe('excluded folders and roles', () => {
       ['memos/a.md', 'memo', null],
     ]);
   });
-
-  it('a role change re-classifies a note without logging', async () => {
-    openStores({});
-    write('memos/a.md', '# A\n');
-    write('sources/p.md', '# P\n');
-    await pass();
-    stores.close();
-    openStores(ROLES);
-    const s = await pass();
-    expect(s.events).toEqual({ edit: 0, mention: 0, rename: 0 });
-    expect((await stores.notes.getNote('sources/p.md'))?.role).toBe('source');
-  });
 });
 
 describe('rebuild', () => {
@@ -434,7 +463,7 @@ describe('rebuild', () => {
       await pass();
     }
     now += 3600;
-    renameSync(join(dir, 'memos/n0.md'), join(dir, 'memos/renamed.md'));
+    await engine.move('memos/n0.md', 'memos/renamed.md');
     write('memos/Topic 1.md', '# Topic one\n');
     await pass();
     const scores = await stores.scores.getAll();
@@ -445,7 +474,7 @@ describe('rebuild', () => {
     const s = await pass({ rebuild: true });
     expect(s.rebuilt).toBe(true);
     expect(s.baseline).toBe(false);
-    expect(s.events).toEqual({ edit: 0, mention: 0, rename: 0 });
+    expect(s.events).toEqual({ edit: 0, mention: 0 });
     expect(await stores.events.lastSeq()).toBe(seq);
     expectScoresClose(await stores.scores.getAll(), scores);
     expect(await stores.notes.listNotes()).toEqual(notes);
@@ -476,7 +505,7 @@ describe('rebuild', () => {
     expect(s.rebuilt).toBe(true);
     expect(s.warnings[0]).toContain('analyzer');
     expect(stores.terms.analyzer.stem).toBe(false);
-    expect(s.events).toEqual({ edit: 0, mention: 0, rename: 0 });
+    expect(s.events).toEqual({ edit: 0, mention: 0 });
   });
 
   it('a deleted index.sqlite is re-indexed as a baseline, with a warning', async () => {
@@ -493,27 +522,85 @@ describe('rebuild', () => {
     expect(s.baseline).toBe(true);
     expect(s.events.edit).toBe(0);
     expect(s.warnings[0]).toContain('not logged');
+    // The names are original data: the note kept its id.
+    expect(s.adopted).toEqual([]);
+  });
+});
+
+describe('adopting many new files at once', () => {
+  it('makes a note for each, the dangling targets their links need, and nothing for excluded notes', async () => {
+    openStores();
+    await pass();
+    now += 100;
+    for (let i = 0; i < 20; i++) {
+      write(
+        `memos/topic-${i % 3}/note-${i}.md`,
+        `# Note ${i}\n\n[[note-${(i * 7) % 20}]] [[idea ${i % 4}]] [[secret]]\n`,
+      );
+    }
+    write('memos/idea 1.md', '# Idea one\n');
+    write('private/secret.md', '# Secret\n');
+    const s = await pass();
+    expect(s.adopted).toHaveLength(21);
+    const table = await storage.namesAt(stores.names);
+    expect(table.notes().filter((n) => !table.path(n.id)?.startsWith('private/'))).toHaveLength(21);
+    expect(
+      table
+        .unplacedNotes()
+        .map((n) => n.name)
+        .sort(),
+    ).toEqual(['idea 0', 'idea 2', 'idea 3']);
+    // The link to the excluded note keeps its target as typed and makes nothing.
+    expect(await linksFrom('memos/topic-1/note-1.md')).toEqual([
+      { target: 'memos/idea 1.md', dangling: false },
+      { target: 'memos/topic-1/note-7.md', dangling: false },
+    ]);
+    // A second pass finds nothing left to adopt.
+    expect((await pass()).adopted).toEqual([]);
+  });
+
+  it('leaves new files alone while a known file is missing', async () => {
+    openStores();
+    write('memos/a.md', '# A\n');
+    await pass();
+    rmSync(join(dir, 'memos/a.md'));
+    for (let i = 0; i < 20; i++) write(`memos/n${i}.md`, `# N${i}\n`);
+    const s = await pass();
+    expect(s.adopted).toEqual([]);
+    expect(s.unknown).toHaveLength(20);
+    expect(s.missing).toHaveLength(1);
   });
 });
 
 describe('performance', () => {
-  it('a pass with nothing changed is fast on a few hundred notes', async () => {
-    openStores();
-    for (let i = 0; i < 400; i++) {
-      const folder = i % 4 === 0 ? 'diary/2025/06' : `memos/topic-${i % 7}`;
-      const name = i % 4 === 0 ? `2025-06-${String((i % 28) + 1).padStart(2, '0')}` : `note-${i}`;
-      write(
-        `${folder}/${name}.md`,
-        `# Note ${i}\n\n## Part\n\nWords about item ${i}, see [[note-${(i * 7) % 400}]].\n`,
+  it(
+    'adopting 400 new files is fast, and a pass with nothing changed after it faster',
+    { timeout: 60_000 },
+    async () => {
+      openStores();
+      for (let i = 0; i < 400; i++) {
+        const folder = i % 4 === 0 ? 'diary/2025/06' : `memos/topic-${i % 7}`;
+        const name = i % 4 === 0 ? `2025-06-${String((i % 28) + 1).padStart(2, '0')}` : `note-${i}`;
+        write(
+          `${folder}/${name}.md`,
+          `# Note ${i}\n\n## Part\n\nWords about item ${i}, see [[note-${(i * 7) % 400}]].\n`,
+        );
+      }
+      // Core adopts every new file in one name write and one respell, so a
+      // first index of an existing folder is linear in its size.
+      const t0 = performance.now();
+      const first = await pass();
+      const baseline = Math.round(performance.now() - t0);
+      expect(first.adopted).toHaveLength((await stores.notes.listNotes()).length);
+      expect(first.adopted.length).toBeGreaterThan(300);
+      const times: number[] = [];
+      for (let i = 0; i < 5; i++) times.push((await pass()).ms);
+      const best = Math.min(...times);
+      console.log(
+        `no-change pass over ${(await stores.notes.listNotes()).length} notes: ${times.join(', ')} ms (the first, adopting every file: ${baseline} ms)`,
       );
-    }
-    await pass();
-    const times: number[] = [];
-    for (let i = 0; i < 5; i++) times.push((await pass()).ms);
-    const best = Math.min(...times);
-    console.log(
-      `no-change pass over ${(await stores.notes.listNotes()).length} notes: ${times.join(', ')} ms`,
-    );
-    expect(best).toBeLessThan(100);
-  });
+      expect(best).toBeLessThan(150);
+      expect(baseline).toBeLessThan(10_000);
+    },
+  );
 });

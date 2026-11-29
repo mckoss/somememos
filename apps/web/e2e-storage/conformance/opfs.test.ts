@@ -144,7 +144,7 @@ it('collects the driver, storage and engine suites', () => {
   expect(collected.errors.map((e) => e.message)).toEqual([]);
   const top = new Set(collected.tests.map((t) => t.path[0]));
   expect([...top].sort()).toEqual([
-    'engine conformance: sqlite-wasm on OPFS, content table',
+    'engine conformance: sqlite-wasm on OPFS, text table',
     'sqlite driver: oo1 on OPFS (opfs-sahpool)',
     'storage conformance: sqlite-wasm on OPFS (opfs-sahpool)',
   ]);

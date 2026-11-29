@@ -14,9 +14,19 @@
 //   error, a log line or the exported event log. The page only ever gets
 //   its last four characters.
 // - When to sync is ../sync/schedule.ts; what connecting does is
-//   ../sync/connect-plan.ts.
+//   ../sync/connect-plan.ts; how to tell the person what a sync could not
+//   apply is ../sync/notices.ts.
+// - Every request says which sync protocol it speaks (2: notes by permanent
+//   id, PLAN.md section 7). A server on another version answers 426, and
+//   automatic sync stops with a plain message.
+// - After an upgrade from the version that kept notes by path (./upgrade.ts),
+//   a synced copy cannot simply carry on: its notes were given new ids here,
+//   which the server's own conversion does not share. With nothing waiting
+//   to send it starts again from the server at its next sync; with changes
+//   the server never received, sync stays stopped until the person exports
+//   them and chooses to start again.
 
-import { engine as core, storage, sync as coreSync } from '@somememos/core';
+import { engine as core, names, storage, sync as coreSync } from '@somememos/core';
 import {
   BRAIN_ID,
   ConnectPlanError,
@@ -24,6 +34,14 @@ import {
   parseConflictPath,
   planConnect,
 } from '../sync/connect-plan.ts';
+import {
+  noticeFor,
+  renamedNotice,
+  restartedNotice,
+  serverRenames,
+  type ServerRenamed,
+} from '../sync/notices.ts';
+import type { UpgradeRecord } from './upgrade.ts';
 import {
   SyncScheduler,
   indicatorFor,
@@ -44,6 +62,7 @@ import type {
   RemoteBrain,
   ServerAvailability,
   SyncConflictView,
+  SyncNotice,
   SyncProblem,
   SyncProgress,
   SyncRunSummary,
@@ -54,6 +73,9 @@ import type {
 export const META_CONNECTION = 'web.sync.connection';
 /** Durable meta: the brain (and origin) this device last connected to. Kept by Disconnect. */
 export const META_LAST_BRAIN = 'web.sync.brain';
+/** Durable meta: sync notices not yet dismissed (`SyncView.notices`). */
+export const META_NOTICES = 'web.sync.notices';
+const MAX_NOTICES = 50;
 
 interface Connection {
   readonly brainId: string;
@@ -74,8 +96,17 @@ export interface SyncControllerDeps {
   /** The current engine (it is replaced when the config changes). */
   engine(): core.Engine;
   meta(): storage.MetaStore;
-  content(): storage.ContentStore;
+  /** The notes' stored form, by id. */
+  text(): storage.NoteTextStore;
+  /** The current names (call inside `queue`). */
+  table(): Promise<names.NameView>;
   config(): storage.BrainConfig;
+  /** What an upgrade from version 1 still asks of sync; null when nothing. */
+  upgrade?(): Promise<UpgradeRecord | null>;
+  /** Wipes this copy, keeping the connection and the config (queued by the caller's side). */
+  restartFromServer?(): Promise<void>;
+  /** Forgets the upgrade record (queued by the caller's side). */
+  finishUpgrade?(): Promise<void>;
   /** Runs `fn` in the brain's one request queue. */
   queue<T>(fn: () => Promise<T>): Promise<T>;
   /** Replaces the config and re-indexes (queued by the caller's side; call it outside `queue`). */
@@ -125,6 +156,10 @@ export const SYNC_REQUEST_TIMEOUT_MS = 120_000;
 /** How long any other request may take. */
 export const REQUEST_TIMEOUT_MS = 30_000;
 
+/** Words for a server on another sync protocol. */
+const VERSION_MISMATCH =
+  'The server runs a different version of somememos, which this app can’t sync with. Reload the app to get the latest version; if that doesn’t help, the server needs updating.';
+
 const nowSeconds = (): number => Math.floor(Date.now() / 1000);
 const enc = encodeURIComponent;
 
@@ -167,7 +202,8 @@ export class SyncController {
   private generation = 0;
   private problem: SyncProblem | null = null;
   private progress: SyncProgress | null = null;
-  private pending = { notes: 0, events: 0, changes: 0 };
+  private pending = { names: 0, notes: 0, events: 0, changes: 0 };
+  private upgrade: UpgradeRecord['sync'] | null = null;
   private conflictCount = 0;
   private lastSyncAt: number | null = null;
   private lastAttemptAt: number | null = null;
@@ -195,14 +231,16 @@ export class SyncController {
 
   /** Reads the stored connection and, if there is one, starts syncing. */
   async start(): Promise<void> {
-    const { conn, previous } = await this.deps.queue(async () => {
+    const { conn, previous, notices } = await this.deps.queue(async () => {
       const meta = this.deps.meta();
       return {
         conn: parseJson<Connection>(await meta.get(META_CONNECTION)),
         previous: parseJson<{ brainId: string; origin: string }>(await meta.get(META_LAST_BRAIN)),
+        notices: parseJson<SyncNotice[]>(await meta.get(META_NOTICES)),
       };
     });
     this.previous = previous && typeof previous.brainId === 'string' ? previous : null;
+    this.notices = Array.isArray(notices) ? notices.slice(-MAX_NOTICES) : [];
     const sync = await this.deps.queue(() => this.deps.engine().syncStatus());
     this.lastSyncAt = sync.lastSyncAt;
     if (conn && typeof conn.token === 'string' && typeof conn.brainId === 'string') {
@@ -261,7 +299,7 @@ export class SyncController {
         offline: s.offline,
         failures: s.failures,
         conflicts: this.conflictCount,
-        pendingNotes: this.pending.notes,
+        pendingNotes: this.pending.notes + this.pending.names,
         pendingChanges: this.pending.changes,
       }),
       running: s.running,
@@ -276,6 +314,8 @@ export class SyncController {
       progress: this.progress,
       conflicts: this.conflictCount,
       lastRun: this.lastRun,
+      upgrade: connected && this.upgrade !== 'none' ? this.upgrade : null,
+      notices: [...this.notices],
     };
   }
 
@@ -297,13 +337,26 @@ export class SyncController {
 
   /** Re-reads what is pending and the conflict copies; emits the status. */
   private async refresh(emit = true): Promise<void> {
-    const { pending, conflicts } = await this.deps.queue(async () => ({
+    const { pending, conflicts, upgrade } = await this.deps.queue(async () => ({
       pending: (await this.deps.engine().syncStatus()).pending,
-      conflicts: (await this.deps.content().list()).filter((e) => parseConflictPath(e.path)).length,
+      conflicts: (await this.conflictCopies()).length,
+      upgrade: (await this.deps.upgrade?.())?.sync ?? null,
     }));
     this.pending = { ...pending };
     this.conflictCount = conflicts;
+    this.upgrade = upgrade;
     if (emit) this.emitStatus();
+  }
+
+  /** The conflict copies on this device: notes whose name is a conflict copy's (call inside `queue`). */
+  private async conflictCopies(): Promise<{ id: string; path: string }[]> {
+    const table = await this.deps.table();
+    const out: { id: string; path: string }[] = [];
+    for (const entry of await this.deps.text().list()) {
+      const path = table.path(entry.id);
+      if (path !== null && parseConflictPath(path)) out.push({ id: entry.id, path });
+    }
+    return out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   }
 
   // --- The network -----------------------------------------------------------
@@ -317,6 +370,7 @@ export class SyncController {
     const headers: Record<string, string> = {
       accept: 'application/json',
       'x-somememos-client': this.deps.config().clientId,
+      [coreSync.PROTOCOL_HEADER]: String(coreSync.SYNC_PROTOCOL_VERSION),
     };
     if (token !== null) headers.authorization = `Bearer ${token}`;
     if (body !== undefined) headers['content-type'] = 'application/json';
@@ -396,6 +450,9 @@ export class SyncController {
       }
       if (error.code === 'brain-exists') {
         return new ConnectPlanError('The server already has a second brain with that name.');
+      }
+      if (error.status === 426 || error.code === coreSync.PROTOCOL_MISMATCH) {
+        return new ConnectPlanError(VERSION_MISMATCH);
       }
       return new ConnectPlanError(`The server refused: ${error.message}`);
     }
@@ -640,7 +697,109 @@ export class SyncController {
     return this.view();
   }
 
+  /**
+   * Starts this copy again from the server: wipes the notes and activity on
+   * this device (the connection and the settings stay) and downloads
+   * everything at once. Refused while something here has not reached the
+   * server, unless `discard` says the person chose to drop it (after
+   * exporting it, when an upgrade asked them to).
+   */
+  async restartFromServer(discard: unknown): Promise<SyncView> {
+    const conn = this.conn;
+    if (!conn) throw new ConnectPlanError('This device isn’t connected to a server.');
+    if (!this.deps.restartFromServer) throw new ConnectPlanError('This copy can’t start again.');
+    const unsent = await this.deps.queue(async () => {
+      const up = await this.deps.upgrade?.();
+      if (up?.sync === 'export-first') return true;
+      if (up?.sync === 'restart') return this.changedSinceUpgrade(up);
+      const p = (await this.deps.engine().syncStatus()).pending;
+      return p.names + p.notes + p.changes > 0;
+    });
+    if (unsent && discard !== true) {
+      throw new ConnectPlanError(
+        'This device has changes the server hasn’t received. Export everything first (below), then start again.',
+      );
+    }
+    try {
+      // Only wipe once the server answers for this brain.
+      await this.api(conn.token, 'GET', `/brains/${enc(conn.brainId)}`);
+    } catch (error) {
+      throw this.connectError(error);
+    }
+    this.generation++;
+    this.scheduler.disable();
+    await this.deps.restartFromServer();
+    await this.deps.finishUpgrade?.();
+    this.problem = null;
+    this.restarted = true;
+    this.scheduler.enable();
+    this.scheduler.trigger('connect');
+    this.emitStatus('sync', true);
+    await this.scheduler.idle();
+    return this.view();
+  }
+
+  /** True when change records were written after the upgrade (call inside `queue`). */
+  private async changedSinceUpgrade(up: UpgradeRecord): Promise<boolean> {
+    if (up.changes === null) return false;
+    return (await this.deps.engine().status()).changes > up.changes;
+  }
+
+  /** Set after this copy started again from the server, for the next run's notices. */
+  private restarted = false;
+
+  /** Notices from past runs the person has not dismissed yet, newest last (at most `MAX_NOTICES`). */
+  private notices: SyncNotice[] = [];
+
+  private async addNotices(more: readonly SyncNotice[]): Promise<void> {
+    this.notices = [...this.notices, ...more].slice(-MAX_NOTICES);
+    const text = JSON.stringify(this.notices);
+    await this.deps.queue(() => Promise.resolve(this.deps.meta().set(META_NOTICES, text)));
+  }
+
+  /** Forgets the notices (the person has read them). */
+  async dismissNotices(): Promise<SyncView> {
+    this.notices = [];
+    await this.deps.queue(() => Promise.resolve(this.deps.meta().delete(META_NOTICES)));
+    this.emitStatus();
+    return this.view();
+  }
+
   // --- One sync ----------------------------------------------------------------
+
+  /**
+   * The upgrade's step before a sync: null to go on, or the result to stop
+   * with. A copy waiting to start again does so now (once the server answers
+   * for its brain); one with changes the server never received stops.
+   */
+  private async upgradeStep(conn: Connection): Promise<RunResult | null> {
+    if (!this.deps.upgrade) return null;
+    const up = await this.deps.queue(async () => {
+      const record = await this.deps.upgrade?.();
+      if (record?.sync === 'restart' && (await this.changedSinceUpgrade(record))) {
+        return 'export-first' as const;
+      }
+      return record?.sync ?? null;
+    });
+    this.upgrade = up;
+    if (up === null || up === 'none') return null;
+    if (up === 'export-first') {
+      this.problem = {
+        kind: 'upgrade',
+        message:
+          'This app now keeps every note under a permanent id, and this device’s copy was converted. It has changes the server hasn’t received, and the server’s copy was converted separately, so the two can’t be combined. Export everything first (in More) to keep your changes, then choose “Start again from the server”. Sync is stopped until then.',
+        at: nowSeconds(),
+      };
+      return { ok: false, kind: 'fatal' };
+    }
+    // Nothing waiting: start again from the server, once it answers for this brain.
+    await this.api(conn.token, 'GET', `/brains/${enc(conn.brainId)}`);
+    await this.deps.restartFromServer?.();
+    await this.deps.finishUpgrade?.();
+    this.upgrade = null;
+    this.restarted = true;
+    return null;
+  }
 
   private async runSync(): Promise<RunResult> {
     const conn = this.conn;
@@ -654,7 +813,8 @@ export class SyncController {
       conflicts: 0,
     };
     const tooLarge = new Set<string>();
-    const nameClash = new Set<string>();
+    const conflicts: core.SyncConflict[] = [];
+    const renamedByServer: ServerRenamed[] = [];
     let dataChanged = false;
     let configChanged = false;
     const io = this.configIo(conn, () => {
@@ -662,6 +822,13 @@ export class SyncController {
       dataChanged = true;
     });
     try {
+      const stop = await this.upgradeStep(conn);
+      if (stop) return stop;
+      if (this.restarted) {
+        dataChanged = true;
+        configChanged = true;
+      }
+      if (generation !== this.generation) return { ok: true };
       // The shared config first: push this device's change, or stop on a conflict.
       await core.syncSharedConfig(io);
       if (generation !== this.generation) return { ok: true };
@@ -671,7 +838,7 @@ export class SyncController {
       this.pending = { ...start.pending };
       let progress: SyncProgress = {
         sent: 0,
-        toSend: start.pending.notes,
+        toSend: start.pending.notes + start.pending.names,
         received: 0,
         toReceive: null,
       };
@@ -681,7 +848,6 @@ export class SyncController {
         const prepared = await this.deps.queue(() => this.deps.engine().prepareSync());
         if (generation !== this.generation) return { ok: true };
         for (const p of prepared.tooLarge) tooLarge.add(p);
-        for (const p of prepared.nameClash) nameClash.add(p);
         let response: coreSync.SyncResponse;
         try {
           response = (await this.api(
@@ -709,15 +875,21 @@ export class SyncController {
         totals.received.notes += outcome.received.notes;
         totals.received.events += outcome.received.events;
         totals.received.changes += outcome.received.changes;
-        totals.pushed.edits += outcome.pushed.edits;
+        totals.pushed.edits += outcome.pushed.ops;
         totals.pushed.events += outcome.pushed.events;
         totals.pushed.changes += outcome.pushed.changes;
         totals.conflicts += outcome.conflicts.length;
-        for (const p of outcome.nameClash) nameClash.add(p);
+        conflicts.push(...outcome.conflicts);
+        renamedByServer.push(...serverRenames(prepared.request, response.results));
         if (
-          outcome.received.notes + outcome.received.events + outcome.received.changes > 0 ||
+          outcome.received.notes +
+            outcome.received.names +
+            outcome.received.events +
+            outcome.received.changes >
+            0 ||
           outcome.conflicts.length > 0 ||
-          outcome.pushed.applied > 0
+          outcome.pushed.applied > 0 ||
+          outcome.renamed
         ) {
           dataChanged = true;
         }
@@ -747,11 +919,25 @@ export class SyncController {
       }
       this.problem = null;
       this.lastSyncAt = nowSeconds();
+      const { notices, tooLargePaths } = await this.deps.queue(async () => {
+        const table = await this.deps.table();
+        const pathNow = (id: string) => table.path(id);
+        return {
+          notices: [
+            ...conflicts.map((c) => noticeFor(c, pathNow)),
+            ...renamedByServer.map((r) => renamedNotice(r, pathNow)),
+          ],
+          tooLargePaths: [...tooLarge].map((id) => table.path(id) ?? id).sort(),
+        };
+      });
+      if (this.restarted) notices.unshift(restartedNotice());
+      this.restarted = false;
+      if (notices.length > 0) await this.addNotices(notices);
       this.lastRun = {
         at: this.lastSyncAt,
         ...totals,
-        tooLarge: [...tooLarge].sort(),
-        nameClash: [...nameClash].sort(),
+        tooLarge: tooLargePaths,
+        notices: notices satisfies SyncNotice[],
       };
       return { ok: true };
     } catch (error) {
@@ -854,6 +1040,21 @@ export class SyncController {
       message: scrub(message, conn.token),
       at,
     });
+    // The server is behind this copy: the real server refuses the request
+    // (409 `since-ahead`, docs/server.md) before core sees an answer; core
+    // notices it itself on a response whose mutation is behind `since`.
+    if (
+      (error instanceof SyncHttpError && error.code === 'since-ahead') ||
+      (core.isEngineError(error) && /behind this copy/.test(error.message))
+    ) {
+      return {
+        problem: problem(
+          'reset',
+          `The server’s copy of “${conn.brainId}” is older than this device’s: it may have been restored from a backup or recreated. Automatic sync is stopped. “Compare again” sends this device’s notes afresh; nothing is deleted, and notes that differ are kept as conflict copies.`,
+        ),
+        result: { ok: false, kind: 'fatal' },
+      };
+    }
     if (error instanceof SyncHttpError) {
       if (error.code === 'timeout') {
         return {
@@ -883,6 +1084,12 @@ export class SyncController {
             'The server didn’t accept this device’s access token. Automatic sync is stopped until you enter a valid one.',
           ),
           result: { ok: false, kind: 'auth' },
+        };
+      }
+      if (error.status === 426 || error.code === coreSync.PROTOCOL_MISMATCH) {
+        return {
+          problem: problem('version', `${VERSION_MISMATCH} Automatic sync is stopped.`),
+          result: { ok: false, kind: 'fatal' },
         };
       }
       if (error.code === 'brain-not-found') {
@@ -929,15 +1136,6 @@ export class SyncController {
         result: { ok: false, kind: 'fatal' },
       };
     }
-    if (core.isEngineError(error) && /behind this copy/.test(error.message)) {
-      return {
-        problem: problem(
-          'reset',
-          `The server’s copy of “${conn.brainId}” is older than this device’s: it may have been restored from a backup or recreated. Automatic sync is stopped. “Compare again” sends this device’s notes afresh; nothing is deleted, and notes that differ are kept as conflict copies.`,
-        ),
-        result: { ok: false, kind: 'fatal' },
-      };
-    }
     const message = error instanceof Error ? error.message : String(error);
     return {
       problem: problem('other', `Sync failed: ${message}. It will try again shortly.`),
@@ -947,75 +1145,99 @@ export class SyncController {
 
   // --- Conflicts and notes -------------------------------------------------------
 
-  /** The conflict copies on this device, each with the server's version beside it. */
+  /**
+   * The conflict copies on this device, each with the note it belongs to
+   * beside it, both as visible text at the current names. Core recorded which
+   * note a copy belongs to (`conflictOf`); a copy another device made, or a
+   * new note the server gave a conflict name because its name was taken,
+   * falls back to the note of the copy's name in the same folder.
+   */
   async conflicts(): Promise<SyncConflictView[]> {
     return this.deps.queue(async () => {
-      const content = this.deps.content();
+      const text = this.deps.text();
+      const table = await this.deps.table();
+      const copies = await this.conflictCopies();
+      const originals = await this.deps.engine().conflictOriginals(copies.map((c) => c.id));
       const out: SyncConflictView[] = [];
-      const entries = (await content.list())
-        .map((e) => e.path)
-        .filter((p) => parseConflictPath(p))
-        .sort();
-      // A copy may sit in another folder than its note (core's
-      // conflictCopyPath): core recorded which note it belongs to.
-      const originals = await this.deps.engine().conflictOriginals(entries);
-      for (const path of entries) {
-        const parsed = parseConflictPath(path);
-        const mine = await content.read(path);
-        if (!parsed || mine === undefined) continue;
-        const original = originals[path] ?? parsed.original;
-        const theirs = (await content.read(original)) ?? null;
-        out.push({ path, ...parsed, original, mine, theirs });
+      for (const copy of copies) {
+        const parsed = parseConflictPath(copy.path);
+        const stored = await text.read(copy.id);
+        if (!parsed || stored === undefined) continue;
+        const recorded = originals[copy.id];
+        const originalId =
+          recorded !== undefined && table.path(recorded) !== null
+            ? recorded
+            : (table.lookupNote(parsed.original) ?? null);
+        const theirs = originalId === null ? undefined : await text.read(originalId);
+        out.push({
+          id: copy.id,
+          path: copy.path,
+          originalId,
+          original: originalId === null ? parsed.original : table.path(originalId),
+          client: parsed.client,
+          date: parsed.date,
+          mine: names.render(stored, table),
+          theirs: theirs === undefined ? null : names.render(theirs, table),
+        });
       }
       return out;
     });
   }
 
   /**
-   * Resolves one conflict copy: 'mine' saves this device's text at the
-   * original path, 'theirs' keeps the server's, 'both' keeps this device's as
-   * a note of its own beside the original. The conflict copy is then deleted.
-   * Each step is an ordinary change, which syncs like any other.
+   * Resolves one conflict copy (by its note id): 'mine' saves this device's
+   * text as the note it belongs to, 'theirs' keeps that note as it is, and
+   * either way the copy is deleted; 'both' keeps the copy as a note of its
+   * own, renamed to `<name> (copy <date>)`. A copy whose note is gone becomes
+   * that note again with 'mine'. Each step is an ordinary change, which syncs
+   * like any other.
    */
-  async resolve(path: unknown, choice: unknown): Promise<{ kept: string | null }> {
-    if (typeof path !== 'string') throw new ConnectPlanError('No such conflict copy.');
-    const named = parseConflictPath(path);
-    if (!named) throw new ConnectPlanError('That note is not a conflict copy.');
+  async resolve(id: unknown, choice: unknown): Promise<{ kept: string | null }> {
+    if (typeof id !== 'string') throw new ConnectPlanError('No such conflict copy.');
     if (choice !== 'mine' && choice !== 'theirs' && choice !== 'both') {
       throw new ConnectPlanError('Choose mine, theirs or both.');
     }
     const result = await this.deps.queue(async () => {
-      const content = this.deps.content();
       const engine = this.deps.engine();
-      const recorded = (await engine.conflictOriginals([path]))[path];
-      const parsed = { ...named, original: recorded ?? named.original };
-      const mine = await content.read(path);
-      if (mine === undefined) throw new ConnectPlanError('That conflict copy is gone already.');
+      const copy =
+        (await this.deps
+          .engine()
+          .readNote(id, { record: false })
+          .catch(() => null)) ?? null;
+      const parsed = copy ? parseConflictPath(copy.notePath) : null;
+      if (!copy || !parsed) throw new ConnectPlanError('That conflict copy is gone already.');
+      const table = await this.deps.table();
+      const recorded = (await engine.conflictOriginals([id]))[id];
+      const originalId =
+        recorded !== undefined && table.path(recorded) !== null
+          ? recorded
+          : (table.lookupNote(parsed.original) ?? null);
+      const stored = await this.deps.text().read(id);
+      if (stored === undefined) throw new ConnectPlanError('That conflict copy is gone already.');
       let kept: string | null = null;
-      if (choice === 'mine') {
-        await engine.saveNote(parsed.original, mine, {
+      if (choice === 'mine' && originalId !== null) {
+        const r = await engine.saveStored(originalId, stored, {
           message: 'Resolved a sync conflict: kept this device’s version',
         });
-        kept = parsed.original;
-      } else if (choice === 'both') {
-        const taken = new Set((await content.list()).map((e) => e.path));
+        kept = r.path;
+      } else if (choice === 'mine' || choice === 'both') {
+        // Keep the copy itself: under the note's own name when that note is
+        // gone, else as a note of its own beside it.
         const stem = parsed.original.replace(/\.md$/i, '');
-        let target = `${stem} (copy ${parsed.date}).md`;
-        for (let n = 2; taken.has(target); n++) target = `${stem} (copy ${parsed.date} ${n}).md`;
-        await engine.saveNote(target, mine, {
-          baseHash: null,
-          message: `Resolved a sync conflict: kept both versions of ${parsed.original}`,
+        let target = originalId === null ? parsed.original : `${stem} (copy ${parsed.date}).md`;
+        for (let n = 2; table.lookup(target) !== undefined; n++) {
+          target = `${stem} (copy ${parsed.date} ${n}).md`;
+        }
+        const moved = await engine.move(id, target, {
+          message:
+            originalId === null
+              ? 'Resolved a sync conflict: kept this device’s version'
+              : `Resolved a sync conflict: kept both versions of ${parsed.original}`,
         });
-        kept = target;
+        return { kept: moved.to };
       }
       // Only now, with the text safe elsewhere (or deliberately dropped), remove the copy.
-      try {
-        await engine.deleteNote(path, { message: 'Resolved a sync conflict' });
-      } catch (error) {
-        // A copy whose name has no role was never indexed: remove the file itself.
-        if (!core.isEngineError(error) || error.code !== 'not-found') throw error;
-        await content.remove(path);
-      }
+      await engine.deleteNote(id, { message: 'Resolved a sync conflict' });
       return { kept };
     });
     this.noteChange('change');
@@ -1105,11 +1327,11 @@ export class SyncController {
   }
 
   /** Whether the server has this exact version (`hash`) of a note. */
-  async noteState(path: unknown, hash: unknown): Promise<NoteSyncState> {
+  async noteState(id: unknown, hash: unknown): Promise<NoteSyncState> {
     if (!this.conn) return 'off';
-    if (typeof path !== 'string' || typeof hash !== 'string') return 'waiting';
+    if (typeof id !== 'string' || typeof hash !== 'string') return 'waiting';
     const state = await this.deps.queue(() => coreSync.readSyncState(this.deps.meta()));
-    return state.bases[path] === hash ? 'synced' : 'waiting';
+    return state.bases[id] === hash ? 'synced' : 'waiting';
   }
 }
 

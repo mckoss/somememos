@@ -47,6 +47,15 @@ export function skipWithoutServer(): void {
 
 export const baseURL = (): string => `http://127.0.0.1:${process.env.SYNC_E2E_PORT}`;
 
+/**
+ * Headers for a direct API request from a test: the token, and the protocol
+ * version every `/api/brains…` request must name (docs/server.md).
+ */
+export const API_HEADERS = {
+  authorization: `Bearer ${TEST_TOKEN}`,
+  'x-somememos-protocol': '2',
+} as const;
+
 /** A brain id no other test uses. */
 export function uniqueBrainId(info: TestInfo, label: string): string {
   return `${label}-${info.project.name}-${Math.random().toString(36).slice(2, 8)}`;
@@ -88,9 +97,10 @@ export interface SyncViewLike {
   failures: number;
   nextAttemptAt: number | null;
   conflicts: number;
-  pending: { notes: number; events: number; changes: number };
+  pending: { names: number; notes: number; events: number; changes: number };
   problem: { kind: string; message: string } | null;
   lastRun: { rounds: number } | null;
+  notices: { kind: string; path: string | null; reason: string | null; message: string }[];
 }
 
 type SyncCall = 'status' | 'syncNow' | 'conflicts' | 'disconnect';
@@ -166,7 +176,7 @@ export async function expectSynced(page: Page): Promise<void> {
 /** The server's engine status for a brain. */
 export async function serverStatus(brainId: string): Promise<Status & { changes: number }> {
   const res = await fetch(`${baseURL()}/api/brains/${brainId}/status`, {
-    headers: { authorization: `Bearer ${TEST_TOKEN}` },
+    headers: API_HEADERS,
   });
   expect(res.status).toBe(200);
   return (await res.json()) as Status & { changes: number };

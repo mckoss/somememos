@@ -10,8 +10,9 @@ The name is a palindrome: *somememos* reads the same forwards and backwards, lik
 
 ## How it works
 
-- **Notes are plain markdown**, linked with `[[wiki-links]]`. somememos never rewrites a note on its own. Folders have roles: lasting **memos**, **dated** diary entries, **sources** kept as they are, **blog** posts, and **excluded** private folders that are never read at all.
-- **Every read, edit and mention is an event**: which note, what kind, when, and which client recorded it. Events go into an append-only log, the one part of a brain that can't be rebuilt from the files. Appearing in search results is not an event, and search queries are never logged.
+- **Notes are plain markdown**, linked with `[[wiki-links]]`. somememos never rewrites what you wrote. Folders have roles: lasting **memos**, **dated** diary entries, **sources** kept as they are, **blog** posts, and **excluded** private folders that are never read at all.
+- **A note is an id; its path is only its name.** Every note, folder and link has a permanent id, and its name lives in a name table built from name records in the log. Renaming a note, or a whole folder, is one change that moves no score and makes no new version: links to it are respelled in your files, and its history, activity and backlinks stay with it. A note can have **second names** (links, such as `CLAUDE.md` for `AGENTS.md`) that can never drift apart. Renames are never guessed: a file renamed with another tool is reported until you say what happened.
+- **Every read, edit and mention is an event**: which note (by id), what kind, when, and which client recorded it. Events go into an append-only log, the one part of a brain that can't be rebuilt from the files. Appearing in search results is not an event, and search queries are never logged.
 - **Scores fade at four half-lives**: a day, a week, a month and a year. Each event is worth 1 when it happens and half as much one half-life later. This is Mike Koss's [TimeScore](https://mckoss.com/posts/timescore/) algorithm, which stores scores so that they never need updating as time passes.
 - **Hot, trending and neglected** come from comparing those scores: the week score for what is hot, week against month for what is rising, year against month for what has gone quiet.
 - **Search is keyword relevance times activation**: a BM25 keyword score computed by somememos itself (so every device ranks identically), combined with the note's activity. The weights were chosen by replaying real history with `somememos eval`, not by intuition.
@@ -63,36 +64,37 @@ curl -X POST localhost:3000/api/brains -H 'Authorization: Bearer local-dev-token
 
 ## Status
 
-Version **0.5.0** (from the root `package.json`). This is early software.
+The version is in the root `package.json` (the web app shows it in its header, the CLI with `--version`). This is early software. Version 0.7 moved every brain from identity by path to permanent ids; brains from earlier versions are converted once, on first use, with the same scores ([docs/deploy.md](docs/deploy.md#upgrading-a-deployed-server-to-07-identity-by-id) for a server).
 
 What works, with automated tests:
 
-- The CLI in local mode: indexing, search, the activity lists, read, commit, the change log, the one-time git history import, export and import of the event log, and the ranking experiments.
+- The CLI in local mode: indexing, search, the activity lists, read, commit, renames and moves of notes and folders (`mv`), second names (`ln`), the change log, the one-time git history import, export and import of the event log, and the ranking experiments.
 - The CLI in remote mode against a server (`connect`, or three environment variables), plus full offline copies with `clone` and `sync`, and note history and restore.
-- The web app: on-device storage, import with folder roles, search with rank breakdowns, the activity views, the editor with live preview, publishing control, sync with a server, and conflict handling.
+- The web app: on-device storage, import with folder roles, search with rank breakdowns, the activity views, the editor with live preview, renaming notes and folders, other names for a note, publishing control, sync with a server (folder roles included), and conflict handling.
 - The server: Postgres storage, a git repository per brain, the sync protocol, the engine over HTTP, version history, and public blog pages.
 - The ranking defaults, measured on one real vault (results in [PLAN.md section 5](PLAN.md#5-ranking-and-search)).
 
 What has not been done or tested:
 
-- **The deployment is new.** The server runs on Railway (see [docs/deploy.md](docs/deploy.md)) and its health check passes, but it has not yet held a real brain, and volume backups are not scheduled.
+- **The deployment is new.** The server runs on Railway (see [docs/deploy.md](docs/deploy.md)) and its health check passes, but it has not held a real brain for long, and volume backups are not scheduled. The conversion of a version 1 brain has been tested on invented brains only.
 - **Only Chromium has been tested.** Safari 16.4+ and Firefox 114+ should work but are untested.
 - **There is no release download** of the CLI; install from a clone or build the one-file bundle.
 - **Single user only:** access is a token set in the server's environment. No accounts, no sign-in.
-- **`somememos rm` fails against the real server** in remote mode (the web server's cross-site check refuses its delete request); see [docs/cli.md](docs/cli.md#known-limitations).
-- **Not built yet:** an MCP server, a packaged agent skill, a screen for blog settings, folder roles that sync between devices, export of notes from the web app, images on blog pages.
+- **A note over 2 MB** stays on the device that has it; other copies see its name with no text.
+- **Not built yet:** an MCP server, a packaged agent skill, a screen for blog settings, images on blog pages, redirects from a renamed post's old address.
 - The weight of a read is unmeasured, because imported history contains no reads.
 
 The design and its decisions are in [PLAN.md](PLAN.md), the task list in [IMPLEMENTATION.md](IMPLEMENTATION.md), and open questions in [QUESTIONS.md](QUESTIONS.md).
 
 ## Documentation
 
-- [docs/concepts.md](docs/concepts.md): the ideas (roles, events, half-lives, the lists, sync)
+- [docs/concepts.md](docs/concepts.md): the ideas (roles, ids and names, events, half-lives, the lists, sync)
 - [docs/web-app.md](docs/web-app.md): using the web app
 - [docs/cli.md](docs/cli.md): the command-line tool
 - [docs/agents.md](docs/agents.md): setting up an AI agent
 - [docs/server.md](docs/server.md): the server, its API and blogs
-- [docs/deploy.md](docs/deploy.md): deploying the server
+- [docs/deploy.md](docs/deploy.md): deploying and upgrading the server
+- [docs/security-review-2026-11-27.md](docs/security-review-2026-11-27.md) and [docs/security-review-2026-11-29.md](docs/security-review-2026-11-29.md): security reviews and what was fixed
 
 ## Development
 

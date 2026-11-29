@@ -366,12 +366,24 @@
     {/if}
   </section>
 
+  <section id="folders" class="card" aria-labelledby="folders-h">
+    <h2 id="folders-h">Folders</h2>
+    <p>
+      Rename or move a folder with everything in it, as one change. Links to its notes show the new
+      path, and folder roles that name it follow it.
+    </p>
+    <div class="row">
+      <a class="button" href={resolve('/folders')}>Rename or move folders</a>
+    </div>
+  </section>
+
   <section id="export" class="card" aria-labelledby="export-h">
     <h2 id="export-h">Export everything</h2>
     <p>
-      One <code>.zip</code> with every note stored on this device at its path (including notes in
-      excluded folders) and the event log as <code>events.jsonl</code>. It is your whole second
-      brain: unzip it into a folder to use it anywhere, or import it here again.
+      One <code>.zip</code> with every note stored on this device at its current path (including
+      notes in excluded folders), with links written by name, and the event log as
+      <code>events.jsonl</code>. It is your whole second brain: unzip it into a folder to use it
+      anywhere, or import it here again.
     </p>
     <div class="row">
       <button
@@ -469,15 +481,15 @@
         </div>
         <div>
           <dt>Reads</dt>
-          <dd data-stat="read">{status.events.read ?? 0}</dd>
+          <dd data-stat="read">{status.activity.read}</dd>
         </div>
         <div>
           <dt>Edits</dt>
-          <dd data-stat="edit">{status.events.edit ?? 0}</dd>
+          <dd data-stat="edit">{status.activity.edit}</dd>
         </div>
         <div>
           <dt>Mentions</dt>
-          <dd data-stat="mention">{status.events.mention ?? 0}</dd>
+          <dd data-stat="mention">{status.activity.mention}</dd>
         </div>
         <div>
           <dt>Changes</dt>

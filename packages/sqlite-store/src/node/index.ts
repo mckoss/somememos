@@ -16,4 +16,9 @@ export {
   open,
   open as openNodeDatabase,
 } from './database.js';
-export { type OpenSqliteFilesOptions, type SqliteFileStores, openSqliteFiles } from './files.js';
+export {
+  type OpenSqliteFilesOptions,
+  type SqliteFileStores,
+  openSqliteFiles,
+  v1BackupPath,
+} from './files.js';

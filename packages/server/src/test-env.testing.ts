@@ -11,7 +11,13 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { engine as coreEngine, storage, sync as coreSync, type sync } from '@somememos/core';
+import {
+  engine as coreEngine,
+  type names,
+  storage,
+  sync as coreSync,
+  type sync,
+} from '@somememos/core';
 import pg from 'pg';
 import { afterAll, describe, expect, it } from 'vitest';
 import { FailureLimiter, parseTokens } from './auth.js';
@@ -90,12 +96,20 @@ export interface TestServer {
   readonly pool: pg.Pool;
   readonly dataDir: string;
   readonly now: Clock;
-  /** A JSON request through the app's handler, with the test token unless `token` is given (null: none). */
+  /**
+   * A JSON request through the app's handler, with the test token unless
+   * `token` is given (null: none) and `X-Somememos-Protocol: 2` unless
+   * `protocol` is given (null: none).
+   */
   request(
     method: string,
     path: string,
     body?: unknown,
-    options?: { token?: string | null; headers?: Record<string, string> },
+    options?: {
+      token?: string | null;
+      protocol?: string | null;
+      headers?: Record<string, string>;
+    },
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- JSON of any route, checked by each test
   ): Promise<{ status: number; body: any; headers: Headers }>;
 }
@@ -140,6 +154,8 @@ export async function testServer(
       const headers: Record<string, string> = { ...(opts.headers ?? {}) };
       const token = opts.token === undefined ? TOKEN : opts.token;
       if (token !== null) headers.authorization = `Bearer ${token}`;
+      const protocol = opts.protocol === undefined ? '2' : opts.protocol;
+      if (protocol !== null) headers['x-somememos-protocol'] = protocol;
       if (body !== undefined) headers['content-type'] = 'application/json';
       const response = await app.handle(
         new Request(`http://somememos.test${path}`, {
@@ -172,7 +188,7 @@ export interface TestClient {
   readonly id: string;
   readonly engine: coreEngine.Engine;
   readonly stores: storage.MemoryStores;
-  readonly content: storage.MemoryContentStore;
+  readonly text: storage.MemoryTextStore;
   /** Syncs until nothing is left (runSync over the app's sync route). */
   sync(options?: coreEngine.PrepareSyncOptions): Promise<coreEngine.RunSyncResult>;
   /** Sends one request (for tests that look at the raw exchange). */
@@ -184,11 +200,18 @@ export function testClient(
   brainId: string,
   id: string,
   now: Clock = server.now,
+  options: { readonly newId?: names.IdGenerator; readonly roles?: typeof TEST_ROLES } = {},
 ): TestClient {
   const stores = storage.createMemoryStores({ now });
-  const content = storage.createMemoryContentStore({ now });
-  const config = storage.parseBrainConfig({ clientId: id, roles: TEST_ROLES });
-  const engine = coreEngine.createEngine({ stores, content, config, now });
+  const text = storage.createMemoryTextStore({ now });
+  const config = storage.parseBrainConfig({ clientId: id, roles: options.roles ?? TEST_ROLES });
+  const engine = coreEngine.createEngine({
+    stores,
+    text,
+    config,
+    now,
+    ...(options.newId ? { newId: options.newId } : {}),
+  });
   const send = async (request: sync.SyncRequest): Promise<sync.SyncResponse> => {
     const r = await server.request('POST', `/api/brains/${brainId}/sync`, request);
     if (r.status !== 200) throw new Error(`sync failed: ${r.status} ${JSON.stringify(r.body)}`);
@@ -204,10 +227,19 @@ export function testClient(
     id,
     engine,
     stores,
-    content,
+    text,
     send,
     sync: (options = {}) => coreEngine.runSync(engine, send, options),
   };
+}
+
+/** The visible text of the note at `path` on a client (undefined when it has none). */
+export async function clientText(client: TestClient, path: string): Promise<string | undefined> {
+  try {
+    return (await client.engine.readNote(path, { record: false })).text;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Creates a brain with the test roles. */

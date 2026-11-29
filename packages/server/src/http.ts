@@ -1,30 +1,40 @@
 // The server's HTTP API, on web-standard `Request` and `Response`, so the
 // SvelteKit app mounts it with one catch-all route (apps/web/src/routes/api)
-// and tests call it directly. Routes (all JSON; all but health need
-// `Authorization: Bearer <token>`):
+// and tests call it directly. docs/server.md lists every route with its
+// request and response shapes; this file is the reference for what each
+// does. All JSON; every route but health needs `Authorization: Bearer
+// <token>`, and every `/api/brains` route needs `X-Somememos-Protocol: 2`
+// (refused with 426 `protocol-mismatch` before anything else is read).
 //
 //   GET    /api/health
 //   GET    /api/brains                         → { brains: BrainInfo[] }
 //   POST   /api/brains        { id, config? }  → 201 BrainInfo
 //   GET    /api/brains/{b}                     → BrainInfo & { config, configRevision }
 //   GET    /api/brains/{b}/config              → { revision, config }
-//   PUT    /api/brains/{b}/config { baseRevision, config } → { status, revision, config } (409 config-conflict)
+//   PUT    /api/brains/{b}/config { baseRevision, config } → ConfigPutResult (409 config-conflict)
 //   POST   /api/brains/{b}/sync   SyncRequest  → SyncResponse (409 config-changed when its configRevision is stale)
+//   GET    /api/brains/{b}/names?since=        → NamesResponse
+//   POST   /api/brains/{b}/changes BatchRequest → BatchResult (409: nothing applied)
 //   GET    /api/brains/{b}/search?q=&mode=&limit=&since=&until=  → SearchResponse
 //   GET    /api/brains/{b}/list?mode=&limit=                     → SearchResponse
-//   GET    /api/brains/{b}/notes/{path}?record=false             → NoteView (logs a read)
-//   PUT    /api/brains/{b}/notes/{path}  { text, baseHash?, message? } → SaveResult (409 on conflict)
-//   DELETE /api/brains/{b}/notes/{path}?message=                 → DeleteResult
-//   POST   /api/brains/{b}/rename { from, to, message? }         → RenameResult
-//   POST   /api/brains/{b}/changes { message?, ops }             → BatchResult (409: nothing applied, stale files listed)
-//   GET    /api/brains/{b}/notes/{path}/history?limit=           → NoteHistory
-//   GET    /api/brains/{b}/notes/{path}/versions/{commit}        → PastVersion
-//   GET    /api/brains/{b}/notes/{path}/versions?hash=           → PastVersion (the latest with that hash)
-//   POST   /api/brains/{b}/notes/{path}/restore { commit, baseHash?, message? } → SaveResult
-//   GET    /api/brains/{b}/log?path=&op=&since=&until=&limit=&all=&q=  → { changes } (q: message words)
+//   GET    /api/brains/{b}/notes/{ref}?record=false              → NoteView (logs a read)
+//   PUT    /api/brains/{b}/notes/{ref}  { text, baseHash?, asOf?, message? } → SaveResult (409 on conflict)
+//   DELETE /api/brains/{b}/notes/{ref}?message=                  → DeleteResult
+//   GET    /api/brains/{b}/notes/{ref}/history?limit=            → NoteHistory
+//   GET    /api/brains/{b}/notes/{ref}/versions/{commit}         → PastVersion
+//   GET    /api/brains/{b}/notes/{ref}/versions?hash=            → PastVersion (the latest with that hash)
+//   POST   /api/brains/{b}/notes/{ref}/restore { commit, baseHash?, message? } → SaveResult
+//   POST   /api/brains/{b}/move   { from, to, asOf?, message? } → MoveResult
+//   GET    /api/brains/{b}/links?broken=                         → { links: LinkObjectView[] }
+//   POST   /api/brains/{b}/links  { note, path, message? }       → LinkResult
+//   POST   /api/brains/{b}/links/retarget { link, note, message? } → LinkResult
+//   POST   /api/brains/{b}/links/delete { link, message? }       → LinkResult
+//   GET    /api/brains/{b}/folders                               → { folders: FolderView[] }
+//   POST   /api/brains/{b}/folders/delete { folder, message? }   → { id, path }
+//   GET    /api/brains/{b}/log?note=&op=&since=&until=&limit=&all=&q=  → { changes: ChangeView[] }
 //   GET    /api/brains/{b}/status                                → EngineStatus
 //   GET    /api/brains/{b}/titles                                → { notes: NoteTitle[] }
-//   GET    /api/brains/{b}/dangling                              → { dangling: DanglingCount[] }
+//   GET    /api/brains/{b}/dangling                              → { dangling: DanglingView[] }
 //   GET    /api/brains/{b}/diary?date=                           → DiaryPath
 //   POST   /api/brains/{b}/diary  { date? }                      → DiaryEntry
 //   GET    /api/brains/{b}/blog                                  → BlogSettingsView
@@ -32,17 +42,26 @@
 //   GET    /api/brains/{b}/blog/slug?slug=                       → { slug, available, taken, problem }
 //   GET    /api/brains/{b}/blog/address?path=                    → { url } (null unless the blog is on and path is a post)
 //
+// `{ref}` is a note id (`n_…`) or a note path (`a/Name.md`, a link's path
+// reaching its note). Text in these routes is **visible** text (links by
+// name); the sync route alone carries the stored form. Every brain route
+// answers with `X-Somememos-Mutation: <n>`, the brain's mutation number the
+// response reflects, and every `namesRevision` in a body is that number: the
+// names revision the text was rendered at, which a client passes back as
+// `asOf`.
+//
 // The public blog pages themselves are not here: `App.blogs` (./blog.ts)
 // serves their data and apps/web renders them under /blog.
 //
 // A request may name its client with `X-Somememos-Client: <client id>`: the
-// server's engine records events and change records under it, and git
-// commits are authored by it.
+// server's engine records events, name entries and change records under it,
+// and git commits are authored by it.
 //
-// Requests that log nothing (search, list, log, status, titles, dangling,
-// history and versions, GET diary, a note read with `record=false`) run
-// without the brain's lock on a read-only snapshot (`BrainService.readBrain`);
-// everything else is serialized per brain (`BrainService.withBrain`).
+// Requests that log nothing (search, list, names, log, status, titles,
+// dangling, links, folders, history and versions, GET diary, a note read
+// with `record=false`) run without the brain's lock on a read-only snapshot
+// (`BrainService.readBrain`); everything else is serialized per brain
+// (`BrainService.withBrain`).
 //
 // Every body, query string and path parameter is checked by a schema
 // (./requests.ts and core's sync schemas) before a route does anything.
@@ -51,7 +70,7 @@
 // Cross-origin browser requests are refused: there are no CORS headers, and
 // a request whose Origin is another host gets 403.
 
-import { VERSION, engine as coreEngine, markdown, storage, sync } from '@somememos/core';
+import { VERSION, engine as coreEngine, markdown, names, storage, sync } from '@somememos/core';
 import { ensureMigrated, MIGRATIONS } from '@somememos/pg-store';
 import pg from 'pg';
 import type * as v from 'valibot';
@@ -59,11 +78,24 @@ import { FailureLimiter, tokenAuthorizer, type Authorizer } from './auth.js';
 import { PublicBlogs } from './blog.js';
 import { parseBlogSettings, readBlogSettings, writeBlogSettings } from './blog-settings.js';
 import { checkBlogSlug, postAddress } from './blog-owner.js';
-import { applyBatch, parseBatch } from './batch.js';
-import { BrainError, BrainService, CLIENT_ID, type BrainContext } from './brains.js';
+import { BatchRejected, applyBatch, parseBatch } from './batch.js';
+import {
+  type AtMutation,
+  BrainError,
+  BrainService,
+  CLIENT_ID,
+  type BrainContext,
+} from './brains.js';
 import { loadServerConfig, type ServerConfig } from './config.js';
 import { ENGINE_ERROR_STATUS, HttpError } from './errors.js';
 import { noteHistory, pastVersion } from './history.js';
+import {
+  isExcludedEntry,
+  isExcludedObject,
+  isExcludedRef,
+  subtreePathProblem,
+  wireName,
+} from './server-names.js';
 import { parseSyncRequest, runSync } from './sync.js';
 import {
   AddressQuery,
@@ -72,11 +104,17 @@ import {
   DeleteQuery,
   DiaryBody,
   DiaryQuery,
+  FolderDeleteBody,
   HistoryQuery,
+  LinkCreateBody,
+  LinkDeleteBody,
+  LinkRetargetBody,
+  LinksQuery,
   ListQuery,
   LogQuery,
+  MoveBody,
+  NamesQuery,
   ReadQuery,
-  RenameBody,
   RestoreBody,
   SaveNoteBody,
   SearchQuery,
@@ -123,10 +161,14 @@ export interface AppOptions {
   readonly log?: Pick<Console, 'error' | 'info' | 'warn'>;
 }
 
+/** The header every brain route answers with: the mutation number the response reflects. */
+export const MUTATION_HEADER = 'X-Somememos-Mutation';
+
 const JSON_HEADERS = {
   'content-type': 'application/json; charset=utf-8',
   'cache-control': 'no-store',
   'x-content-type-options': 'nosniff',
+  [sync.PROTOCOL_HEADER.toLowerCase()]: String(sync.SYNC_PROTOCOL_VERSION),
 };
 
 function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
@@ -179,7 +221,7 @@ async function readJson(request: Request, limit: number): Promise<unknown> {
   }
 }
 
-/** Small bodies (everything but sync). */
+/** Small bodies (everything but sync and change sets). */
 const SMALL_BODY = sync.SYNC_LIMITS.maxNoteBytes * 2 + 64 * 1024;
 
 function decodeSegments(segments: readonly string[]): string[] {
@@ -190,9 +232,15 @@ function decodeSegments(segments: readonly string[]): string[] {
   }
 }
 
-/** A note path from the URL, checked as sync checks it (no `..`, no dot folders, …). */
-function notePath(value: string): string {
-  return parseRequest(sync.NotePathSchema, value, () => [400, 'invalid-path'], 'the note path');
+/** A note from the URL: an id, or a path checked as sync checks it (no `..`, no dot folders, …). */
+function noteRef(segments: readonly string[]): string {
+  if (segments.length === 1 && names.isNoteId(segments[0] as string)) return segments[0] as string;
+  return parseRequest(
+    sync.NotePathSchema,
+    segments.join('/'),
+    () => [400, 'invalid-path'],
+    'the note path',
+  );
 }
 
 /** A request body checked by `schema`, with the usual codes (./requests.ts). */
@@ -201,6 +249,21 @@ const body = async <S extends v.GenericSchema>(
   schema: S,
 ): Promise<v.InferOutput<S>> =>
   parseRequest(schema, await readJson(request, SMALL_BODY), fieldCodes());
+
+/** `value` with its `namesRevision` (if it has one) set to the server's mutation number. */
+function atMutation<T>(value: T, mutation: number): T {
+  if (value !== null && typeof value === 'object' && 'namesRevision' in value) {
+    return { ...value, namesRevision: mutation };
+  }
+  return value;
+}
+
+/** Removes `undefined` entries, for options objects under `exactOptionalPropertyTypes`. */
+function defined<T extends object>(value: T): { [K in keyof T]: Exclude<T[K], undefined> } {
+  return Object.fromEntries(Object.entries(value).filter(([, x]) => x !== undefined)) as {
+    [K in keyof T]: Exclude<T[K], undefined>;
+  };
+}
 
 /** Creates the API from a config (see `createAppFromEnv` for the usual way). */
 export function createApp(options: AppOptions): App {
@@ -228,6 +291,7 @@ export function createApp(options: AppOptions): App {
   const authorizer = options.authorizer ?? (config ? tokenAuthorizer(config.tokens) : null);
   const limiter = options.limiter ?? new FailureLimiter();
   const pageSize = config?.pageSize ?? 2000;
+  const clock = options.now ?? storage.unixNow;
 
   const unavailable = (): Response | null => {
     if (problems) {
@@ -248,7 +312,10 @@ export function createApp(options: AppOptions): App {
   };
 
   const health = async (): Promise<Response> => {
-    const body: Record<string, unknown> = { version: VERSION };
+    const body: Record<string, unknown> = {
+      version: VERSION,
+      protocol: sync.SYNC_PROTOCOL_VERSION,
+    };
     if (problems) {
       return json(503, { ...body, status: 'misconfigured', problems });
     }
@@ -306,11 +373,20 @@ export function createApp(options: AppOptions): App {
       throw new HttpError(400, 'invalid-argument', 'X-Somememos-Client must be a client id');
     }
     const clientId = clientHeader ?? undefined;
-    const withBrain = <T>(fn: (ctx: BrainContext) => Promise<T>): Promise<T> =>
-      svc.withBrain(owner, brainId, clientId ? { clientId } : {}, fn);
+    const brainOptions = clientId ? { clientId } : {};
+    const withBrain = <T>(fn: (ctx: BrainContext) => Promise<T>): Promise<AtMutation<T>> =>
+      svc.withBrainAt(owner, brainId, brainOptions, fn);
     // A pure read that logs nothing: no brain lock, no repository check (brains.ts).
-    const readBrain = <T>(fn: (ctx: BrainContext) => Promise<T>): Promise<T> =>
-      svc.readBrain(owner, brainId, clientId ? { clientId } : {}, fn);
+    const readBrain = <T>(fn: (ctx: BrainContext) => Promise<T>): Promise<AtMutation<T>> =>
+      svc.readBrainAt(owner, brainId, brainOptions, fn);
+    /** A JSON answer from a brain request: its mutation in the header and in `namesRevision`. */
+    const answer = <T>(done: AtMutation<T>, status?: number | ((result: T) => number)) =>
+      json(
+        typeof status === 'function' ? status(done.result) : (status ?? 200),
+        atMutation(done.result, done.mutation),
+        { [MUTATION_HEADER.toLowerCase()]: String(done.mutation) },
+      );
+    const conflictStatus = (r: { status: string }) => (r.status === 'conflict' ? 409 : 200);
     const allow = (...methods: string[]) => {
       if (!methods.includes(method)) {
         throw new HttpError(405, 'method-not-allowed', `use ${methods.join(' or ')}`, {
@@ -327,32 +403,71 @@ export function createApp(options: AppOptions): App {
 
     if (action === 'sync' && tail.length === 0) {
       allow('POST');
-      const body = await readJson(request, sync.SYNC_LIMITS.maxRequestBytes);
-      return json(
-        200,
+      const parsed = parseSyncRequest(
+        await readJson(request, sync.SYNC_LIMITS.maxRequestBytes),
+        clock(),
+      );
+      return answer(
         await withBrain(async (ctx) => {
-          const classifier = markdown.createRoleClassifier(ctx.config.roles);
-          const parsed = parseSyncRequest(body, classifier, ctx.now);
           await checkSyncConfigRevision(ctx, parsed.configRevision);
           return runSync(ctx, parsed, pageSize);
         }),
       );
     }
 
+    if (action === 'names' && tail.length === 0) {
+      // The remote CLI's copy of the name table (PLAN.md section 4).
+      allow('GET');
+      const since = parseQuery(NamesQuery, params).since ?? 0;
+      return answer(
+        await readBrain(async (ctx): Promise<sync.NamesResponse> => {
+          const mutation = await ctx.counter();
+          if (since > mutation) {
+            throw new HttpError(
+              409,
+              'since-ahead',
+              `since (${since}) is ahead of this brain's mutation counter (${mutation})`,
+            );
+          }
+          const { table } = await ctx.names();
+          const classifier = markdown.createRoleClassifier(ctx.config.roles);
+          const entries = await ctx.stores.events.names({
+            afterMutation: since,
+            throughMutation: mutation,
+          });
+          return {
+            protocol: sync.SYNC_PROTOCOL_VERSION,
+            mutation,
+            names: entries.filter((e) => !isExcludedEntry(classifier, table, e)).map(wireName),
+          };
+        }),
+      );
+    }
+
     if (action === 'changes' && tail.length === 0) {
-      // One change set of writes, deletes and renames, all or none (./batch.ts).
+      // One change set of writes, deletes and moves, all or none (./batch.ts).
       allow('POST');
       const batch = parseBatch(await readJson(request, sync.SYNC_LIMITS.maxRequestBytes));
-      const result = await withBrain((ctx) => applyBatch(ctx, batch));
-      return json(result.status === 'conflict' ? 409 : 200, result);
+      try {
+        const done = await withBrain((ctx) => applyBatch(ctx, batch));
+        const result =
+          done.result.status === 'saved'
+            ? { ...done.result, mutation: done.mutation }
+            : { ...done.result, mutation: done.mutation };
+        return answer({ result, mutation: done.mutation }, conflictStatus);
+      } catch (error) {
+        if (!(error instanceof BatchRejected)) throw error;
+        const { mutation } = await svc.get(owner, brainId);
+        return answer({ result: { ...error.result, mutation }, mutation }, 409);
+      }
     }
 
     if (action === 'config' && tail.length === 0) {
       // The brain's shared config (./config-sync.ts).
       allow('GET', 'PUT');
-      if (method === 'GET') return json(200, await readBrain((ctx) => readSharedConfig(ctx)));
+      if (method === 'GET') return answer(await readBrain((ctx) => readSharedConfig(ctx)));
       const put = parseConfigPut(await readJson(request, SMALL_BODY));
-      return json(200, await withBrain((ctx) => putSharedConfig(ctx, put)));
+      return answer(await withBrain((ctx) => putSharedConfig(ctx, put)));
     }
 
     if (action === 'blog' && tail.length === 1 && (tail[0] === 'slug' || tail[0] === 'address')) {
@@ -373,87 +488,107 @@ export function createApp(options: AppOptions): App {
       await svc.get(owner, brainId);
       if (method === 'GET') return json(200, await readBlogSettings(svc.pool, brainId));
       const settings = parseBlogSettings(await readJson(request, SMALL_BODY));
-      const now = (options.now ?? storage.unixNow)();
-      return json(200, await writeBlogSettings(svc.pool, brainId, settings, now));
+      return json(200, await writeBlogSettings(svc.pool, brainId, settings, clock()));
     }
 
     if (action === 'notes' && tail.length > 0) {
       const decoded = decodeSegments(tail);
       const last = decoded.at(-1) as string;
-      // .../{path}/history, .../{path}/versions[/{commit}], .../{path}/restore
+      // .../{ref}/history, .../{ref}/versions[/{commit}], .../{ref}/restore
       if (last === 'history' && decoded.length > 1) {
         allow('GET');
-        const path = notePath(decoded.slice(0, -1).join('/'));
+        const ref = noteRef(decoded.slice(0, -1));
         const { limit } = parseQuery(HistoryQuery, params);
-        return json(200, await readBrain((ctx) => noteHistory(ctx, checkRole(ctx, path), limit)));
+        return answer(
+          await readBrain(async (ctx) => noteHistory(ctx, await noteIdOf(ctx, ref), limit)),
+        );
       }
       if (decoded.length > 2 && decoded.at(-2) === 'versions') {
         allow('GET');
-        const path = notePath(decoded.slice(0, -2).join('/'));
+        const ref = noteRef(decoded.slice(0, -2));
         const commit = parseRequest(
           CommitIdSchema,
           last,
           () => [400, 'invalid-argument'],
           'the commit',
         );
-        return json(200, await readBrain((ctx) => pastVersion(ctx, checkRole(ctx, path), commit)));
+        return answer(
+          await readBrain(async (ctx) => pastVersion(ctx, await noteIdOf(ctx, ref), commit)),
+        );
       }
       if (last === 'versions' && decoded.length > 1) {
         allow('GET');
-        const path = notePath(decoded.slice(0, -1).join('/'));
+        const ref = noteRef(decoded.slice(0, -1));
         const { hash } = parseQuery(VersionQuery, params);
-        return json(
-          200,
+        return answer(
           await readBrain(async (ctx) => {
+            const id = await noteIdOf(ctx, ref);
             const rows = await ctx.query<{ commit: string }>(
-              `SELECT commit FROM note_versions WHERE brain_id = $1 AND path = $2 AND hash = $3
+              `SELECT commit FROM note_versions WHERE brain_id = $1 AND note = $2 AND hash = $3
                ORDER BY mutation DESC LIMIT 1`,
-              [ctx.brainId, checkRole(ctx, path), hash],
+              [ctx.brainId, id, hash],
             );
             if (!rows[0])
               throw new HttpError(404, 'not-found', 'no version of that note has that hash');
-            return pastVersion(ctx, path, rows[0].commit);
+            return pastVersion(ctx, id, rows[0].commit);
           }),
         );
       }
       if (last === 'restore' && decoded.length > 1) {
         allow('POST');
-        const path = notePath(decoded.slice(0, -1).join('/'));
+        const ref = noteRef(decoded.slice(0, -1));
         const { commit, baseHash, message } = await body(request, RestoreBody);
-        const result = await withBrain(async (ctx) => {
-          const past = await pastVersion(ctx, checkRole(ctx, path), commit);
-          return ctx.engine.saveNote(path, past.text, {
-            ...(baseHash !== undefined ? { baseHash } : {}),
-            message: message ?? `restore ${path} to its version of ${past.commit.slice(0, 12)}`,
-          });
-        });
-        return json(result.status === 'conflict' ? 409 : 200, result);
+        return answer(
+          await withBrain(async (ctx) => {
+            const id = await noteIdOf(ctx, ref);
+            const past = await pastVersion(ctx, id, commit);
+            // A deleted note comes back at its last path (else where that version had it), keeping its id.
+            const { table } = await ctx.names();
+            let placeAt: string | undefined;
+            if (table.path(id) === null) {
+              const { names: changes } = await noteHistory(ctx, id, 1000);
+              placeAt = changes.find((c) => c.path !== null)?.path ?? past.path ?? undefined;
+            }
+            const opts = {
+              ...(baseHash !== undefined ? { baseHash } : {}),
+              ...(placeAt !== undefined ? { placeAt } : {}),
+              message: message ?? `restore to the version of ${past.commit.slice(0, 12)}`,
+            };
+            // A version 1 version is visible text: read it back at the current names.
+            return past.stored !== null
+              ? ctx.engine.saveStored(id, past.stored, opts)
+              : ctx.engine.saveNote(id, past.text, opts);
+          }),
+          conflictStatus,
+        );
       }
-      const path = notePath(decoded.join('/'));
+      const ref = noteRef(decoded);
       if (method === 'GET') {
         const { record } = parseQuery(ReadQuery, params);
         // A read that logs nothing needs no lock; one that logs a read event does.
         const run = record === false ? readBrain : withBrain;
-        return json(
-          200,
-          await run((ctx) => ctx.engine.readNote(path, record === undefined ? {} : { record })),
+        return answer(
+          await run((ctx) => ctx.engine.readNote(ref, record === undefined ? {} : { record })),
         );
       }
       if (method === 'PUT') {
-        const { text, baseHash, message } = await body(request, SaveNoteBody);
-        const opts = {
-          ...(baseHash !== undefined ? { baseHash } : {}),
-          ...(message != null ? { message } : {}),
-        };
-        const result = await withBrain((ctx) => ctx.engine.saveNote(path, text, opts));
-        return json(result.status === 'conflict' ? 409 : 200, result);
+        const { text, baseHash, asOf, message } = await body(request, SaveNoteBody);
+        return answer(
+          await withBrain(async (ctx) =>
+            ctx.engine.saveNote(ref, text, {
+              ...(baseHash !== undefined ? { baseHash } : {}),
+              ...(asOf !== undefined ? { asOf: await ctx.revisionAt(asOf) } : {}),
+              ...(message != null ? { message } : {}),
+            }),
+          ),
+          conflictStatus,
+        );
       }
       if (method === 'DELETE') {
         const { message } = parseQuery(DeleteQuery, params);
-        return json(
-          200,
+        return answer(
           await withBrain((ctx) =>
-            ctx.engine.deleteNote(path, message !== undefined ? { message } : {}),
+            ctx.engine.deleteNote(ref, message !== undefined ? { message } : {}),
           ),
         );
       }
@@ -462,79 +597,122 @@ export function createApp(options: AppOptions): App {
       });
     }
 
+    if (action === 'links') {
+      if (tail.length === 0 && method === 'GET') {
+        const { broken } = parseQuery(LinksQuery, params);
+        return answer(
+          await readBrain(async (ctx) => ({
+            links: await visibleLinks(
+              ctx,
+              await (broken ? ctx.engine.brokenLinks() : ctx.engine.links()),
+            ),
+          })),
+        );
+      }
+      if (tail.length === 0) {
+        allow('GET', 'POST');
+        const { note, path, message } = await body(request, LinkCreateBody);
+        return answer(
+          await withBrain((ctx) => ctx.engine.createLink(note, path, defined({ message }))),
+        );
+      }
+      if (tail.length === 1 && tail[0] === 'retarget') {
+        allow('POST');
+        const { link, note, message } = await body(request, LinkRetargetBody);
+        return answer(
+          await withBrain((ctx) => ctx.engine.retargetLink(link, note, defined({ message }))),
+        );
+      }
+      if (tail.length === 1 && tail[0] === 'delete') {
+        allow('POST');
+        const { link, message } = await body(request, LinkDeleteBody);
+        return answer(await withBrain((ctx) => ctx.engine.deleteLink(link, defined({ message }))));
+      }
+      throw new HttpError(404, 'not-found', 'no such route');
+    }
+
+    if (action === 'folders') {
+      if (tail.length === 0) {
+        allow('GET');
+        return answer(
+          await readBrain(async (ctx) => ({
+            folders: await visibleFolders(ctx, await ctx.engine.folders()),
+          })),
+        );
+      }
+      if (tail.length === 1 && tail[0] === 'delete') {
+        allow('POST');
+        const { folder, message } = await body(request, FolderDeleteBody);
+        return answer(
+          await withBrain((ctx) => ctx.engine.deleteFolder(folder, defined({ message }))),
+        );
+      }
+      throw new HttpError(404, 'not-found', 'no such route');
+    }
+
     if (tail.length > 0) throw new HttpError(404, 'not-found', 'no such route');
     switch (action) {
       case 'search': {
         allow('GET');
         const { q, mode, limit, since, until } = parseQuery(SearchQuery, params);
-        return json(
-          200,
-          await readBrain((ctx) =>
-            ctx.engine.search(q, {
-              ...(mode ? { mode } : {}),
-              ...(limit !== undefined ? { limit } : {}),
-              ...(since !== undefined ? { since } : {}),
-              ...(until !== undefined ? { until } : {}),
-            }),
-          ),
+        return answer(
+          await readBrain((ctx) => ctx.engine.search(q, defined({ mode, limit, since, until }))),
         );
       }
       case 'list': {
         allow('GET');
         const { mode, limit } = parseQuery(ListQuery, params);
-        return json(
-          200,
-          await readBrain((ctx) =>
-            ctx.engine.list(mode ?? 'hot', limit !== undefined ? { limit } : {}),
-          ),
-        );
+        return answer(await readBrain((ctx) => ctx.engine.list(mode ?? 'hot', defined({ limit }))));
       }
-      case 'rename': {
+      case 'move': {
         allow('POST');
-        const { from, to, message } = await body(request, RenameBody);
-        return json(
-          200,
-          await withBrain((ctx) =>
-            ctx.engine.renameNote(from, to, message != null ? { message } : {}),
-          ),
+        const { from, to, asOf, message } = await body(request, MoveBody);
+        movePathCheck(to);
+        return answer(
+          await withBrain(async (ctx) => {
+            await movedSubtreeCheck(ctx, from, to);
+            return ctx.engine.move(from, to, {
+              ...(asOf !== undefined ? { asOf: await ctx.revisionAt(asOf) } : {}),
+              ...(message != null ? { message } : {}),
+            });
+          }),
         );
       }
       case 'log': {
         allow('GET');
-        const { path, op, since, until, limit, all, q: query } = parseQuery(LogQuery, params);
-        const changes = await readBrain((ctx) =>
-          ctx.engine.log({
-            ...(path !== undefined ? { path } : {}),
-            ...(op !== undefined ? { op } : {}),
-            ...(query !== undefined ? { query } : {}),
-            ...(since !== undefined ? { since } : {}),
-            ...(until !== undefined ? { until } : {}),
-            ...(limit !== undefined ? { limit } : {}),
-            ...(all !== undefined ? { all } : {}),
-          }),
+        const { note, op, since, until, limit, all, q: query } = parseQuery(LogQuery, params);
+        return answer(
+          await readBrain(async (ctx) => ({
+            changes: await ctx.engine.log(defined({ note, op, query, since, until, limit, all })),
+          })),
         );
-        return json(200, { changes });
       }
       case 'status':
         allow('GET');
-        return json(200, await readBrain((ctx) => ctx.engine.status()));
+        return answer(
+          await readBrain(async (ctx) => {
+            const status = await ctx.engine.status();
+            const mutation = await ctx.counter();
+            return { ...status, names: { ...status.names, revision: mutation } };
+          }),
+        );
       case 'titles':
         allow('GET');
-        return json(200, { notes: await readBrain((ctx) => ctx.engine.noteTitles()) });
+        return answer(await readBrain(async (ctx) => ({ notes: await ctx.engine.noteTitles() })));
       case 'dangling':
         allow('GET');
-        return json(200, { dangling: await readBrain((ctx) => ctx.engine.danglingLinks()) });
+        return answer(
+          await readBrain(async (ctx) => ({ dangling: await ctx.engine.danglingLinks() })),
+        );
       case 'diary': {
         const date =
           method === 'POST'
             ? ((await body(request, DiaryBody)).date ?? undefined)
             : parseQuery(DiaryQuery, params).date;
-        if (method === 'GET')
-          return json(200, await readBrain((ctx) => ctx.engine.diaryPath(date)));
+        if (method === 'GET') return answer(await readBrain((ctx) => ctx.engine.diaryPath(date)));
         allow('POST');
         // The server records every file it writes: the new entry gets a change record.
-        return json(
-          200,
+        return answer(
           await withBrain((ctx) => ctx.engine.ensureDiary(date, { uncommitted: true })),
         );
       }
@@ -578,6 +756,11 @@ export function createApp(options: AppOptions): App {
         return await health();
       }
       if (segments[0] !== 'brains') throw new HttpError(404, 'not-found', 'no such route');
+
+      // Protocol 2 only, refused plainly before anything else is read (an
+      // older client must not be half understood).
+      const problem = sync.protocolProblem(request.headers.get(sync.PROTOCOL_HEADER));
+      if (problem !== null) throw new HttpError(426, sync.PROTOCOL_MISMATCH, problem);
 
       const down = unavailable();
       if (down) return down;
@@ -666,15 +849,51 @@ export function createApp(options: AppOptions): App {
 }
 
 /**
- * The role check the engine makes, for routes that read git and the version
- * table directly: an excluded path is refused without being named, a path
- * with no role is not found.
+ * Refuses a move's target no sync could carry (`sync.syncPathProblem` for a
+ * note or link path, `sync.folderPathProblem` for a folder's): the engine
+ * checks names, the server also checks the whole path.
  */
-function checkRole(ctx: BrainContext, path: string): string {
-  const role = markdown.createRoleClassifier(ctx.config.roles).classify(path)?.role;
-  if (role === 'excluded') {
-    throw new coreEngine.EngineError('excluded', 'that path is excluded from somememos', null);
+function movePathCheck(to: string): void {
+  const problem = markdown.isMarkdownPath(to)
+    ? sync.syncPathProblem(to)
+    : sync.folderPathProblem(to);
+  if (problem !== null) throw new HttpError(400, 'invalid-path', `to: ${problem}`);
+}
+
+/** A folder move whose contents would get paths no client can hold is refused (400). */
+async function movedSubtreeCheck(ctx: BrainContext, from: string, to: string): Promise<void> {
+  const { table } = await ctx.names();
+  const id = names.isObjectId(from)
+    ? table.resolveAlias(from)
+    : table.lookup(from.replace(/\/+$/, ''));
+  if (id === undefined || table.get(id)?.object !== 'folder') return;
+  const problem = subtreePathProblem(table, id, to.replace(/\/+$/, ''));
+  if (problem !== null) throw new HttpError(400, 'invalid-path', `to: ${problem}`);
+}
+
+/**
+ * The note `ref` names, for routes that read git and the version table
+ * directly (history, versions, restore), with the engine's checks: an
+ * excluded note is refused without being named, a path with no role or
+ * that names nothing is not found. An id stays valid after its note was
+ * deleted (its history is still there).
+ */
+async function noteIdOf(ctx: BrainContext, ref: string): Promise<string> {
+  const { table } = await ctx.names();
+  const classifier = markdown.createRoleClassifier(ctx.config.roles);
+  const excluded = () =>
+    new coreEngine.EngineError('excluded', 'that path is excluded from somememos', null);
+  if (names.isNoteId(ref)) {
+    const id = table.resolveAlias(ref);
+    const entry = table.get(id);
+    if (!entry || entry.object !== 'note') {
+      throw new coreEngine.EngineError('not-found', 'no note with that id', ref);
+    }
+    if (isExcludedObject(classifier, table, id)) throw excluded();
+    return id;
   }
+  const role = classifier.classify(ref)?.role;
+  if (role === 'excluded') throw excluded();
   if (role === undefined) {
     throw new coreEngine.EngineError(
       'not-found',
@@ -682,7 +901,40 @@ function checkRole(ctx: BrainContext, path: string): string {
       null,
     );
   }
-  return path;
+  const id = table.lookupNote(ref);
+  if (id === undefined) throw new coreEngine.EngineError('not-found', `no note at ${ref}`, ref);
+  // A link (a second name) leads to its note: an excluded note stays refused.
+  if (isExcludedRef(classifier, table, id)) throw excluded();
+  return id;
+}
+
+/** The links and folders a request may see: none in excluded territory, and no link into it. */
+async function visibleLinks(
+  ctx: BrainContext,
+  links: readonly coreEngine.LinkObjectView[],
+): Promise<coreEngine.LinkObjectView[]> {
+  const { table } = await ctx.names();
+  const classifier = markdown.createRoleClassifier(ctx.config.roles);
+  return links.filter((l) => !isExcludedRef(classifier, table, l.id));
+}
+
+async function visibleFolders(
+  ctx: BrainContext,
+  folders: readonly coreEngine.FolderView[],
+): Promise<coreEngine.FolderView[]> {
+  const { table } = await ctx.names();
+  const classifier = markdown.createRoleClassifier(ctx.config.roles);
+  return folders
+    .filter((f) => !isExcludedObject(classifier, table, f.id))
+    .map((f) => {
+      // Counts that would reveal what an excluded child folder holds are of visible children only.
+      const children = table.children(f.id).filter((c) => !isExcludedRef(classifier, table, c.id));
+      return {
+        ...f,
+        notes: children.filter((c) => c.object === 'note').length,
+        folders: children.filter((c) => c.object === 'folder').length,
+      };
+    });
 }
 
 /** The app for this process's environment. */

@@ -102,11 +102,35 @@ export const CreateBrainBody = sync.jsonObject(
   v.strictObject({ id: v.optional(v.unknown()), config: v.optional(v.unknown()) }),
 );
 
-/** `PUT …/notes/{path}`. An absent `baseHash` saves whatever is there; null creates. */
+const MUTATION = 'must be a mutation number (an integer >= 0)';
+/** A names revision on the server: a mutation number. */
+export const MutationSchema = v.pipe(
+  v.number(MUTATION),
+  v.safeInteger(MUTATION),
+  v.minValue(0, MUTATION),
+);
+
+// eslint-disable-next-line no-control-regex
+const CONTROL = /[\u0000-\u001f\u007f]/;
+const REF = 'must be a note id or a brain-relative path';
+/**
+ * A note or object as a client names it (`engine.NoteRef`, `engine.ObjectRef`):
+ * an id, or a path (`a/Name.md`, or `a/b` for a folder). The engine checks the
+ * rest.
+ */
+export const RefSchema = v.pipe(
+  v.string(REF),
+  v.minLength(1, REF),
+  v.check((s) => new TextEncoder().encode(s).length <= sync.SYNC_LIMITS.maxPathBytes, REF),
+  v.check((s) => !CONTROL.test(s), REF),
+);
+
+/** `PUT …/notes/{ref}`. An absent `baseHash` saves whatever is there; null creates. `asOf`: the mutation the text was rendered at (default: now). */
 export const SaveNoteBody = sync.jsonObject(
   v.strictObject({
     text: sync.NoteTextSchema,
     baseHash: v.optional(v.nullable(sync.HashSchema)),
+    asOf: v.optional(MutationSchema),
     message: optionalMessage,
   }),
 );
@@ -120,13 +144,31 @@ export const RestoreBody = sync.jsonObject(
   }),
 );
 
-/** `POST …/rename`. */
-export const RenameBody = sync.jsonObject(
+/** `POST …/move`: a note, folder or link (`from`: an id or a path) to the path `to`. */
+export const MoveBody = sync.jsonObject(
   v.strictObject({
-    from: sync.NotePathSchema,
-    to: sync.NotePathSchema,
+    from: RefSchema,
+    to: RefSchema,
+    asOf: v.optional(MutationSchema),
     message: optionalMessage,
   }),
+);
+
+/** `POST …/links`: another name (`path`) for `note`. */
+export const LinkCreateBody = sync.jsonObject(
+  v.strictObject({ note: RefSchema, path: sync.NotePathSchema, message: optionalMessage }),
+);
+/** `POST …/links/retarget`. */
+export const LinkRetargetBody = sync.jsonObject(
+  v.strictObject({ link: RefSchema, note: RefSchema, message: optionalMessage }),
+);
+/** `POST …/links/delete`. */
+export const LinkDeleteBody = sync.jsonObject(
+  v.strictObject({ link: RefSchema, message: optionalMessage }),
+);
+/** `POST …/folders/delete`. */
+export const FolderDeleteBody = sync.jsonObject(
+  v.strictObject({ folder: RefSchema, message: optionalMessage }),
 );
 
 /** `POST …/diary`; the date (default today) is checked by the engine. */
@@ -183,7 +225,7 @@ export const SearchQuery = v.object({
 });
 export const ListQuery = v.object({ mode, limit: integer() });
 export const LogQuery = v.object({
-  path: v.optional(sync.NotePathSchema),
+  note: v.optional(RefSchema),
   op: text,
   q: text,
   since: integer(),
@@ -192,6 +234,13 @@ export const LogQuery = v.object({
   all: flag,
 });
 export const ReadQuery = v.object({ record: flag });
+const nonNegative = v.pipe(
+  integer('an integer >= 0'),
+  v.transform((n) => n ?? 0),
+  v.minValue(0, 'must be an integer >= 0'),
+);
+export const NamesQuery = v.object({ since: nonNegative });
+export const LinksQuery = v.object({ broken: flag });
 export const DeleteQuery = v.object({ message: v.optional(sync.MessageSchema) });
 export const HistoryQuery = v.object({
   limit: v.pipe(

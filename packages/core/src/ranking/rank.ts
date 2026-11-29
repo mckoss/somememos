@@ -10,7 +10,6 @@ import type { Snippet } from '../keyword/snippet.js';
 import type { SearchHit } from '../keyword/search.js';
 import { isScoredRole } from '../markdown/roles.js';
 import type { NoteRole } from '../storage/types.js';
-import { parseSectionId } from '../storage/validate.js';
 import type { ItemScores } from '../timescore/events.js';
 import { EMPTY, scoreAt, type LogScore } from '../timescore/timescore.js';
 import {
@@ -25,6 +24,7 @@ import type { RankMode, RankingParams } from './params.js';
 
 /** What ranking needs to know about a note. `storage.NoteRecord` fits. */
 export interface NoteMeta {
+  /** The note's current path, for display. */
   readonly path: string;
   readonly title: string;
   readonly role: NoteRole;
@@ -34,8 +34,15 @@ export interface NoteMeta {
 export interface RankContext {
   /** Every item's folded scores. Items without events are absent. */
   readonly scores: ScoreMap;
-  /** Notes by path. A scored item that is not here is a dangling key (see `classifyItem`). */
+  /** Notes by id (the scored item). A scored item that is not here is a dangling target or a deleted note (see `classifyItem`). */
   readonly notes: ReadonlyMap<string, NoteMeta>;
+  /**
+   * The items that are dangling targets (unplaced notes that notes link
+   * to): listed, flagged `dangling`. Any other item that is not a note (a
+   * deleted note nothing links to) is left out. Without it, every item that
+   * is not a note counts as dangling.
+   */
+  readonly dangling?: ReadonlySet<string>;
   /** Needed only when spreading is on. */
   readonly links?: LinkGraph;
 }
@@ -74,9 +81,9 @@ export interface RankComponents {
 }
 
 export interface RankedResult {
-  /** The scored item: a note path or a dangling key. */
+  /** The scored item: a note id (a dangling target is a note too). */
   readonly item: string;
-  /** The note path, or null for a dangling item. */
+  /** The note's path, or null for a dangling item (or a note `notes` does not know). */
   readonly path: string | null;
   readonly dangling: boolean;
   /** The note's title, or the dangling key. */
@@ -95,17 +102,19 @@ export interface RankedResult {
  * How an item takes part in activation lists:
  * - `'memo'`: a stored scored note (a memo or a blog post,
  *   `markdown.isScoredRole`): rankable.
- * - `'dangling'`: not a stored note, and not shaped like a note path: a
- *   dangling-link key (keys are lower-cased and never end in `.md`): rankable.
- * - `'excluded'`: a stored note of another role, or a `.md` path that is no
- *   longer stored (a deleted note): not rankable.
+ * - `'dangling'`: not a stored note, and a dangling target (in `dangling`,
+ *   when given; any item that is not a note otherwise): rankable.
+ * - `'excluded'`: a stored note of another role, or an item that is neither
+ *   a note nor a dangling target (a deleted note nothing links to).
  */
 export function classifyItem(
   item: string,
   notes: ReadonlyMap<string, NoteMeta>,
+  dangling?: ReadonlySet<string>,
 ): 'memo' | 'dangling' | 'excluded' {
   const note = notes.get(item);
   if (note) return isScoredRole(note.role) ? 'memo' : 'excluded';
+  if (dangling) return dangling.has(item) ? 'dangling' : 'excluded';
   return /\.md$/i.test(item) ? 'excluded' : 'dangling';
 }
 
@@ -147,6 +156,17 @@ interface Candidate {
 }
 
 /**
+ * The note part of a section id (`<item>#<index>`), or null. Lenient about
+ * the item (any text before the last `#`), so the pure functions rank any
+ * items a caller names; stores use note ids (`storage.sectionId`).
+ */
+function sectionNote(id: string): { note: string } | null {
+  const at = id.lastIndexOf('#');
+  if (at <= 0 || !/^\d+$/.test(id.slice(at + 1))) return null;
+  return { note: id.slice(0, at) };
+}
+
+/**
  * Groups section hits so each note appears once, with its best section
  * (highest score; ties by section id). Hits whose id is not a section id are
  * ignored; notes whose role is not in `p.searchRoles` are dropped. A hit on
@@ -159,18 +179,18 @@ export function groupHitsByNote(
 ): Candidate[] {
   const best = new Map<string, SectionHit>();
   for (const hit of hits) {
-    const parsed = parseSectionId(hit.id);
+    const parsed = sectionNote(hit.id);
     if (!parsed) continue;
-    const prev = best.get(parsed.path);
+    const prev = best.get(parsed.note);
     if (!prev || hit.score > prev.score || (hit.score === prev.score && hit.id < prev.id)) {
-      best.set(parsed.path, hit);
+      best.set(parsed.note, hit);
     }
   }
   const out: Candidate[] = [];
-  for (const [path, hit] of best) {
-    const note = notes.get(path);
+  for (const [id, hit] of best) {
+    const note = notes.get(id);
     if (note && !p.searchRoles.includes(note.role)) continue;
-    out.push({ item: path, hit, note });
+    out.push({ item: id, hit, note });
   }
   return out;
 }
@@ -222,7 +242,7 @@ export function rankKeywordHits(
     signalUsed: number | null,
   ): RankedResult => ({
     item: row.c.item,
-    path: row.c.item,
+    path: row.c.note?.path ?? null,
     dangling: false,
     title: row.c.note?.title ?? row.c.item,
     sectionId: row.c.hit.id,
@@ -307,7 +327,7 @@ export function rankByActivation(
   };
   let rows: Row[] = [];
   for (const item of ctx.scores.keys()) {
-    const kind = classifyItem(item, ctx.notes);
+    const kind = classifyItem(item, ctx.notes, ctx.dangling);
     if (kind === 'excluded') continue;
     const activation = itemActivation(item, ctx.scores, p, graph);
     rows.push({
@@ -347,7 +367,7 @@ export function rankByActivation(
       const note = ctx.notes.get(r.item);
       return {
         item: r.item,
-        path: r.dangling ? null : r.item,
+        path: r.dangling ? null : (note?.path ?? null),
         dangling: r.dangling,
         title: note?.title ?? r.item,
         sectionId: null,

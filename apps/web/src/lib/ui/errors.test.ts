@@ -11,7 +11,7 @@ describe('errorMessage', () => {
 
   it('accepts an error that crossed a worker boundary', () => {
     const json = new engine.EngineError('exists', 'a note exists at x.md', 'x.md').toJSON();
-    expect(errorMessage(json)).toMatch(/already exists/);
+    expect(errorMessage(json)).toMatch(/already has that name/);
   });
 
   it('adds detail for invalid arguments', () => {

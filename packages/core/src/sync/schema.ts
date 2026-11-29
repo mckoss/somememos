@@ -1,8 +1,15 @@
-// The wire shapes of the sync protocol and the change-set route as valibot
-// schemas (PLAN.md section 7): one definition each, from which the types in
-// ./protocol.ts and ./batch.ts are inferred. The server validates every
-// request with them; a copy validates the server's sync response with
-// `SyncResponseSchema` (`Engine.applySync`). Isomorphic.
+// The wire shapes of sync protocol version 2 and the change-set route as
+// valibot schemas (PLAN.md section 7, "Sync protocol, version 2"): one
+// definition each, from which the types in ./protocol.ts and ./batch.ts are
+// inferred. The server validates every request with them; a copy validates
+// the server's sync response with `SyncResponseSchema` (`Engine.applySync`).
+// Isomorphic. Every request carries the `PROTOCOL_HEADER`; a server refuses
+// one without version 2 before it parses the body (`protocolProblem`).
+//
+// Notes travel by id, in stored form (links as `[[id:…]]`), on the sync
+// route; the change-set route (the remote CLI) sends visible text with the
+// names revision it was rendered at (`asOf`). Name records travel as `name`
+// ops in a request and in the response's `names`, never among `events`.
 //
 // Requests are strict: an unknown field is refused, and every limit in
 // `SYNC_LIMITS` is checked here. Responses are lenient (fields a newer server
@@ -17,11 +24,14 @@
 // (validation stops there), as an issue the caller turns into its own error.
 
 import * as v from 'valibot';
+import { idKind, isFolderId, isNoteId, isObjectId } from '../names/ids.js';
+import type { NameRecord } from '../names/records.js';
+import { nameRecordProblem } from '../names/table.js';
 import { CLIENT_ID } from '../storage/config.js';
 import { MAX_ID_LENGTH } from '../storage/validate.js';
 import { EVENT_KINDS } from '../timescore/kinds.js';
 import { MAX_BATCH_OPS } from './batch.js';
-import { SYNC_LIMITS, syncPathProblem } from './protocol.js';
+import { SYNC_LIMITS, folderPathProblem, syncPathProblem } from './protocol.js';
 
 // ---------------------------------------------------------------------------
 // Checks with their own error codes
@@ -40,8 +50,10 @@ export const CHECKS = Object.freeze({
   count: 'a list within its limit',
   /** A message over `SYNC_LIMITS.maxMessageLength`. */
   messageLength: 'a message within the length limit',
-  /** A log entry that is invalid as a whole (a rename to its own item). */
+  /** A log entry or name record that is invalid as a whole (`names.nameRecordProblem`). */
   entry: 'a valid log entry',
+  /** Ops whose `seq` does not strictly increase. */
+  order: 'ops in increasing seq order',
 });
 
 type Problem<T> = (value: T) => string | null;
@@ -107,6 +119,53 @@ export const NotePathSchema = v.pipe(
   readonly [v.UnknownSchema, v.RawCheckAction<unknown>, v.TransformAction<unknown, string>]
 >;
 
+const idSchema = (test: (id: string) => boolean, what: string) =>
+  v.pipe(v.string(`must be ${what}`), v.check(test, `must be ${what}`));
+
+/** A note id (`names.isNoteId`). */
+export const NoteIdSchema = idSchema(isNoteId, 'a note id');
+/** A folder id, `f_root` included (`names.isFolderId`). */
+export const FolderIdSchema = idSchema(isFolderId, 'a folder id');
+/** A note, folder or link id (`names.isObjectId`). */
+export const ObjectIdSchema = idSchema(isObjectId, 'an object id');
+
+/** A path a move goes to: a note or link path (`syncPathProblem`), or a folder path for a folder id (`folderPathProblem`). */
+const movePath = v.pipe(v.string('must be a path'), v.minLength(1, 'must be a path'));
+
+const NAME_OPS = ['create', 'rename', 'move', 'retarget', 'delete', 'merge'] as const;
+const OBJECTS = ['note', 'folder', 'link'] as const;
+
+const nameRecordEntries = {
+  op: v.picklist(NAME_OPS, `must be one of ${NAME_OPS.join(', ')}`),
+  id: ObjectIdSchema,
+  object: v.picklist(OBJECTS, `must be one of ${OBJECTS.join(', ')}`),
+  parent: v.nullable(FolderIdSchema),
+  name: v.nullable(v.string('must be a string or null')),
+  target: v.optional(NoteIdSchema),
+  into: v.optional(ObjectIdSchema),
+};
+const validRecord = <T extends NameRecord>() => check<T>(CHECKS.entry, (r) => nameRecordProblem(r));
+const strictRecord = v.strictObject(nameRecordEntries);
+const looseRecord = v.object(nameRecordEntries);
+
+/**
+ * A name record (`names.NameRecord`) as a client sends it: never a `merge`,
+ * which only the server makes.
+ */
+export const SyncNameRecordSchema = jsonObject(
+  v.pipe(
+    strictRecord,
+    validRecord<v.InferOutput<typeof strictRecord>>(),
+    check<v.InferOutput<typeof strictRecord>>(CHECKS.entry, (r) =>
+      r.op === 'merge' ? 'only the server merges' : null,
+    ),
+  ),
+);
+/** A name record as the server sends it (any op). */
+export const NameRecordSchema = jsonObject(
+  v.pipe(looseRecord, validRecord<v.InferOutput<typeof looseRecord>>()),
+);
+
 /** A note's text, at most `SYNC_LIMITS.maxNoteBytes` as UTF-8 (`CHECKS.noteSize`). */
 export const NoteTextSchema = v.pipe(
   v.string('must be a string'),
@@ -168,48 +227,15 @@ const unixTime = v.pipe(v.number(UNIX_TIME), v.safeInteger(UNIX_TIME));
 
 const eventEntries = {
   id: entryId,
-  kind: v.picklist(EVENT_KINDS, `must be one of ${EVENT_KINDS.join(', ')} or rename`),
-  item: nonEmpty,
+  kind: v.picklist(EVENT_KINDS, `must be one of ${EVENT_KINDS.join(', ')}`),
+  item: NoteIdSchema,
   time: unixTime,
   client: nonEmpty,
 };
-const renameEntries = {
-  id: entryId,
-  kind: v.literal('rename'),
-  item: nonEmpty,
-  /** The new item. */
-  to: nonEmpty,
-  time: unixTime,
-  client: nonEmpty,
-};
-/** A rename record must change its item (`CHECKS.entry`). */
-const renameChanges = <T extends { readonly item: string; readonly to: string }>() =>
-  check<T>(CHECKS.entry, (e) => (e.to === e.item ? 'a rename must change the item' : null));
-const KIND = `must be one of ${EVENT_KINDS.join(', ')} or rename`;
-const strictRename = v.strictObject(renameEntries);
-const looseRename = v.object(renameEntries);
 
-/** An event or rename record as sync sends it (`storage.LogInput` without `seq`). */
-export const SyncEventSchema = jsonObject(
-  v.variant(
-    'kind',
-    [
-      v.strictObject(eventEntries),
-      v.pipe(strictRename, renameChanges<v.InferOutput<typeof strictRename>>()),
-    ],
-    KIND,
-  ),
-);
-const responseEvent = jsonObject(
-  v.variant(
-    'kind',
-    [
-      v.object(eventEntries),
-      v.pipe(looseRename, renameChanges<v.InferOutput<typeof looseRename>>()),
-    ],
-    KIND,
-  ),
-);
+/** An event as sync sends it (`storage.EventInput`). Name entries never travel here. */
+export const SyncEventSchema = jsonObject(v.strictObject(eventEntries));
+const responseEvent = jsonObject(v.object(eventEntries));
 
 const changeEntries = <M extends v.GenericSchema<unknown, string>>(message: M) => ({
   id: entryId,
@@ -217,7 +243,8 @@ const changeEntries = <M extends v.GenericSchema<unknown, string>>(message: M) =
   client: nonEmpty,
   message: v.nullish(message, null),
   op: v.nullish(nonEmpty, null),
-  paths: v.optional(list(nonEmpty), []),
+  notes: v.optional(list(NoteIdSchema), []),
+  conflictOf: v.nullish(NoteIdSchema, null),
 });
 
 /** A change record as sync sends it (`storage.ChangeInput`); a request's messages are limited. */
@@ -227,75 +254,108 @@ const responseChange = jsonObject(v.object(changeEntries(v.string('must be a str
 // ---------------------------------------------------------------------------
 // The sync request
 
-const EDIT_ID = `must be a string of 1 to ${SYNC_LIMITS.maxEditIdLength} characters`;
-const editId = v.pipe(
-  v.string(EDIT_ID),
-  v.minLength(1, EDIT_ID),
-  v.maxLength(SYNC_LIMITS.maxEditIdLength, EDIT_ID),
-);
+const positive = (what = 'an integer >= 1') =>
+  v.pipe(
+    v.number(`must be ${what}`),
+    v.safeInteger(`must be ${what}`),
+    v.minValue(1, `must be ${what}`),
+  );
 
 /**
- * One note change pushed by an offline copy. Applied by the server only when
- * `baseHash` is the note's current hash there (`null`: the note must not
- * exist; a create). For `rename`, `baseHash` is the hash of `path`, and `to`
- * must not exist.
+ * One op of a copy's local queue (PLAN.md section 7, version 2), applied by
+ * the server in `seq` order inside one transaction, on top of the names as
+ * of the request's `since`:
+ *
+ * - `name`: a name entry (`storage.NameInput` with its record id, time and
+ *   the request's client): create, rename, move, retarget or delete of a
+ *   note, folder or link. The server checks it against its table (the
+ *   conflict table in PLAN.md section 4) and may apply another record in its
+ *   place (a clashing new note becomes `name.conflict-<client>-<date>`); the
+ *   record it applied comes back in `names`.
+ * - `write`: a note's stored form, applied only when `baseHash` is the note's
+ *   current hash on the server (`null`: the note has no text there yet).
+ * - `delete`: removes a note's text, under the same base check. Deleting a
+ *   note is a `delete` op followed by the `name` op with its delete record; a
+ *   rejected one rejects the other (`depends-on-rejected`).
+ *
+ * An op on an object that an earlier rejected op of the request made is
+ * rejected with `depends-on-rejected`.
  */
-const syncEditShape = v.variant(
+const syncOpShape = v.variant(
   'op',
   [
     v.strictObject({
-      /** Unique within the request; results are matched by it. */
-      id: editId,
+      /** The op's place in the copy's queue: positive, strictly increasing within a request. Results are matched by it. */
+      seq: positive(),
+      op: v.literal('name'),
+      /** The name entry's record id (`storage.NameInput.id`): retries are deduplicated by it. */
+      id: entryId,
+      /** When the copy recorded it, Unix seconds. */
+      time: unixTime,
+      record: SyncNameRecordSchema,
+    }),
+    v.strictObject({
+      seq: positive(),
       op: v.literal('write'),
-      path: NotePathSchema,
-      /** The hash the edit was made against; null means "create". */
+      id: NoteIdSchema,
+      /** The hash the edit was made against; null means "no text yet". */
       baseHash: v.nullable(HashSchema),
-      /** The note's new text. */
+      /** The note's new stored form. */
       text: NoteTextSchema,
     }),
     v.strictObject({
-      id: editId,
+      seq: positive(),
       op: v.literal('delete'),
-      path: NotePathSchema,
+      id: NoteIdSchema,
       baseHash: HashSchema,
     }),
-    v.pipe(
-      v.strictObject({
-        id: editId,
-        op: v.literal('rename'),
-        path: NotePathSchema,
-        /** The new path. */
-        to: NotePathSchema,
-        baseHash: HashSchema,
-      }),
-      v.check((e) => e.to !== e.path, 'a rename must change the path'),
-    ),
   ],
-  'must be "write", "delete" or "rename"',
+  'must be "name", "write" or "delete"',
 );
-export const SyncEditSchema = jsonObject(syncEditShape);
+export const SyncOpSchema = jsonObject(syncOpShape);
 
-/** `POST /api/brains/{brain}/sync`. */
+const increasingSeq = <T extends { readonly seq: number }>() =>
+  check<readonly T[]>(CHECKS.order, (ops) => {
+    for (let i = 1; i < ops.length; i++) {
+      if ((ops[i] as T).seq <= (ops[i - 1] as T).seq) {
+        return `op ${i + 1}: seq must be greater than the op before it`;
+      }
+    }
+    return null;
+  });
+
+/** `POST /api/brains/{brain}/sync`, protocol version 2. */
 const syncRequestShape = v.strictObject({
-  /** The last server mutation number this copy has applied (0 for none). */
+  /** The copy's base: the last server mutation number it has applied (0 for none). */
   since: nonNegative(),
-  /** The id of the client sending this (`BrainConfig.clientId`): the author of edits no change record names. */
+  /** The id of the client sending this (`BrainConfig.clientId`): the client of every `name` op. */
   client: v.optional(ClientIdSchema),
   /**
    * The shared-config revision this copy has (./config.ts). When given and
    * not the server's, the server applies nothing and answers 409
-   * `config-changed` with its config and revision, so no copy pushes or
-   * applies notes under roles the brain no longer has. Older copies leave it
-   * out and sync as before.
+   * `config-changed` with its config and revision.
    */
   configRevision: v.optional(nonNegative()),
-  /** Log entries this copy logged (or received from elsewhere and has not pushed). */
+  /**
+   * A config change that travels with the ops, applied in the same
+   * transaction (a folder rename that rewrote a role pattern; PLAN.md section
+   * 7). Checked by `parseBrainConfig` on the server. Requires `configRevision`.
+   */
+  config: v.optional(v.nonNullish(v.unknown(), 'must be a config')),
+  /** The local queue, in seq order. */
+  ops: v.optional(
+    v.pipe(
+      limitedList(SyncOpSchema, SYNC_LIMITS.maxOps, 'ops per request'),
+      increasingSeq<v.InferOutput<typeof SyncOpSchema>>(),
+    ),
+    [],
+  ),
+  /** Events this copy logged (or received from elsewhere and has not pushed). */
   events: v.optional(limitedList(SyncEventSchema, SYNC_LIMITS.maxEvents, 'events per request'), []),
   changes: v.optional(
     limitedList(SyncChangeSchema, SYNC_LIMITS.maxChanges, 'changes per request'),
     [],
   ),
-  edits: v.optional(limitedList(SyncEditSchema, SYNC_LIMITS.maxEdits, 'edits per request'), []),
 });
 export const SyncRequestSchema = jsonObject(syncRequestShape);
 
@@ -305,43 +365,72 @@ export const SyncRequestSchema = jsonObject(syncRequestShape);
 const nullableHash = v.optional(v.nullable(HashSchema));
 
 /**
- * - `applied`: stored; `hash` is the note's new hash (absent for a delete).
- * - `duplicate`: the server already holds exactly this result (a retried
- *   request, or the same change made twice); `hash` as for applied.
- * - `conflict`: the note changed on the server since `baseHash`; nothing was
- *   stored. `currentHash`/`currentText` are the server's version of `path`
- *   (null when it has none).
- * - `refused`: the edit is not allowed (`code`, e.g. `source-immutable`);
- *   nothing was stored; current version as for a conflict.
+ * One result per op, matched by `seq`:
+ *
+ * - `applied`: done, with `mutation`, the number it took. For a `write`,
+ *   `hash` is the note's new hash. For a `name` op the record applied is in
+ *   the response's `names`; `name` is set when the server gave the object
+ *   another name than the one asked for (a new note clashing in its folder).
+ * - `duplicate`: the server already holds exactly this (a retried request);
+ *   `hash` as for applied.
+ * - `conflict` (`write`, `delete`): the note changed on the server since
+ *   `baseHash`; nothing was stored. `currentHash`/`currentText` are the
+ *   server's stored form (null when it has none). The copy keeps its version
+ *   as a conflict copy, a new note beside the original.
+ * - `rejected`: not allowed (`reason`); nothing was stored. For
+ *   `name-taken`, `name` is the object's name on the server, which the copy
+ *   takes. `currentHash`/`currentText` as for a conflict, for a `write`.
+ *
+ * `mergedInto` is set when the server merged the op's object into another
+ * one of the same name (two folders made on two replicas, or two dangling
+ * targets): the op's id is now an alias of `mergedInto`.
  */
-const syncEditResultShape = v.object({
-  id: v.string('must be a string'),
-  status: v.picklist(['applied', 'duplicate', 'conflict', 'refused']),
+const syncOpResultShape = v.object({
+  seq: v.number('must be a number'),
+  status: v.picklist(['applied', 'duplicate', 'conflict', 'rejected']),
+  /** `rejected` only. A newer server may send a reason this copy does not know. */
+  reason: v.optional(v.string('must be a string')),
+  mutation: v.optional(nonNegative()),
+  name: v.optional(v.string('must be a string')),
+  mergedInto: v.optional(ObjectIdSchema),
   hash: nullableHash,
   currentHash: nullableHash,
   currentText: v.optional(v.nullable(v.string('must be a string'))),
-  /** `refused` only. */
-  code: v.optional(v.string('must be a string')),
 });
-export const SyncEditResultSchema = jsonObject(syncEditResultShape);
+export const SyncOpResultSchema = jsonObject(syncOpResultShape);
 
 /**
- * A note's state after the response's window. A rename shows as
- * `{ path: from, renamedTo }` plus the new path's full entry; a receiver may
- * treat `renamedTo` exactly like `deleted`. A copy skips a note whose path
- * it cannot sync or has no role for, so a path need only be a string here.
+ * A name entry the server accepted: `storage.NameInput` with its mutation
+ * number. Every one after `since`, in mutation order, from any client (the
+ * copy's own included, so it can settle them), excluded objects left out.
+ */
+const syncNameShape = v.object({
+  mutation: positive(),
+  /** The record id. */
+  id: v.string('must be a string'),
+  time: unixTime,
+  client: v.string('must be a string'),
+  record: NameRecordSchema,
+});
+export const SyncNameSchema = jsonObject(syncNameShape);
+
+/**
+ * A note's text after the response's window, by id, in stored form: the
+ * current text, or `deleted` when it has none any more. Names come
+ * separately, in `names`.
  */
 const syncNoteShape = v.union(
   [
-    v.object({ path: v.string(), hash: HashSchema, text: v.string() }),
-    v.object({ path: v.string(), deleted: v.literal(true) }),
-    v.object({ path: v.string(), renamedTo: v.string() }),
+    v.object({ id: NoteIdSchema, hash: HashSchema, text: v.string() }),
+    v.object({ id: NoteIdSchema, deleted: v.literal(true) }),
   ],
-  'must be a note with a path and a hash and text, deleted: true or renamedTo',
+  'must be a note with an id and a hash and text, or deleted: true',
 );
 export const SyncNoteSchema = jsonObject(syncNoteShape);
 
 const syncResponseShape = v.object({
+  /** The protocol version the server speaks (`SYNC_PROTOCOL_VERSION`). */
+  protocol: v.optional(nonNegative()),
   /**
    * The server's mutation number this response brings the copy up to: store
    * it as the next `since`. Less than the server's counter while `more`.
@@ -349,44 +438,76 @@ const syncResponseShape = v.object({
   mutation: nonNegative(),
   /** True when more changes remain after `mutation`: repeat the request with it. */
   more: v.optional(v.boolean('must be true or false'), false),
-  /** One per pushed edit, in request order. */
-  results: v.optional(list(SyncEditResultSchema), []),
-  /** Notes changed, deleted or renamed after `since` (through `mutation`), in mutation order. */
+  /** One per op, in request order. */
+  results: v.optional(list(SyncOpResultSchema), []),
+  /** Name entries after `since` (through `mutation`), in mutation order. Apply them before `notes`. */
+  names: v.optional(list(SyncNameSchema), []),
+  /** Notes whose text changed after `since` (through `mutation`), in mutation order. */
   notes: v.optional(list(SyncNoteSchema), []),
-  /** Log entries and change records after `since` (through `mutation`), from any client. */
+  /** Events and change records after `since` (through `mutation`), from any client. */
   events: v.optional(list(responseEvent), []),
   changes: v.optional(list(responseChange), []),
 });
 export const SyncResponseSchema = jsonObject(syncResponseShape);
 
+/** `GET /api/brains/{brain}/names?since=`: the remote CLI's copy of the name table. */
+const namesResponseShape = v.object({
+  protocol: v.optional(nonNegative()),
+  /** The server's mutation number the list runs to: the names revision of the whole table. */
+  mutation: nonNegative(),
+  /** Name entries with `since < mutation <= mutation`, in mutation order; excluded objects left out. */
+  names: v.optional(list(SyncNameSchema), []),
+});
+export const NamesResponseSchema = jsonObject(namesResponseShape);
+
 // ---------------------------------------------------------------------------
 // The change-set route and the shared config
 
-/** One op of a change set (`POST /api/brains/{brain}/changes`). */
+/**
+ * One op of a change set (`POST /api/brains/{brain}/changes`), the remote
+ * CLI's commit. Text is **visible** text, read back by the server against the
+ * names as of the request's `asOf`.
+ *
+ * - `write` an existing note by `id`, or a new note at `path` (a path that
+ *   names an existing note at `asOf` writes that note). Exactly one of the
+ *   two. `baseHash` is the stored-form hash the edit was made against (null:
+ *   a new note).
+ * - `delete` a note by id.
+ * - `move` a note, folder or link (`id`) to `to`: a note or link path
+ *   (`a/b/Name.md`), or a folder path (`a/b`) for a folder. Renames are moves.
+ */
+const moveOp = v.strictObject({ op: v.literal('move'), id: ObjectIdSchema, to: movePath });
 const batchOpShape = v.variant(
   'op',
   [
-    v.strictObject({
-      op: v.literal('write'),
-      path: NotePathSchema,
-      text: NoteTextSchema,
-      /** The hash the edit was made against; null: a new note (none may exist). */
-      baseHash: v.nullable(HashSchema),
-    }),
-    v.strictObject({ op: v.literal('delete'), path: NotePathSchema, baseHash: HashSchema }),
-    v.strictObject({
-      op: v.literal('rename'),
-      path: NotePathSchema,
-      to: NotePathSchema,
-      /** The hash of `path`; `to` must not exist. */
-      baseHash: HashSchema,
-    }),
+    v.pipe(
+      v.strictObject({
+        op: v.literal('write'),
+        id: v.optional(NoteIdSchema),
+        path: v.optional(NotePathSchema),
+        text: NoteTextSchema,
+        baseHash: v.nullable(HashSchema),
+      }),
+      v.check(
+        (o) => (o.id === undefined) !== (o.path === undefined),
+        'a write names a note by id or by path, not both',
+      ),
+    ),
+    v.strictObject({ op: v.literal('delete'), id: NoteIdSchema, baseHash: HashSchema }),
+    v.pipe(
+      moveOp,
+      check<v.InferOutput<typeof moveOp>>(CHECKS.notePath, (o) =>
+        idKind(o.id) === 'folder' ? folderPathProblem(o.to) : syncPathProblem(o.to),
+      ),
+    ),
   ],
-  'must be "write", "delete" or "rename"',
+  'must be "write", "delete" or "move"',
 );
 export const BatchOpSchema = jsonObject(batchOpShape);
 
 const batchRequestShape = v.strictObject({
+  /** The names revision (the server's mutation number) the visible text was rendered at. */
+  asOf: nonNegative(),
   /** The change record's message (the reason); optional. */
   message: v.nullish(MessageSchema),
   ops: limitedList(BatchOpSchema, MAX_BATCH_OPS, 'ops per change set', 1),
@@ -410,7 +531,7 @@ export const ConfigPutRequestSchema = jsonObject(configPutRequestShape);
 export type Issue = v.BaseIssue<unknown>;
 
 const NAMED_LISTS: Readonly<Record<string, string>> = {
-  edits: 'edit',
+  names: 'name',
   events: 'event',
   changes: 'change',
   ops: 'op',

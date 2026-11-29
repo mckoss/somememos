@@ -21,16 +21,24 @@
     isBlogPath,
     titleFromPath,
   } from '#lib/ui/paths.ts';
-  import { clearDraft, loadDraft, saveDraft, writeStorage } from '#lib/ui/storage.ts';
+  import { clearDraft, draftKey, loadDraft, saveDraft, writeStorage } from '#lib/ui/storage.ts';
 
   const path = $derived(page.params.path ?? '');
 
-  /** What is loaded: the stored text the edit is based on, and its hash. */
+  /**
+   * What is loaded: the note's id (null for a new note), its path, the
+   * visible text the edit is based on and the hash of its stored form, and
+   * the names revision that text was rendered at. Saving reads the editor's
+   * text back against the names as of that revision, so a note renamed
+   * elsewhere while this was open (a sync) can't change what a link means.
+   */
   let base = $state<{
+    id: string | null;
     path: string;
     text: string;
     hash: string | null;
     role: string | null;
+    namesRevision: number | null;
   } | null>(null);
   let loadError = $state<string | null>(null);
   /** The text in the editor, exactly. */
@@ -59,11 +67,11 @@
   $effect(() => {
     const b = base;
     void syncState.revision;
-    if (!b || b.hash === null || !isBlog) return;
-    const { path: p, hash } = b;
+    if (!b || b.hash === null || b.id === null || !isBlog) return;
+    const { id, hash } = b;
     void (async () => {
       try {
-        savedSynced = await (await host()).sync.noteState(p, hash);
+        savedSynced = await (await host()).sync.noteState(id, hash);
       } catch {
         savedSynced = 'off';
       }
@@ -90,7 +98,7 @@
   let request = 0;
   $effect(() => {
     const p = path;
-    const id = ++request;
+    const req = ++request;
     untrack(() => {
       base = null;
       loadError = null;
@@ -99,28 +107,47 @@
     });
     void (async () => {
       const h = await host();
-      let stored: { text: string; hash: string | null; role: string | null };
+      let stored: {
+        id: string | null;
+        path: string;
+        text: string;
+        hash: string | null;
+        role: string | null;
+        namesRevision: number | null;
+      };
       try {
+        // A path through another name (a link) opens the note it names.
         const view = await h.engine.readNote(p, { record: false });
-        stored = { text: view.text, hash: view.hash, role: view.role };
+        stored = {
+          id: view.id,
+          path: view.notePath,
+          text: view.text,
+          hash: view.hash,
+          role: view.role,
+          namesRevision: view.namesRevision,
+        };
       } catch (e) {
         if (errorCode(e) !== 'not-found') {
-          if (id === request) loadError = errorMessage(e);
+          if (req === request) loadError = errorMessage(e);
           return;
         }
         const title = page.url.searchParams.get('title') ?? titleFromPath(p);
-        stored = { text: '', hash: null, role: null };
+        stored = { id: null, path: p, text: '', hash: null, role: null, namesRevision: null };
         template = initialNoteText(title);
       }
-      if (id !== request) return;
-      const draft = loadDraft(p);
+      if (req !== request) return;
+      // A draft is kept under the note's id (it survives a rename), or its
+      // path while the note is new.
+      const draft = loadDraft(draftKey(stored.id, stored.path)) ?? loadDraft(draftKey(null, p));
       if (stored.hash !== null) template = '';
       let initial = stored.hash === null ? template : stored.text;
       let hash = stored.hash;
       let baseText = stored.text;
+      let namesRevision = stored.namesRevision;
       if (draft && draft.text !== stored.text && draft.text !== template) {
-        // Unsaved changes from before a reload. They keep the hash they were
-        // based on, so a save conflicts if the note changed in the meantime.
+        // Unsaved changes from before a reload. They keep the hash and the
+        // names revision they were based on, so a save conflicts if the note
+        // changed in the meantime, and their links mean what they meant.
         initial = draft.text;
         message = draft.message;
         restoredAt = draft.savedAt;
@@ -128,10 +155,11 @@
           hash = draft.baseHash;
           baseText = stored.text;
         }
+        if (draft.namesRevision !== null) namesRevision = draft.namesRevision;
       } else {
         message = '';
       }
-      base = { path: p, text: baseText, hash, role: stored.role };
+      base = { ...stored, text: baseText, hash, namesRevision };
       text = initial;
       startText = initial;
       editorKey += 1;
@@ -145,10 +173,17 @@
     const m = message;
     const unsaved = dirty;
     if (!b) return;
+    const key = draftKey(b.id, b.path);
     const timer = setTimeout(() => {
       if (unsaved)
-        saveDraft(b.path, { text: t, baseHash: b.hash, message: m, savedAt: Date.now() });
-      else clearDraft(b.path);
+        saveDraft(key, {
+          text: t,
+          baseHash: b.hash,
+          namesRevision: b.namesRevision,
+          message: m,
+          savedAt: Date.now(),
+        });
+      else clearDraft(key);
     }, 300);
     return () => clearTimeout(timer);
   });
@@ -173,9 +208,14 @@
 
   // Saving -------------------------------------------------------------------
 
-  let conflict = $state<{ currentText: string | null; currentHash: string | null } | null>(null);
+  let conflict = $state<{
+    currentText: string | null;
+    currentHash: string | null;
+    namesRevision: number;
+  } | null>(null);
   let conflictOpen = $state(false);
 
+  /** Saves `t` as the note `b` names; the text read back is what is shown afterwards. */
   async function save(): Promise<void> {
     if (!base || saving) return;
     saving = true;
@@ -184,25 +224,52 @@
     const t = text;
     try {
       const h = await host();
-      const r = await h.engine.saveNote(b.path, t, {
+      const r = await h.engine.saveNote(b.id ?? b.path, t, {
         baseHash: b.hash,
         message: message.trim() || null,
+        ...(b.namesRevision !== null ? { asOf: b.namesRevision } : {}),
       });
       if (r.status === 'conflict') {
-        conflict = { currentText: r.currentText, currentHash: r.currentHash };
+        conflict = {
+          currentText: r.currentText,
+          currentHash: r.currentHash,
+          namesRevision: r.namesRevision,
+        };
         conflictOpen = true;
         return;
       }
+      // The saved text as it reads now: links typed in another spelling
+      // (`[[topic]]` for the note `Topic`) come back as the note's name.
+      const view = await h.engine.readNote(r.id, { record: false });
+      clearDraft(draftKey(b.id, b.path));
+      clearDraft(draftKey(null, b.path));
+      base = {
+        id: view.id,
+        path: view.notePath,
+        text: view.text,
+        hash: view.hash,
+        role: view.role,
+        namesRevision: view.namesRevision,
+      };
+      const respelled = view.text !== t;
+      if (respelled) {
+        // Only the links that read differently change, outside the undo
+        // history, so the cursor stays where it was.
+        editor?.respell(t, view.text);
+        if (editor?.getText() === view.text) text = view.text;
+      }
       if (r.status === 'unchanged') {
-        base = { ...b, text: t, hash: r.hash };
         status = { kind: 'info', text: 'Nothing to save: the note already says this.' };
       } else {
-        base = { ...b, text: t, hash: r.hash, role: b.role ?? (await roleOf(b.path)) };
-        status = { kind: 'info', text: r.created ? 'Created.' : 'Saved.' };
+        status = {
+          kind: 'info',
+          text:
+            (r.created ? 'Created.' : 'Saved.') +
+            (respelled ? ' Links now show the current names of the notes they point to.' : ''),
+        };
         message = '';
         await changed();
       }
-      clearDraft(b.path);
       restoredAt = null;
     } catch (e) {
       status = { kind: 'error', text: errorMessage(e) };
@@ -211,16 +278,9 @@
     }
   }
 
-  async function roleOf(p: string): Promise<string | null> {
-    try {
-      return (await (await host()).engine.readNote(p, { record: false })).role;
-    } catch {
-      return null;
-    }
-  }
-
   async function keepMine(close: () => void): Promise<void> {
     if (!base || !conflict) return;
+    // The typed text still reads back at the names it was written against.
     base = { ...base, hash: conflict.currentHash, text: conflict.currentText ?? '' };
     close();
     await save();
@@ -231,11 +291,16 @@
     // Set the typed text aside first; it can also be brought back with Undo.
     writeStorage(
       'local',
-      `somememos:aside:${base.path}`,
+      `somememos:aside:${base.id ?? base.path}`,
       JSON.stringify({ text, savedAt: Date.now() }),
     );
     const stored = conflict.currentText ?? '';
-    base = { ...base, hash: conflict.currentHash, text: stored };
+    base = {
+      ...base,
+      hash: conflict.currentHash,
+      text: stored,
+      namesRevision: conflict.namesRevision,
+    };
     editor?.setText(stored);
     text = stored;
     close();
@@ -255,10 +320,11 @@
       const r = await h.engine.saveNote(target, text, {
         baseHash: null,
         message: message.trim() || 'Copy set aside after a conflict',
+        ...(base.namesRevision !== null ? { asOf: base.namesRevision } : {}),
       });
       if (r.status === 'conflict') throw new Error('a note with that name already exists');
       await changed();
-      asideLink = target;
+      asideLink = r.path;
       takeStored(close);
       status = { kind: 'info', text: 'Your version was saved as a separate note.' };
     } catch (e) {
@@ -278,7 +344,8 @@
 
   function discardDraft(): void {
     if (!base) return;
-    clearDraft(base.path);
+    clearDraft(draftKey(base.id, base.path));
+    clearDraft(draftKey(null, base.path));
     const original = base.hash === null ? template : base.text;
     editor?.setText(original);
     text = original;
@@ -446,6 +513,7 @@
             bind:this={editor}
             text={startText}
             titles={() => brain.titles}
+            others={() => brain.others}
             onchange={(t) => (text = t)}
             onsave={save}
           />

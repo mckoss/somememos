@@ -8,7 +8,12 @@ const MESSAGES: Record<engine.EngineErrorCode, string> = {
   excluded: 'That folder is private: it is excluded from somememos, so its notes are never shown.',
   'not-found':
     'There’s no note there. It may have been renamed or deleted, or its folder has no role.',
-  exists: 'A note with that name already exists. Choose another name.',
+  exists:
+    'Something in that folder already has that name (names are compared ignoring capitals). Choose another name.',
+  cycle: 'A folder can’t be moved inside itself. Choose a folder outside it.',
+  'not-empty': 'That folder still holds notes. Move or delete them first.',
+  'unknown-file':
+    'A file there isn’t known to somememos yet. Commit it as a new note, or move it, first.',
   'source-immutable':
     'This note is a source. Sources can’t be changed once they exist; make a memo that quotes it instead.',
   'no-dated-pattern':

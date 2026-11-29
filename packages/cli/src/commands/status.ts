@@ -1,12 +1,13 @@
 // `somememos status`: what the brain holds, what is uncommitted, and the config in effect.
 
-import type { storage } from '@somememos/core';
+import type { engine, storage, timescore } from '@somememos/core';
 import {
   GLOBAL_OPTIONS_HELP,
   brainOptions,
   emit,
   parseCommandArgs,
   plural,
+  unmatchedLines,
   withSession,
 } from '../brain/index.js';
 import type { Brain, RemoteSession, Session } from '../brain/index.js';
@@ -14,16 +15,22 @@ import { EXIT_OK } from '../context.js';
 import type { Context } from '../context.js';
 import { readCloneRemote } from '../remote/config.js';
 import type { FileState } from '../remote/workfolder.js';
+import { syncNames } from '../remote/flow.js';
 import { formatLocalTime } from './log.js';
 import type { IndexSummary } from '../indexer/index.js';
 import type { Command } from './types.js';
 
 const usage = `Usage: somememos status
 
-Show the brain's state: notes by role, sections, events by kind, change
-records, dangling links, notes changed but not yet committed, how far the
-event log is folded into scores, and the config in effect (weights,
+Show the brain's state: notes by role, sections, events by kind, name and
+change records, dangling links, notes changed but not yet committed, how far
+the event log is folded into scores, and the config in effect (weights,
 half-lives, roles). Runs the index pass first, so the counts are current.
+
+It also lists files that do not match their notes: a note whose file is
+missing (renamed or deleted with another tool) and new files, with the
+command that settles each (somememos mv, rm or commit; nothing is guessed),
+and links (other names for a note) whose note was deleted.
 
 ${GLOBAL_OPTIONS_HELP}
 
@@ -35,9 +42,10 @@ clone it adds what the next 'somememos sync' would push.
 
 Output: a few labelled lines. With --json: {root, clientId, notes: {total,
 memo, dated, source, blog}, sections, dangling, events: {read, edit, mention,
-rename}, changes, uncommitted, fold: {cursor, lastSeq}, firstIndexedAt,
-config: {weights, alpha, halfLives, burstWindow, roles, analyzer, changeOps},
-index}.
+name}, changes, uncommitted: [{id, path}], unknown, missing: [{id, path}],
+brokenLinks: [{id, path, target}], names: {revision, working, pending},
+fold: {cursor, lastSeq}, firstIndexedAt, config: {weights, alpha, halfLives,
+burstWindow, roles, analyzer, changeOps}, index}.
 Remote mode replaces root with {mode, server, brainId, workFolder} and adds
 workingFolder: {edited, new, behind, missing}; a clone adds sync.
 
@@ -52,9 +60,20 @@ export interface StatusRecord {
   notes: { total: number } & Record<storage.NoteRole, number>;
   sections: number;
   dangling: number;
+  /** Log entries by kind, name records included. */
   events: Record<storage.LogKind, number>;
+  /** Activity events only (reads, edits, mentions) and their total: what "no activity" means. */
+  activity: Record<timescore.EventKind, number> & { total: number };
   changes: number;
-  uncommitted: string[];
+  /** Notes changed and not committed, with their paths. */
+  uncommitted: engine.NoteName[];
+  /** Files no note names (picked up as new notes unless a note is missing at the same time). */
+  unknown: readonly string[];
+  /** Notes whose file is missing: renamed or deleted with another tool. */
+  missing: readonly { readonly id: string; readonly path: string }[];
+  /** Links (other names for notes) whose note is gone. */
+  brokenLinks: { id: string; path: string; target: string }[];
+  names: { revision: number; working: number | null; pending: number };
   fold: { cursor: number; lastSeq: number };
   firstIndexedAt: number | null;
   config: {
@@ -79,12 +98,12 @@ function duration(seconds: number): string {
   return `${seconds}s`;
 }
 
-function formatStatus(r: StatusRecord): string[] {
+function formatStatus(r: StatusRecord, show: (path: string) => string = (p) => p): string[] {
   const roles = Object.entries(r.config.roles);
   const lines = [
     `brain: ${r.root}`,
     `notes: ${r.notes.total} (memo ${r.notes.memo}, dated ${r.notes.dated}, source ${r.notes.source}, blog ${r.notes.blog}); ${plural(r.sections, 'section')}; ${plural(r.dangling, 'dangling link target')}`,
-    `events: ${r.events.edit} edit, ${r.events.mention} mention, ${r.events.read} read, ${r.events.rename} rename; ${plural(r.changes, 'change record')}`,
+    `events: ${r.activity.edit} edit, ${r.activity.mention} mention, ${r.activity.read} read; ${plural(r.events.name, 'name record')}; ${plural(r.changes, 'change record')}`,
     `folded: through ${r.fold.cursor} of ${r.fold.lastSeq}`,
   ];
   if (r.uncommitted.length === 0) lines.push('uncommitted: none');
@@ -92,7 +111,18 @@ function formatStatus(r: StatusRecord): string[] {
     lines.push(
       `uncommitted: ${plural(r.uncommitted.length, 'changed note')} (somememos commit -m "<why>")`,
     );
-    for (const p of r.uncommitted) lines.push(`  ${p}`);
+    for (const n of r.uncommitted) lines.push(`  ${n.path === null ? n.id : show(n.path)}`);
+  }
+  if (r.missing.length > 0) lines.push(...unmatchedLines(r.missing, r.unknown, show));
+  else if (r.unknown.length > 0) {
+    lines.push(`new files: ${plural(r.unknown.length, 'file')} not yet notes`);
+    for (const p of r.unknown) lines.push(`  ${show(p)}`);
+  }
+  if (r.brokenLinks.length > 0) {
+    lines.push(
+      `broken links: ${plural(r.brokenLinks.length, 'link')} whose note is gone (somememos ln --retarget <link> <note>, or somememos rm <link>)`,
+    );
+    for (const l of r.brokenLinks) lines.push(`  ${show(l.path)}`);
   }
   const weights = Object.entries(r.config.weights)
     .map(([k, w]) => `${k} ${w}`)
@@ -123,39 +153,48 @@ export const statusCommand: Command = {
       ctx.stdout(usage);
       return EXIT_OK;
     }
-    return withSession(ctx, brainOptions(globals, { remind: false }), async (session) => {
-      if (session.remote) return statusRemote(ctx, session.remote, session, globals.json);
-      const brain = session.local as Brain;
-      const status = await brain.engine.status();
-      const record: StatusRecord = {
-        root: brain.root,
-        ...status,
-        notes: { ...status.notes },
-        events: { ...status.events },
-        fold: { ...status.fold },
-        config: { ...status.config },
-        index: brain.index,
-      };
-      const remote = readCloneRemote(brain.root);
-      if (remote) {
-        const sync = await brain.engine.syncStatus();
-        const full: StatusRecord & { sync: object } = {
-          ...record,
-          sync: { server: remote.server, brainId: remote.brainId, ...sync },
+    return withSession(
+      ctx,
+      brainOptions(globals, { remind: false, reportUnmatched: false }),
+      async (session) => {
+        if (session.remote) return statusRemote(ctx, session.remote, session, globals.json);
+        const brain = session.local as Brain;
+        const status = await brain.engine.status();
+        const broken = await brain.engine.brokenLinks();
+        const record: StatusRecord = {
+          root: brain.root,
+          ...status,
+          notes: { ...status.notes },
+          events: { ...status.events },
+          activity: { ...status.activity },
+          fold: { ...status.fold },
+          names: { ...status.names },
+          config: { ...status.config },
+          brokenLinks: broken.map((l) => ({ id: l.id, path: l.path, target: l.target })),
+          index: brain.index,
         };
-        emit(ctx, globals.json, full, (r) => [
-          ...formatStatus(r),
-          `sync: brain ${remote.brainId} on ${remote.server}; ${
-            sync.lastSyncAt === null
-              ? 'never synced'
-              : `last synced ${formatLocalTime(sync.lastSyncAt)}`
-          }; to push: ${plural(sync.pending.notes, 'note')}, ${plural(sync.pending.events, 'event')}, ${plural(sync.pending.changes, 'change record')} (somememos sync)`,
-        ]);
+        const show = brain.displayPath;
+        const remote = readCloneRemote(brain.root);
+        if (remote) {
+          const sync = await brain.engine.syncStatus();
+          const full: StatusRecord & { sync: object } = {
+            ...record,
+            sync: { server: remote.server, brainId: remote.brainId, ...sync },
+          };
+          emit(ctx, globals.json, full, (r) => [
+            ...formatStatus(r, show),
+            `sync: brain ${remote.brainId} on ${remote.server}; ${
+              sync.lastSyncAt === null
+                ? 'never synced'
+                : `last synced ${formatLocalTime(sync.lastSyncAt)}`
+            }; to push: ${plural(sync.pending.notes, 'note')}, ${plural(sync.pending.names, 'name record')}, ${plural(sync.pending.events, 'event')}, ${plural(sync.pending.changes, 'change record')} (somememos sync)`,
+          ]);
+          return EXIT_OK;
+        }
+        emit(ctx, globals.json, record, (r) => formatStatus(r, show));
         return EXIT_OK;
-      }
-      emit(ctx, globals.json, record, formatStatus);
-      return EXIT_OK;
-    });
+      },
+    );
   },
 };
 
@@ -176,7 +215,8 @@ async function statusRemote(
   json: boolean,
 ): Promise<number> {
   const status = await remote.engine.status();
-  const states: FileState[] = await remote.folder.scan();
+  await syncNames(remote);
+  const states: FileState[] = remote.folder.scan();
   const pending = new Set((await remote.uncommitted()).map((s) => s.path));
   const edited = states.filter((s) => s.kind === 'edited').map((s) => s.path);
   const created = states.filter((s) => s.kind === 'new' && pending.has(s.path)).map((s) => s.path);
@@ -188,10 +228,10 @@ async function statusRemote(
   const worker = async () => {
     for (let s = queue.shift(); s; s = queue.shift()) {
       try {
-        const note = await remote.engine.readNote(s.path, { record: false });
+        const note = await remote.engine.readNote(s.id, { record: false });
         if (note.hash !== s.base) behind.push(s.path);
       } catch {
-        behind.push(s.path); // gone or renamed at the server
+        behind.push(s.path); // gone at the server
       }
     }
   };
@@ -212,8 +252,11 @@ async function statusRemote(
       ...r,
       root: '',
       uncommitted: [],
+      unknown: [],
+      missing: [],
+      brokenLinks: [],
       index: null,
-    } as StatusRecord);
+    } as unknown as StatusRecord);
     return [
       `brain: ${r.brainId} on ${r.server} (remote)`,
       `working folder: ${r.workFolder}`,
@@ -227,12 +270,18 @@ async function statusRemote(
         ' changed on the server since you read them (somememos read <path>)',
       ),
       ...(missing.length > 0
-        ? formatLines(
-            'missing',
-            missing,
-            show,
-            ' deleted here; nothing is deleted on the server (somememos rm <path> deletes)',
-          )
+        ? created.length > 0
+          ? unmatchedLines(
+              missing.map((path) => ({ path })),
+              created,
+              show,
+            )
+          : formatLines(
+              'missing',
+              missing,
+              show,
+              ' deleted here; nothing is deleted on the server (somememos rm <path> deletes)',
+            )
         : []),
       ...local.slice(5),
     ];

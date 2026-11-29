@@ -1,6 +1,6 @@
 {
   "name": "@somememos/server",
-  "version": "0.6.5",
+  "version": "0.7.0",
   "private": true,
   "description": "The somememos server logic: brains kept as git repositories, the sync protocol and access checks.",
   "license": "Apache-2.0",
@@ -30,6 +30,7 @@
     "valibot": "^1.5.0"
   },
   "devDependencies": {
-    "@types/pg": "^8.23.1"
+    "@types/pg": "^8.23.1",
+    "fast-check": "^4.11.0"
   }
 }

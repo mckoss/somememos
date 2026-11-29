@@ -5,6 +5,7 @@
 import type { Page } from '@playwright/test';
 import { typeAtEnd } from './fixtures.ts';
 import {
+  API_HEADERS,
   TEST_TOKEN,
   baseURL,
   clientGo,
@@ -23,7 +24,15 @@ import {
   expect,
   test,
 } from './sync-fixtures.ts';
-import { OTHER_TOKEN, freePort, startServer } from './sync-server.ts';
+import {
+  OTHER_TOKEN,
+  createDatabase,
+  dropDatabase,
+  freePort,
+  newDataDir,
+  removeDir,
+  startServer,
+} from './sync-server.ts';
 import { importBrain } from './fixtures.ts';
 
 skipWithoutServer();
@@ -68,8 +77,8 @@ test('a device uploads, another downloads; an edit with its message reaches the 
   const server = await serverStatus(brainId);
   expect(bStatus.notes.total).toBe(aStatus.notes.total);
   expect(server.notes.total).toBe(aStatus.notes.total);
-  expect(bStatus.events).toEqual(aStatus.events);
-  expect(server.events).toEqual(aStatus.events);
+  expect(bStatus.activity).toEqual(aStatus.activity);
+  expect(server.activity).toEqual(aStatus.activity);
   // The download was paged (the test server sends 10 mutations a page).
   const bView = await syncCall(b.page, 'status');
   expect(bView.brainId).toBe(brainId);
@@ -92,7 +101,12 @@ test('a device uploads, another downloads; an edit with its message reaches the 
   // Automatic sync, a few seconds after the save.
   await expect(a.getByTestId('sync-indicator')).toHaveAttribute('data-state', /waiting|syncing/);
   await expectSynced(a);
-  await expect.poll(async () => (await syncCall(a, 'status')).pending.notes).toBe(0);
+  await expect
+    .poll(async () => {
+      const p = (await syncCall(a, 'status')).pending;
+      return p.notes + p.names;
+    })
+    .toBe(0);
 
   // B picks it up on its next sync ("Sync now").
   await openSyncSettings(b.page);
@@ -103,8 +117,8 @@ test('a device uploads, another downloads; an edit with its message reaches the 
   await expectSynced(b.page);
   const afterA = await status(a);
   const afterB = await status(b.page);
-  expect(afterB.events).toEqual(afterA.events);
-  expect((await serverStatus(brainId)).events).toEqual(afterA.events);
+  expect(afterB.activity).toEqual(afterA.activity);
+  expect((await serverStatus(brainId)).activity).toEqual(afterA.activity);
   await clientGo(b.page, `/note/${path}`);
   await expect(b.page.getByText('Added a line from device one')).toBeVisible();
 
@@ -245,16 +259,21 @@ test('a rename and a delete reach the other device', async ({ browser, page }, i
   const from = await memo(a, 4);
   const gone = await memo(a, 5);
   const to = from.replace(/\.md$/, '-renamed.md');
-  await engineCall(a, 'renameNote', from, to, { message: 'renamed on device one' });
+  await engineCall(a, 'move', from, to, { message: 'renamed on device one' });
   await engineCall(a, 'deleteNote', gone, { message: 'deleted on device one' });
   await expectSynced(a);
-  await expect.poll(async () => (await syncCall(a, 'status')).pending.notes).toBe(0);
+  await expect
+    .poll(async () => {
+      const p = (await syncCall(a, 'status')).pending;
+      return p.notes + p.names;
+    })
+    .toBe(0);
   await syncCall(b.page, 'syncNow');
   const onB = await titles(b.page);
   expect(onB).toContain(to);
   expect(onB).not.toContain(from);
   expect(onB).not.toContain(gone);
-  expect((await status(b.page)).events).toEqual((await status(a)).events);
+  expect((await status(b.page)).activity).toEqual((await status(a)).activity);
   await b.context.close();
 });
 
@@ -369,6 +388,51 @@ test('a token the server no longer accepts needs attention and stops retrying un
   } finally {
     await device.context.close();
     await server.stop();
+  }
+});
+
+test('a server behind this device (restored or recreated) stops sync and offers to compare again', async ({
+  browser,
+}, info) => {
+  test.skip(info.project.name !== 'desktop', 'one viewport is enough');
+  // A server of its own, so its database can be replaced by an empty one.
+  const port = freePort();
+  const admin = process.env.SYNC_E2E_DATABASE_URL as string;
+  const first = { databaseUrl: await createDatabase(admin), dataDir: newDataDir() };
+  let server = await startServer({ port, ...first, token: TEST_TOKEN });
+  const device = await newDevice(browser, info, server.url);
+  const { page } = device;
+  const brainId = uniqueBrainId(info, 'behind');
+  const second = { databaseUrl: await createDatabase(admin), dataDir: newDataDir() };
+  try {
+    await importBrain(page);
+    await connectViaUi(page, { brain: { create: brainId }, kind: 'create-upload' });
+    await expectSynced(page);
+
+    // The same address, recreated empty, with a brain of the same name.
+    await server.stop();
+    server = await startServer({ port, ...second, token: TEST_TOKEN });
+    const created = await fetch(`${server.url}/api/brains`, {
+      method: 'POST',
+      headers: { ...API_HEADERS, 'content-type': 'application/json' },
+      body: JSON.stringify({ id: brainId }),
+    });
+    expect(created.status).toBe(201);
+    await syncCall(page, 'syncNow');
+    const view = await syncCall(page, 'status');
+    expect(view.problem?.kind).toBe('reset');
+    expect(view.autoSync).toBe(false);
+    expect(view.indicator).toBe('attention');
+    await openSyncSettings(page);
+    await expect(page.getByTestId('sync-problem')).toContainText('older than this device’s');
+    await expect(page.getByRole('button', { name: 'Compare again…' })).toBeVisible();
+  } finally {
+    await device.context.close();
+    await server.stop();
+    for (const s of [first, second]) {
+      await dropDatabase(admin, s.databaseUrl).catch(() => undefined);
+      removeDir(s.dataDir);
+    }
   }
 });
 

@@ -8,23 +8,26 @@
   import MarkdownView from '#lib/components/MarkdownView.svelte';
   import PublishControl from '#lib/components/PublishControl.svelte';
   import type { NoteSyncState } from '#lib/brain/host.ts';
-  import { brain, changed, host, skipNextRead } from '#lib/ui/brain.svelte.ts';
-  import { clearDraft } from '#lib/ui/storage.ts';
+  import { brain, changed, formerName, host, skipNextRead } from '#lib/ui/brain.svelte.ts';
+  import { clearDraft, draftKey } from '#lib/ui/storage.ts';
   import { syncState } from '#lib/ui/sync.svelte.ts';
   import { errorCode, errorMessage } from '#lib/ui/errors.ts';
   import { relativeTime } from '#lib/ui/format.ts';
   import { isPublished, setPublished } from '#lib/ui/frontmatter.ts';
-  import { encodeNotePath } from '#lib/ui/paths.ts';
+  import { encodeNotePath, splitPath } from '#lib/ui/paths.ts';
 
   type ChangeRecord = Awaited<ReturnType<engine.Engine['log']>>[number];
 
   const path = $derived(page.params.path ?? '');
+  /** Set when this page was reached from a name the note no longer has. */
+  let renamedFrom = $state<string | null>(null);
 
   let note = $state<engine.NoteView | null>(null);
   let history = $state<ChangeRecord[]>([]);
   let error = $state<string | null>(null);
   let missing = $state(false);
   let actionError = $state<string | null>(null);
+  let actionInfo = $state<string | null>(null);
 
   let loadedPath: string | null = null;
   let request = 0;
@@ -37,6 +40,11 @@
   // newer ones are still running, so a stream of changes (a long sync) never
   // keeps the note from appearing. Each result replaces the whole state: a
   // note that was missing and then arrives is shown, and vice versa.
+  //
+  // The URL names the note by a path. A path through another name (a link)
+  // opens the note it names. A path that names nothing now but once named a
+  // note (it was renamed or moved) goes to the note's current path, when the
+  // name history makes that unambiguous.
   $effect(() => {
     const p = path;
     void brain.revision;
@@ -52,13 +60,16 @@
       missing = false;
       error = null;
       actionError = null;
+      actionInfo = null;
+      renamedFrom = formerName.get(p) ?? null;
+      formerName.delete(p);
     }
     const current = () => p === loadedPath && id > shown;
     void (async () => {
       try {
         const h = await host();
         const view = await h.engine.readNote(p, { record });
-        const log = await h.engine.log({ path: p, all: true, limit: 50 });
+        const log = await h.engine.log({ note: view.id, all: true, limit: 50 });
         if (!current()) return;
         shown = id;
         note = view;
@@ -66,6 +77,17 @@
         missing = false;
         error = null;
       } catch (e) {
+        if (!current()) return;
+        if (errorCode(e) === 'not-found') {
+          const now = await (await host()).formerPath(p).catch(() => null);
+          if (now !== null && current()) {
+            formerName.set(now, p);
+            await goto(resolve('/note/[...path]', { path: encodeNotePath(now) }), {
+              replaceState: true,
+            });
+            return;
+          }
+        }
         if (!current()) return;
         shown = id;
         note = null;
@@ -75,9 +97,11 @@
     })();
   });
 
-  const titleOf = (p: string) => brain.titles.find((t) => t.path === p)?.title ?? p;
+  const titleOf = (id: string, p: string | null) =>
+    brain.titles.find((t) => t.id === id)?.title ?? p ?? 'A note with no name';
   const isBlog = $derived((note?.role as string | undefined) === 'blog');
   const published = $derived(note ? isPublished(note.text) : false);
+  const folder = $derived(note ? splitPath(note.notePath).folder.replace(/\/$/, '') : '');
 
   // Whether this version is on the server (a blog post's badge says so).
   let noteSynced = $state<NoteSyncState>('off');
@@ -85,10 +109,10 @@
     const n = note;
     void syncState.revision;
     if (!n || n.role !== 'blog') return;
-    const { path: p, hash } = n;
+    const { id, hash } = n;
     void (async () => {
       try {
-        noteSynced = await (await host()).sync.noteState(p, hash);
+        noteSynced = await (await host()).sync.noteState(id, hash);
       } catch {
         noteSynced = 'off';
       }
@@ -98,7 +122,7 @@
   // The post's public address, when the blog is on and the post is public.
   let noteAddress = $state<string | null>(null);
   $effect(() => {
-    const p = note?.path;
+    const p = note?.notePath;
     if (!p || !isBlog || !published || noteSynced !== 'synced') {
       noteAddress = null;
       return;
@@ -108,27 +132,34 @@
     })();
   });
 
-  // Rename
+  let busy = $state(false);
+
+  // Rename or move: name records only. No note's text changes; notes that
+  // link here show the new name.
   let renameOpen = $state(false);
   let renameTo = $state('');
   let renameMessage = $state('');
   let renameError = $state<string | null>(null);
-  let busy = $state(false);
 
   function openRename() {
-    renameTo = path;
+    if (!note) return;
+    renameTo = note.notePath;
     renameMessage = '';
     renameError = null;
     renameOpen = true;
   }
 
   async function doRename(close: () => void) {
+    if (!note) return;
     const to = renameTo.trim();
-    if (!to || to === path) return close();
+    if (!to || to === note.notePath) return close();
     busy = true;
     try {
       const h = await host();
-      const r = await h.engine.renameNote(path, to, { message: renameMessage.trim() || null });
+      const r = await h.engine.move(note.id, to, {
+        message: renameMessage.trim() || null,
+        asOf: note.namesRevision,
+      });
       skipNextRead.add(r.to);
       close();
       await changed();
@@ -142,16 +173,67 @@
     }
   }
 
+  // Other names (links): one note reached by more than one name.
+  let nameOpen = $state(false);
+  let nameTo = $state('');
+  let nameError = $state<string | null>(null);
+
+  function openAddName() {
+    if (!note) return;
+    const { folder: f } = splitPath(note.notePath);
+    nameTo = f;
+    nameError = null;
+    nameOpen = true;
+  }
+
+  async function doAddName(close: () => void) {
+    if (!note) return;
+    let to = nameTo.trim();
+    if (!to) return;
+    if (!/\.md$/i.test(to)) to = `${to}.md`;
+    busy = true;
+    try {
+      const r = await (await host()).engine.createLink(note.id, to, { message: null });
+      close();
+      actionInfo = `This note can now also be opened as ${r.link.path}.`;
+      await changed();
+    } catch (e) {
+      nameError = errorMessage(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function removeName(alias: string) {
+    actionError = null;
+    actionInfo = null;
+    try {
+      await (await host()).engine.deleteLink(alias, { message: null });
+      actionInfo = `${alias} is no longer a name for this note. The note itself is unchanged.`;
+      await changed();
+      // Opened by the name just removed: go to the note's own path.
+      if (note && alias === note.path && note.path !== note.notePath) {
+        await goto(resolve('/note/[...path]', { path: encodeNotePath(note.notePath) }), {
+          replaceState: true,
+        });
+      }
+    } catch (e) {
+      actionError = errorMessage(e);
+    }
+  }
+
   // Delete
   let deleteOpen = $state(false);
 
   async function doDelete(close: () => void) {
+    if (!note) return;
     busy = true;
     try {
       const h = await host();
-      await h.engine.deleteNote(path, { message: null });
+      await h.engine.deleteNote(note.id, { message: null });
       // An unsaved draft of a deleted note would only resurrect its text.
-      clearDraft(path);
+      clearDraft(draftKey(note.id, note.notePath));
+      clearDraft(draftKey(null, note.notePath));
       close();
       await changed();
       await goto(resolve('/'), { replaceState: true });
@@ -170,8 +252,9 @@
     try {
       const h = await host();
       const next = setPublished(note.text, value);
-      const r = await h.engine.saveNote(note.path, next, {
+      const r = await h.engine.saveNote(note.id, next, {
         baseHash: note.hash,
+        asOf: note.namesRevision,
         message: value ? 'Publish post' : 'Unpublish post',
       });
       if (r.status === 'conflict') {
@@ -203,7 +286,7 @@
       <div class="titles">
         <h1 class="page-title">{note.title}</h1>
         <p class="meta">
-          <span class="path">{note.path}</span>
+          <span class="path" data-testid="note-path">{note.notePath}</span>
           <span class="badge">{note.role}</span>
           {#if note.date}<span>{note.date}</span>{/if}
         </p>
@@ -211,7 +294,7 @@
       <div class="actions">
         <a
           class="button primary"
-          href={resolve('/edit/[...path]', { path: encodeNotePath(note.path) })}
+          href={resolve('/edit/[...path]', { path: encodeNotePath(note.notePath) })}
         >
           <Icon name="edit" size={18} /> Edit
         </a>
@@ -222,7 +305,19 @@
       </div>
     </header>
 
+    {#if renamedFrom && renamedFrom !== note.notePath}
+      <p class="notice" role="status">
+        This note used to be at <code>{renamedFrom}</code>. It was renamed or moved; this is where
+        it is now.
+      </p>
+    {/if}
+    {#if note.path !== note.notePath}
+      <p class="notice" role="status" data-testid="via-name">
+        You opened this note by its other name <code>{note.path}</code>.
+      </p>
+    {/if}
     {#if actionError}<p class="notice error" role="alert">{actionError}</p>{/if}
+    {#if actionInfo}<p class="notice ok" role="status">{actionInfo}</p>{/if}
 
     {#if isBlog}
       <PublishControl
@@ -238,7 +333,7 @@
         {#if note.text.trim() === ''}
           <p class="hint">This note is empty.</p>
         {:else}
-          <MarkdownView text={note.text} path={note.path} />
+          <MarkdownView text={note.text} path={note.notePath} />
         {/if}
       </div>
 
@@ -246,10 +341,16 @@
         <section>
           <h2>Linked from</h2>
           {#if note.backlinks.length}
-            <ul class="links">
-              {#each note.backlinks as b (b)}
+            <ul class="links" data-testid="backlinks">
+              {#each note.backlinks as b (b.id)}
                 <li>
-                  <a href={resolve('/note/[...path]', { path: encodeNotePath(b) })}>{titleOf(b)}</a>
+                  {#if b.path}
+                    <a href={resolve('/note/[...path]', { path: encodeNotePath(b.path) })}>
+                      {titleOf(b.id, b.path)}
+                    </a>
+                  {:else}
+                    {titleOf(b.id, b.path)}
+                  {/if}
                 </li>
               {/each}
             </ul>
@@ -257,6 +358,47 @@
             <p class="hint">No other note links here yet.</p>
           {/if}
         </section>
+
+        <section>
+          <h2>Other names</h2>
+          {#if note.aliases.length}
+            <ul class="names" data-testid="other-names">
+              {#each note.aliases as alias (alias)}
+                <li>
+                  <a href={resolve('/note/[...path]', { path: encodeNotePath(alias) })}>
+                    <code>{alias}</code>
+                  </a>
+                  <button
+                    type="button"
+                    class="ghost"
+                    aria-label={`Remove the name ${alias}`}
+                    onclick={() => removeName(alias)}
+                  >
+                    Remove
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {:else}
+            <p class="hint">
+              A note can have more than one name, in any folder, and stays one note with one
+              history.
+            </p>
+          {/if}
+          <button type="button" onclick={openAddName}>Add another name</button>
+        </section>
+
+        {#if folder}
+          <section>
+            <h2>Folder</h2>
+            <p class="folder">
+              <code>{folder}</code>
+              <a class="button" href="{resolve('/folders')}?folder={encodeURIComponent(folder)}">
+                Rename folder
+              </a>
+            </p>
+          </section>
+        {/if}
 
         <section>
           <h2>History</h2>
@@ -296,7 +438,10 @@
         autocomplete="off"
         spellcheck="false"
       />
-      <span class="hint">Folders and a file name ending in .md. Links to it keep its history.</span>
+      <span class="hint">
+        Folders and a file name ending in .md. The note keeps its history, and notes that link to it
+        show the new name; their text doesn’t change.
+      </span>
     </div>
     <div class="field">
       <label for="rename-msg">What changed <span class="hint">(optional)</span></label>
@@ -318,10 +463,47 @@
   {/snippet}
 </Dialog>
 
+<Dialog bind:open={nameOpen} title="Add another name">
+  <form id="name-form" onsubmit={(e) => e.preventDefault()}>
+    <div class="field">
+      <label for="name-to">Another path for this note</label>
+      <input
+        id="name-to"
+        type="text"
+        bind:value={nameTo}
+        autocomplete="off"
+        spellcheck="false"
+        placeholder="folder/Other name.md"
+      />
+      <span class="hint">
+        Opening, editing and linking by this name reach this same note: one text, one history. Links
+        typed with it show the note’s own name once saved. Removing the name later leaves the note
+        as it is.
+      </span>
+    </div>
+    {#if nameError}<p class="notice error" role="alert">{nameError}</p>{/if}
+  </form>
+  {#snippet actions(close)}
+    <button type="button" onclick={close}>Cancel</button>
+    <button
+      type="submit"
+      form="name-form"
+      class="primary"
+      disabled={busy || nameTo.trim() === ''}
+      onclick={() => doAddName(close)}
+    >
+      Add name
+    </button>
+  {/snippet}
+</Dialog>
+
 <Dialog bind:open={deleteOpen} title="Delete this note?">
   <p>
-    <strong>{note?.title}</strong> will be removed from this device. Its history stays in the change log.
-    This can’t be undone here.
+    <strong>{note?.title}</strong> will be removed from this device. Its history stays in the change
+    log. This can’t be undone here.
+    {#if note?.aliases.length}
+      Its other names ({note.aliases.join(', ')}) will lead nowhere until you remove them.
+    {/if}
   </p>
   {#snippet actions(close)}
     <button type="button" onclick={close}>Cancel</button>
@@ -359,6 +541,7 @@
   .path {
     font-family: var(--font-mono);
     font-size: 0.8rem;
+    overflow-wrap: anywhere;
   }
 
   .actions {
@@ -403,6 +586,7 @@
   }
 
   .links,
+  .names,
   .history {
     margin: 0;
     padding: 0;
@@ -415,6 +599,29 @@
     display: inline-flex;
     align-items: center;
     min-block-size: var(--target);
+  }
+
+  .names {
+    margin-bottom: var(--space-2);
+  }
+
+  .names li,
+  .folder {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1) var(--space-2);
+    margin: 0;
+  }
+
+  .names a,
+  .folder code {
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .side .hint {
+    margin: 0 0 var(--space-2);
   }
 
   .history li {

@@ -10,15 +10,23 @@
 //   working tree, and without the brain's lock: git objects of a recorded
 //   commit never change, so a public request can't see half a change, can't
 //   block the owner's writes, and isn't blocked by them.
-// - Of the files in that commit, only those whose folder role is `blog` are
-//   read, and only those whose front matter says `published: true`
+// - Notes are stored by id (`<note id>.md`, links as `[[id:…]]`), with the
+//   commit's names in `names.json` (./names-file.ts). Of the notes placed in
+//   that commit's names, only those whose path has the folder role `blog`
+//   are read, and only those whose front matter says `published: true`
 //   (`markdown.isPublished`) are kept. A `BlogSnapshot` holds those posts and
-//   nothing else: no path, no draft, no other note. Whatever renders a page
-//   gets a snapshot, so it cannot reach anything private.
-// - A `[[link]]` resolves only among the snapshot's published posts
-//   (`BlogSnapshot.link`), with core's resolution rules. Whether a private
-//   note or a draft of that name exists therefore cannot change a public
-//   page at all.
+//   nothing else: no path, no id, no draft, no other note. Whatever renders
+//   a page gets a snapshot, so it cannot reach anything private.
+// - A `[[link]]` in a post names a note by id (`[[id:n_…]]`); no id ever
+//   leaves this file. Before anything else sees a post, each id target is
+//   replaced (`publicText`): one of the snapshot's published posts becomes
+//   `post:<its key>`, which `BlogSnapshot.link` resolves (shown by the
+//   post's current name); anything else (a draft, a private note, a
+//   dangling target, an id the commit does not know) becomes plain text that
+//   resolves to nothing: the link's own label when it has one, else the
+//   note's bare name as the names of the post's own latest version spell it
+//   (what its author saw when saving it), never a name the note got later,
+//   and never its folder, path, id or content.
 // - Nothing here touches the engine: no events are logged and no score
 //   changes.
 //
@@ -27,10 +35,12 @@
 // very next request, and an unchanged brain costs one small query.
 
 import { createHash } from 'node:crypto';
-import { markdown, storage, sync } from '@somememos/core';
+import { markdown, names, storage, sync } from '@somememos/core';
 import type pg from 'pg';
 import { BLOG_SLUG } from './blog-settings.js';
-import { BrainRepo, isCommitId, runGitRaw } from './git.js';
+import { BrainRepo, isCommitId } from './git.js';
+import { noteFile } from './git-text.js';
+import { NAMES_FILE, parseNamesFile, tableOfNamesFile } from './names-file.js';
 
 /** A post larger than this is not served (and not listed). */
 export const MAX_POST_BYTES = 512 * 1024;
@@ -57,7 +67,10 @@ export interface PublicPost {
   readonly date: string | null;
   readonly title: string;
   readonly description: string | null;
-  /** The markdown after the front matter (front matter is never shown). */
+  /**
+   * The markdown after the front matter (front matter is never shown), with
+   * its links in public form (`[[post:<key>]]` or a bare name; never an id).
+   */
   readonly body: string;
   /** SHA-256 of the post's text. */
   readonly hash: string;
@@ -65,6 +78,8 @@ export interface PublicPost {
   readonly published: number;
   /** When its current text was saved (Unix seconds), never before `published`. */
   readonly updated: number;
+  /** The post's name (its file name without `.md`): what a link to it shows. */
+  readonly name: string;
 }
 
 /** The published posts of one blog at one recorded commit. */
@@ -73,7 +88,11 @@ export interface BlogSnapshot {
   readonly posts: readonly PublicPost[];
   /** The post at `key`, or undefined. */
   byKey(key: string): PublicPost | undefined;
-  /** The published post a `[[target]]` written in `from` names, or null (private, draft, missing). */
+  /**
+   * The published post a `[[target]]` in `from` names (`post:<key>`, see the
+   * top of this file), or null: a private note, a draft or anything else is
+   * a bare name here, and resolves to nothing.
+   */
   link(target: string, from: PublicPost): PublicPost | null;
   /** The latest `updated` of any post (0 when there are none). */
   readonly updated: number;
@@ -167,7 +186,9 @@ function humanize(slug: string): string {
 }
 
 interface Candidate {
+  readonly id: string;
   readonly path: string;
+  readonly name: string;
   readonly date: string | null;
   readonly key: string;
   readonly slug: string;
@@ -209,10 +230,43 @@ function headlineOf(
   return { title, description };
 }
 
-/** Parses one published post's text; `times` are its first and latest versions. */
-function makePost(c: Candidate, text: string, times: { first: number; last: number }): PublicPost {
+/** The prefix of a link target that names a published post by its key. */
+const POST_TARGET = 'post:';
+
+/**
+ * `stored` with every `id:` link target replaced by `replace(id)` (see the
+ * top of this file); headings, labels and everything else kept.
+ */
+export function publicText(
+  stored: string,
+  replace: (id: string, span: markdown.WikiLinkSpan) => string,
+): string {
+  let out = '';
+  let last = 0;
+  for (const span of markdown.wikiLinkSpans(stored)) {
+    const id = names.idFromTarget(span.target);
+    if (id === null) continue;
+    out += stored.slice(last, span.targetStart) + replace(id, span);
+    last = span.targetEnd;
+  }
+  return out + stored.slice(last);
+}
+
+/**
+ * Parses one published post: `text` its public form, `headline` the same
+ * with every link to a post spelled by the post's name (for the title and
+ * summary); `hash` is of the stored text; `times` its first and latest
+ * versions.
+ */
+function makePost(
+  c: Candidate,
+  text: string,
+  headline: string,
+  hash: string,
+  times: { first: number; last: number },
+): PublicPost {
   const scan = markdown.scanBlocks(text);
-  const { title, description } = headlineOf(scan, c.slug);
+  const { title, description } = headlineOf(markdown.scanBlocks(headline), c.slug);
   const body = scan.lines
     .slice(scan.bodyStart)
     .map((l) => l.text)
@@ -225,34 +279,30 @@ function makePost(c: Candidate, text: string, times: { first: number; last: numb
     title,
     description,
     body,
-    hash: createHash('sha256').update(text, 'utf8').digest('hex'),
+    hash,
     published,
     updated: Math.max(published, times.last),
+    name: c.name,
   };
 }
 
-function snapshotOf(posts: Map<string, PublicPost>, pathOf: Map<PublicPost, string>): BlogSnapshot {
+function snapshotOf(posts: Map<string, PublicPost>): BlogSnapshot {
   const list = [...posts.values()].sort(
     (a, b) => b.published - a.published || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
   );
-  const byPath = new Map<string, PublicPost>();
-  for (const [post, path] of pathOf) byPath.set(path, post);
-  // Resolution sees published posts only: nothing private can influence it.
-  const resolver = markdown.createLinkResolver(byPath.keys());
+  const published = new Set(list);
   return {
     posts: list,
     byKey: (key) => posts.get(key),
     link(target, from) {
-      const source = pathOf.get(from);
-      if (source === undefined) return null;
-      const r = resolver.resolve(target, source);
-      return r.kind === 'resolved' ? (byPath.get(r.path) ?? null) : null;
+      if (!published.has(from) || !target.startsWith(POST_TARGET)) return null;
+      return posts.get(target.slice(POST_TARGET.length)) ?? null;
     },
     updated: list.reduce((max, p) => Math.max(max, p.updated), 0),
   };
 }
 
-const EMPTY: BlogSnapshot = snapshotOf(new Map(), new Map());
+const EMPTY: BlogSnapshot = snapshotOf(new Map());
 
 /** A counting semaphore: anonymous traffic never holds more than a few database connections. */
 class Gate {
@@ -371,33 +421,29 @@ export class PublicBlogs {
     const classifier = markdown.createRoleClassifier(roles);
     const repo = new BrainRepo(this.options.repoDir(brainId));
 
-    // Every file of the recorded commit; keep the blog posts small enough to serve.
-    const { stdout } = await runGitRaw(repo.dir, [
-      'ls-tree',
-      '-r',
-      '-z',
-      '-l',
-      '--full-tree',
-      commit,
-    ]);
+    // The commit's names, and its files with their sizes.
+    const [namesText] = await repo.readAt([{ commit, path: NAMES_FILE }]);
+    if (namesText === undefined) return EMPTY;
+    const table = tableOfNamesFile(parseNamesFile(namesText));
+    const files = await repo.listTree(commit);
     const candidates: Candidate[] = [];
-    for (const record of stdout.toString('utf8').split('\0')) {
-      const m = /^\d+ blob [0-9a-f]+ +(\d+)\t(.+)$/s.exec(record);
-      if (!m) continue;
-      const path = m[2] as string;
+    for (const note of table.notes()) {
+      const path = table.path(note.id);
+      if (path === null || note.name === null) continue;
       if (sync.syncPathProblem(path) !== null) continue; // nothing a client could have sent
       const role = classifier.classify(path);
       if (role?.role !== 'blog') continue;
-      if (Number(m[1]) > MAX_POST_BYTES) continue;
+      const size = files.get(noteFile(note.id));
+      if (size === undefined || size > MAX_POST_BYTES) continue;
       const date = role.date ?? null;
       const key = postKey(path, date);
-      if (key) candidates.push({ path, date, ...key });
+      if (key) candidates.push({ id: note.id, path, name: note.name, date, ...key });
     }
     if (candidates.length === 0) return EMPTY;
 
     // When two posts would share an address, the first path (in byte order) has it.
     candidates.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-    const texts = await repo.readAt(candidates.map((c) => ({ commit, path: c.path })));
+    const texts = await repo.readAt(candidates.map((c) => ({ commit, path: noteFile(c.id) })));
     const kept: { c: Candidate; text: string }[] = [];
     const taken = new Set<string>();
     candidates.forEach((c, i) => {
@@ -408,30 +454,79 @@ export class PublicBlogs {
     });
     if (kept.length === 0) return EMPTY;
 
-    // First and latest version times, from versions the recorded commit includes.
-    const { rows } = await this.options.pool.query<{ path: string; first: string; last: string }>(
-      `SELECT path,
-              (array_agg(commit ORDER BY mutation ASC))[1] AS first,
-              (array_agg(commit ORDER BY mutation DESC))[1] AS last
+    // First version times from the version table (a converted brain's
+    // versions reach back before its conversion); the latest version is the
+    // last commit at or before the recorded one that changed the post's file
+    // (a commit that renamed something has no note version, so the version
+    // table alone cannot bound it).
+    const { rows } = await this.options.pool.query<{ note: string; first: string }>(
+      `SELECT note, (array_agg(commit ORDER BY mutation ASC))[1] AS first
        FROM note_versions
-       WHERE brain_id = $1 AND path = ANY($2::text[]) AND hash IS NOT NULL
-         AND mutation <= (SELECT max(mutation) FROM note_versions WHERE brain_id = $1 AND commit = $3)
-       GROUP BY path`,
-      [brainId, kept.map((k) => k.c.path), commit],
+       WHERE brain_id = $1 AND note = ANY($2::text[]) AND hash IS NOT NULL
+       GROUP BY note`,
+      [brainId, kept.map((k) => k.c.id)],
     );
-    const info = await repo.commitInfo([commit, ...rows.flatMap((r) => [r.first, r.last])]);
+    const lastOf = await repo.lastChanged(
+      commit,
+      kept.map((k) => noteFile(k.c.id)),
+    );
+    const versions = new Map(
+      kept.map((k) => [
+        k.c.id,
+        {
+          first: rows.find((r) => r.note === k.c.id)?.first,
+          last: lastOf.get(noteFile(k.c.id)),
+        },
+      ]),
+    );
+    const info = await repo.commitInfo([
+      commit,
+      ...[...versions.values()].flatMap((v) => [v.first, v.last].filter((c) => c !== undefined)),
+    ]);
     const headTime = info.get(commit)?.time ?? 0;
     const timeOf = (c: string | undefined) => (c ? info.get(c)?.time : undefined) ?? headTime;
-    const versions = new Map(rows.map((r) => [r.path, r]));
 
+    // The names as of each post's latest version (what its author saw when saving it).
+    const namesAt = new Map<string, Promise<names.NameView>>();
+    const tableAt = (at: string | undefined): Promise<names.NameView> => {
+      if (at === undefined || at === commit) return Promise.resolve(table);
+      let p = namesAt.get(at);
+      if (!p) {
+        p = repo
+          .readAt([{ commit: at, path: NAMES_FILE }])
+          .then(([t]) =>
+            t === undefined ? new names.NameTable() : tableOfNamesFile(parseNamesFile(t)),
+          );
+        namesAt.set(at, p);
+      }
+      return p;
+    };
+
+    // Links in public form: a published post by its key; anything else by
+    // the link's label, else its bare name as the post's own version spelled it.
+    const byId = new Map(kept.map((k) => [k.c.id, k.c]));
     const posts = new Map<string, PublicPost>();
-    const pathOf = new Map<PublicPost, string>();
     for (const { c, text } of kept) {
-      const v = versions.get(c.path);
-      const post = makePost(c, text, { first: timeOf(v?.first), last: timeOf(v?.last) });
+      const v = versions.get(c.id);
+      const then = await tableAt(v?.last);
+      const bareName = (id: string, span: markdown.WikiLinkSpan): string => {
+        if (span.alias !== undefined && span.alias.trim() !== '') return span.alias.trim();
+        const entry = then.get(then.resolveAlias(id));
+        return entry && entry.object === 'note' && entry.name !== null ? entry.name : '';
+      };
+      const target = (id: string, span: markdown.WikiLinkSpan) => {
+        const post = byId.get(table.resolveAlias(id));
+        return post ? `${POST_TARGET}${post.key}` : bareName(id, span);
+      };
+      const spelled = (id: string, span: markdown.WikiLinkSpan) =>
+        byId.get(table.resolveAlias(id))?.name ?? bareName(id, span);
+      const hash = createHash('sha256').update(text, 'utf8').digest('hex');
+      const post = makePost(c, publicText(text, target), publicText(text, spelled), hash, {
+        first: timeOf(v?.first),
+        last: timeOf(v?.last),
+      });
       posts.set(post.key, post);
-      pathOf.set(post, c.path);
     }
-    return snapshotOf(posts, pathOf);
+    return snapshotOf(posts);
   }
 }

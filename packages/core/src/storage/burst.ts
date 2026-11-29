@@ -6,9 +6,8 @@
 // if it is at least `window` seconds after the last *counted* one. So a burst
 // of saves counts once, at its first event, and a long session of saves
 // counts once per window. `window = 0` turns the rule off (every event
-// counts). "One item" is the item an event lands on after rename records
-// (`RenameIndex.resolve`), so a renamed note's history, and its last counted
-// time, follow it.
+// counts). "One item" is one note id: a rename changes a name, never the id,
+// so a renamed note's history, and its last counted time, stay with it.
 //
 // This file is the one implementation: the live fold (./fold.ts, every store)
 // and the evaluation harness (evaluation/log.ts) both call it. The decision

@@ -2,20 +2,28 @@
 // that SQLite, Postgres and memory accept and reject exactly the same input.
 
 import { resolveAnalyzerOptions, type AnalyzerOptions } from '../keyword/analyze.js';
+import { isNoteId } from '../names/ids.js';
+import type { NameRecord } from '../names/records.js';
+import { nameRecordProblem } from '../names/table.js';
 import { InvalidEventError, FutureEventError, assertValidEvent } from '../timescore/events.js';
 import type { EventKind } from '../timescore/kinds.js';
-import type {
-  AnalyzerMismatch,
-  ChangeInput,
-  EventInput,
-  HalfLives,
-  RenameInput,
-  LogInput,
-  NoteRecord,
-  ScoreOp,
+import {
+  REJECT_REASONS,
+  type AnalyzerMismatch,
+  type ChangeInput,
+  type EventInput,
+  type HalfLives,
+  type LogInput,
+  type NameAdvance,
+  type NameInput,
+  type NameSettlement,
+  type NoteId,
+  type NoteLink,
+  type NoteRecord,
+  type ScoreOp,
 } from './types.js';
 
-/** The longest id accepted for an event, rename or change record. */
+/** The longest id accepted for an event, name entry or change record. */
 export const MAX_ID_LENGTH = 200;
 
 /** The op names the change log recognizes by default (PLAN.md section 4). */
@@ -27,7 +35,7 @@ export const DEFAULT_CHANGE_OPS: readonly string[] = Object.freeze([
   'lint',
 ]);
 
-/** A new random id (a UUID) for a live event, rename or change record. */
+/** A new random id (a UUID) for a live event, name entry or change record. */
 export function newId(): string {
   return globalThis.crypto.randomUUID();
 }
@@ -40,7 +48,7 @@ export function unixNow(): number {
 /** A live event with a new random id, dated now unless `time` is given. */
 export function newEvent(fields: {
   readonly kind: EventKind;
-  readonly item: string;
+  readonly item: NoteId;
   readonly client: string;
   readonly time?: number;
 }): EventInput {
@@ -53,18 +61,16 @@ export function newEvent(fields: {
   };
 }
 
-/** A rename record with a new random id, dated now unless `time` is given. */
-export function newRename(fields: {
-  readonly item: string;
-  readonly to: string;
+/** A name entry for `record` with a new random id, dated now unless `time` is given; pending. */
+export function newName(fields: {
+  readonly record: NameRecord;
   readonly client: string;
   readonly time?: number;
-}): RenameInput {
+}): NameInput {
   return {
     id: newId(),
-    kind: 'rename',
-    item: fields.item,
-    to: fields.to,
+    kind: 'name',
+    record: fields.record,
     time: fields.time ?? unixNow(),
     client: fields.client,
   };
@@ -89,6 +95,12 @@ function nonEmptyString(value: unknown, what: string): void {
   }
 }
 
+function noteId(value: unknown, what: string): void {
+  if (typeof value !== 'string' || !isNoteId(value)) {
+    throw new InvalidEventError(`${what} must be a note id, not ${JSON.stringify(value)}`);
+  }
+}
+
 function checkId(id: unknown): void {
   nonEmptyString(id, 'id');
   if ((id as string).length > MAX_ID_LENGTH) {
@@ -100,31 +112,98 @@ function checkTime(time: unknown, now: number): void {
   if (typeof time !== 'number' || !Number.isSafeInteger(time)) {
     throw new InvalidEventError(`time must be an integer (Unix seconds), not ${String(time)}`);
   }
+  if (!Number.isFinite(now)) throw new InvalidEventError(`now must be finite, not ${now}`);
   if (time > now) throw new FutureEventError(time, now);
+}
+
+function isMutation(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
 
 /**
  * Throws `InvalidEventError` or `FutureEventError` unless `entry` is a valid
- * event or rename record at `now`. Events go through `timescore.assertValidEvent`.
+ * event or name entry at `now`. Events go through `timescore.assertValidEvent`
+ * and must name a note id; name entries go through `names.nameRecordProblem`.
  */
 export function assertValidLogInput(entry: LogInput, now: number): void {
   if (entry === null || typeof entry !== 'object') {
     throw new InvalidEventError('a log entry must be an object');
   }
   checkId(entry.id);
-  nonEmptyString(entry.item, 'item');
   nonEmptyString(entry.client, 'client');
-  if (entry.kind === 'rename') {
-    nonEmptyString(entry.to, 'rename target');
-    if (entry.to === entry.item) {
-      throw new InvalidEventError(`a rename must change the item: ${JSON.stringify(entry.item)}`);
+  if (entry.kind === 'name') {
+    const problem =
+      entry.record === null || typeof entry.record !== 'object'
+        ? 'not a record'
+        : nameRecordProblem(entry.record);
+    if (problem) throw new InvalidEventError(`invalid name record: ${problem}`);
+    if (entry.mutation !== undefined && entry.mutation !== null && !isMutation(entry.mutation)) {
+      throw new InvalidEventError('mutation must be a positive integer or null');
     }
-    if (!Number.isFinite(now)) throw new InvalidEventError(`now must be finite, not ${now}`);
   } else {
+    noteId((entry as EventInput).item, 'item');
     // Rejects unknown kinds, non-finite times and future events.
     assertValidEvent({ kind: entry.kind, time: entry.time }, now);
   }
   checkTime(entry.time, now);
+}
+
+/** Throws a RangeError unless every settlement is well formed. */
+export function assertValidSettlements(settlements: readonly NameSettlement[]): void {
+  for (const s of settlements) {
+    if (s === null || typeof s !== 'object' || typeof s.id !== 'string' || s.id === '') {
+      throw new RangeError('a settlement needs an entry id');
+    }
+    if (s.state === 'accepted') {
+      if (!isMutation(s.mutation)) throw new RangeError('mutation must be a positive integer');
+      if (s.record !== undefined) {
+        const problem = nameRecordProblem(s.record);
+        if (problem) throw new RangeError(`invalid name record: ${problem}`);
+      }
+    } else if (s.state === 'rejected') {
+      if (!REJECT_REASONS.includes(s.reason)) {
+        throw new RangeError(`unknown reason ${String(s.reason)}`);
+      }
+    } else {
+      throw new RangeError(`unknown settlement state ${String((s as { state: unknown }).state)}`);
+    }
+  }
+}
+
+/** Throws a RangeError unless `update` can be stored over revisions whose highest is `highest`. */
+export function assertValidNameAdvance(
+  update: NameAdvance,
+  highest: number,
+  exists: (revision: number) => boolean,
+): void {
+  if (!Number.isSafeInteger(update.fromHead) || update.fromHead < 0) {
+    throw new RangeError('fromHead must be an integer >= 0');
+  }
+  let last = highest;
+  const added = new Set<number>();
+  for (const r of update.revisions) {
+    if (!Number.isSafeInteger(r.revision) || r.revision <= last) {
+      throw new RangeError(`revision ${r.revision} must be an integer above ${last}`);
+    }
+    if (
+      !Number.isSafeInteger(r.parent) ||
+      r.parent >= r.revision ||
+      (r.parent !== 0 && !exists(r.parent) && !added.has(r.parent))
+    ) {
+      throw new RangeError(`revision ${r.revision} has a parent that is not stored`);
+    }
+    nonEmptyString(r.entry, 'entry');
+    const problem = nameRecordProblem(r.record);
+    if (problem) throw new RangeError(`invalid name record: ${problem}`);
+    last = r.revision;
+    added.add(r.revision);
+  }
+  if (
+    !Number.isSafeInteger(update.head) ||
+    (update.head !== 0 && !exists(update.head) && !added.has(update.head))
+  ) {
+    throw new RangeError(`head ${update.head} is not a stored revision`);
+  }
 }
 
 /** Throws unless `change` is a valid change record at `now`. */
@@ -139,17 +218,23 @@ export function assertValidChangeInput(change: ChangeInput, now: number): void {
     throw new InvalidEventError('message must be a string or null');
   }
   if (change.op !== null) nonEmptyString(change.op, 'op');
-  if (!Array.isArray(change.paths)) throw new InvalidEventError('paths must be an array');
-  for (const path of change.paths) nonEmptyString(path, 'path');
+  if (!Array.isArray(change.notes)) throw new InvalidEventError('notes must be an array');
+  for (const id of change.notes) noteId(id, 'note');
+  if (change.conflictOf !== undefined && change.conflictOf !== null) {
+    noteId(change.conflictOf, 'conflictOf');
+  }
 }
 
-/** The paths of a change record as stored: deduplicated and sorted. */
-export function normalizeChangePaths(paths: readonly string[]): string[] {
-  return [...new Set(paths)].sort(compareStrings);
+/** The notes of a change record as stored: deduplicated and sorted. */
+export function normalizeChangeNotes(notes: readonly NoteId[]): NoteId[] {
+  return [...new Set(notes)].sort(compareStrings);
 }
 
 /** Throws a RangeError unless `note` is storable. */
 export function assertValidNote(note: NoteRecord): void {
+  if (typeof note.id !== 'string' || !isNoteId(note.id)) {
+    throw new RangeError('note id must be a note id');
+  }
   if (typeof note.path !== 'string' || note.path === '') {
     throw new RangeError('note path must be a non-empty string');
   }
@@ -165,6 +250,13 @@ export function assertValidNote(note: NoteRecord): void {
   }
   if (note.date !== null && !/^\d{4}-\d{2}-\d{2}$/.test(note.date)) {
     throw new RangeError(`note date must be YYYY-MM-DD or null, not ${String(note.date)}`);
+  }
+}
+
+/** Throws a RangeError unless `link` is storable. */
+export function assertValidLink(link: NoteLink): void {
+  if (typeof link.target !== 'string' || !isNoteId(link.target)) {
+    throw new RangeError('link target must be a note id');
   }
 }
 
@@ -200,8 +292,8 @@ export function halfLivesToJson(halfLives: HalfLives): string {
 /** Throws a RangeError unless `op` is valid for a batch folded with `halfLives`. */
 export function assertValidScoreOp(op: ScoreOp, halfLives: HalfLives): void {
   if (op.type === 'add') {
-    if (typeof op.item !== 'string' || op.item === '') {
-      throw new RangeError('score item must be a non-empty string');
+    if (typeof op.item !== 'string' || !isNoteId(op.item)) {
+      throw new RangeError('score item must be a note id');
     }
     if (!['read', 'edit', 'mention'].includes(op.kind as EventKind)) {
       throw new RangeError(`unknown event kind ${String(op.kind)}`);
@@ -212,18 +304,9 @@ export function assertValidScoreOp(op: ScoreOp, halfLives: HalfLives): void {
     if (typeof op.logScore !== 'number' || !Number.isFinite(op.logScore)) {
       throw new RangeError(`log score must be finite, not ${String(op.logScore)}`);
     }
-  } else if (op.type === 'move') {
-    if (
-      typeof op.from !== 'string' ||
-      op.from === '' ||
-      typeof op.to !== 'string' ||
-      op.to === ''
-    ) {
-      throw new RangeError('move items must be non-empty strings');
-    }
   } else if (op.type === 'last') {
-    if (typeof op.item !== 'string' || op.item === '') {
-      throw new RangeError('burst state item must be a non-empty string');
+    if (typeof op.item !== 'string' || !isNoteId(op.item)) {
+      throw new RangeError('burst state item must be a note id');
     }
     if (!['read', 'edit', 'mention'].includes(op.kind as EventKind)) {
       throw new RangeError(`unknown event kind ${String(op.kind)}`);
@@ -236,75 +319,22 @@ export function assertValidScoreOp(op: ScoreOp, halfLives: HalfLives): void {
   }
 }
 
-/**
- * The display form a store keeps for a link: a dangling link's non-empty
- * `display`, else nothing. Resolved links keep none (their title is the note's).
- */
-export function linkDisplay(link: {
-  readonly dangling: boolean;
-  readonly display?: string | undefined;
-}): string | undefined {
-  return link.dangling && typeof link.display === 'string' && link.display !== ''
-    ? link.display
-    : undefined;
-}
-
 /** The burst window recorded in a fold state: 0 when absent. */
 export function foldBurstWindow(state: { readonly burstWindow?: number }): number {
   return state.burstWindow ?? 0;
 }
 
 /**
- * The display form a dangling key's `DanglingCount` carries: of the forms
- * written (`display`, with how many notes use it), the most used; ties to the
- * form that sorts first by `compareStrings` (capitals before lower case).
- * The key itself when no form is known. Every store uses this, so all agree.
+ * Counts dangling links per target: most linked first, then by id. `targets`
+ * holds the target of every stored link flagged dangling. Every store uses
+ * this, so all agree on the order.
  */
-export function pickDanglingDisplay(
-  key: string,
-  forms: Iterable<{ readonly display: string | null | undefined; readonly count: number }>,
-): string {
-  let best: string | null = null;
-  let bestCount = 0;
-  for (const f of forms) {
-    if (typeof f.display !== 'string' || f.display === '') continue;
-    if (
-      f.count > bestCount ||
-      (f.count === bestCount && best !== null && compareStrings(f.display, best) < 0)
-    ) {
-      best = f.display;
-      bestCount = f.count;
-    }
-  }
-  return best ?? key;
-}
-
-/**
- * Counts every dangling link per key and picks each key's display form:
- * most linked first, then by key. `links` holds one entry per stored link.
- */
-export function danglingCounts(
-  links: Iterable<{ readonly key: string; readonly display: string | null | undefined }>,
-): { key: string; display: string; count: number }[] {
-  const byKey = new Map<string, { count: number; forms: Map<string, number> }>();
-  for (const l of links) {
-    let entry = byKey.get(l.key);
-    if (!entry) byKey.set(l.key, (entry = { count: 0, forms: new Map() }));
-    entry.count++;
-    if (typeof l.display === 'string' && l.display !== '') {
-      entry.forms.set(l.display, (entry.forms.get(l.display) ?? 0) + 1);
-    }
-  }
-  return [...byKey]
-    .map(([key, { count, forms }]) => ({
-      key,
-      display: pickDanglingDisplay(
-        key,
-        [...forms].map(([display, n]) => ({ display, count: n })),
-      ),
-      count,
-    }))
-    .sort((a, b) => b.count - a.count || compareStrings(a.key, b.key));
+export function danglingCounts(targets: Iterable<NoteId>): { id: NoteId; count: number }[] {
+  const counts = new Map<NoteId, number>();
+  for (const t of targets) counts.set(t, (counts.get(t) ?? 0) + 1);
+  return [...counts]
+    .map(([id, count]) => ({ id, count }))
+    .sort((a, b) => b.count - a.count || compareStrings(a.id, b.id));
 }
 
 /** Compares strings by UTF-16 code units, as `Array.prototype.sort` does. */
@@ -312,18 +342,20 @@ export function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-/** The id of a note's section: `<path>#<index>`. Stable across rebuilds. */
-export function sectionId(path: string, index: number): string {
-  return `${path}#${index}`;
+/** The id of a note's section: `<note id>#<index>`. Stable across rebuilds and renames. */
+export function sectionId(note: NoteId, index: number): string {
+  return `${note}#${index}`;
 }
 
-/** Splits a section id into its note path and index, or returns null. */
-export function parseSectionId(id: string): { path: string; index: number } | null {
+/** Splits a section id into its note id and index, or returns null. */
+export function parseSectionId(id: string): { note: NoteId; index: number } | null {
   const at = id.lastIndexOf('#');
   if (at <= 0) return null;
+  const note = id.slice(0, at);
+  if (!isNoteId(note)) return null;
   const index = Number(id.slice(at + 1));
   if (!Number.isSafeInteger(index) || index < 0 || String(index) !== id.slice(at + 1)) return null;
-  return { path: id.slice(0, at), index };
+  return { note, index };
 }
 
 /** `null` when `requested` resolves to `stored`, else both. */

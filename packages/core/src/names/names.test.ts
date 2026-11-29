@@ -7,6 +7,7 @@ import {
   createLinkRecord,
   createNoteRecord,
   deleteRecord,
+  derivedId,
   ensureFolders,
   generateId,
   idGenerator,
@@ -16,13 +17,16 @@ import {
   isNoteId,
   linkSpelling,
   linkedIds,
+  mergeRecord,
   moveRecord,
+  nameRecordProblem,
   readBack,
   render,
   renameRecord,
   respell,
   retargetRecord,
   seededRandom,
+  sha256HexSync,
   validateDanglingName,
   validateName,
   type NameRecord,
@@ -555,5 +559,222 @@ describe('respelling a working file', () => {
     const before = t.snapshot();
     t.apply(renameRecord(t.get(l('claude'))!, 'CLAUDE-old'), 12);
     expect(respell('[[CLAUDE]]', before, t, 'index.md').text).toBe('[[Agents]]');
+  });
+});
+
+describe('merged ids (aliases)', () => {
+  // Two replicas each made a folder `memos2` and a dangling target `Someday`.
+  function merged(): NameTable {
+    const t = sample();
+    t.apply(createFolderRecord(f('m2a'), R, 'memos2'), 12);
+    t.apply(createNoteRecord(n('s1'), null, 'Someday'), 13);
+    t.apply(createNoteRecord(n('s2'), null, 'someday'), 14);
+    t.apply(createNoteRecord(n('s3'), null, 'Later'), 15);
+    // The later folder, under another name after the clash, and emptied first.
+    t.apply(createFolderRecord(f('m2b'), R, 'memos2 (2)'), 16);
+    expect(t.apply(mergeRecord(t.get(f('m2b'))!, f('m2a')), 17).ok).toBe(true);
+    expect(t.apply(mergeRecord(t.get(n('s2'))!, n('s1')), 18).ok).toBe(true);
+    return t;
+  }
+
+  it('resolves an alias to its survivor in every read', () => {
+    const t = merged();
+    expect(t.resolveAlias(n('s2'))).toBe(n('s1'));
+    expect(t.resolveAlias(n('s1'))).toBe(n('s1'));
+    expect(t.resolveAlias(n('unknown'))).toBe(n('unknown'));
+    expect(t.isAlias(n('s2'))).toBe(true);
+    expect(t.isAlias(n('s1'))).toBe(false);
+    expect(t.get(n('s2'))).toEqual(t.get(n('s1')));
+    expect(t.get(n('s2'))?.id).toBe(n('s1'));
+    expect(t.path(f('m2b'))).toBe('memos2');
+    expect(t.noteFor(n('s2'))).toBeUndefined(); // the survivor is unplaced
+    expect(t.lookup('memos2 (2)')).toBeUndefined();
+    expect(t.aliases().map((e) => [e.id, e.into])).toEqual([
+      [n('s2'), n('s1')],
+      [f('m2b'), f('m2a')],
+    ]);
+    expect(t.entries().some((e) => e.id === n('s2'))).toBe(false);
+    expect(t.unplacedNotes().map((e) => e.id)).toEqual([n('s1'), n('s3')]);
+    expect(t.danglingByKey('someday')).toEqual([n('s1')]);
+    // Once the survivor is placed, the alias finds it too.
+    t.apply(createNoteRecord(n('s1'), f('memos'), 'Someday'), 19);
+    expect(t.noteFor(n('s2'))).toBe(n('s1'));
+    expect(t.path(n('s2'))).toBe('memos/Someday.md');
+  });
+
+  it('follows aliases of aliases, and an earlier revision knows nothing of a later merge', () => {
+    const t = merged();
+    t.apply(mergeRecord(t.get(n('s1'))!, n('s3')), 19);
+    expect(t.resolveAlias(n('s2'))).toBe(n('s3'));
+    expect(t.get(n('s2'))?.name).toBe('Later');
+    expect(t.asOf(18).resolveAlias(n('s2'))).toBe(n('s1'));
+    expect(t.asOf(17).resolveAlias(n('s2'))).toBe(n('s2'));
+    expect(t.asOf(17).get(n('s2'))?.name).toBe('someday');
+  });
+
+  it('merges an id it has never seen: it is an alias at once', () => {
+    const t = merged();
+    expect(
+      t.apply(
+        mergeRecord({ id: f('fresh'), object: 'folder', parent: null, name: null }, f('m2a')),
+        19,
+      ).ok,
+    ).toBe(true);
+    expect(
+      t.apply(mergeRecord({ id: n('nope'), object: 'note', parent: null, name: 'x' }, n('s1')), 20)
+        .ok,
+    ).toBe(true);
+    expect(t.resolveAlias(f('fresh'))).toBe(f('m2a'));
+    expect(t.apply(createNoteRecord(n('kid'), f('fresh'), 'Kid'), 21).ok).toBe(true);
+    expect(t.path(n('kid'))).toBe('memos2/Kid.md');
+    expect(t.resolveAlias(n('nope'))).toBe(n('s1'));
+  });
+
+  it('puts a record made for a merged folder in its survivor', () => {
+    const t = merged();
+    expect(t.apply(createNoteRecord(n('late'), f('m2b'), 'Queued'), 19).ok).toBe(true);
+    expect(t.get(n('late'))?.parent).toBe(f('m2a'));
+    expect(t.path(n('late'))).toBe('memos2/Queued.md');
+    expect(t.apply(createNoteRecord(n('dup'), f('m2b'), 'queued'), 20)).toMatchObject({
+      ok: false,
+      reason: 'name-taken',
+      existing: n('late'),
+    });
+  });
+
+  it('renders a link to an alias as its survivor, and never reads one back', () => {
+    const t = merged();
+    t.apply(createNoteRecord(n('s1'), f('memos'), 'Someday'), 19);
+    const stored = `[[id:${n('s2')}#Plan|soon]] and [[id:${n('s1')}]]`;
+    const visible = render(stored, t);
+    expect(visible).toBe('[[Someday#Plan|soon]] and [[Someday]]');
+    const back = readBack(visible, t, n('index'));
+    expect(back).toEqual({
+      text: `[[id:${n('s1')}#Plan|soon]] and [[id:${n('s1')}]]`,
+      records: [],
+    });
+    // Stored text naming an alias reads back as its survivor.
+    expect(readBack(stored, t, n('index')).text).toBe(back.text);
+    expect(linkedIds(stored)).toEqual([n('s2'), n('s1')]);
+    expect(linkedIds(stored, t)).toEqual([n('s1')]);
+    expect(linkedIds(stored, t.asOf(17))).toEqual([n('s2'), n('s1')]);
+    // A link object to an alias leads to the survivor.
+    t.apply(createLinkRecord(l('soon'), R, 'Soon', n('s2')), 20);
+    expect(t.noteFor(l('soon'))).toBe(n('s1'));
+    expect(t.linksTo(n('s1')).map((e) => e.id)).toEqual([l('soon')]);
+    expect(readBack('[[Soon]]', t, n('index')).text).toBe(`[[id:${n('s1')}]]`);
+  });
+
+  describe('refusals, each leaving the table unchanged', () => {
+    const cases: [string, (t: NameTable) => NameRecord, object][] = [
+      ['a placed note', (t) => mergeRecord(t.get(n('a1'))!, n('s1')), { reason: 'invalid-merge' }],
+      [
+        'a link',
+        () => ({
+          op: 'merge',
+          id: l('claude'),
+          object: 'link',
+          parent: null,
+          name: null,
+          into: l('x'),
+        }),
+        { reason: 'invalid-record' },
+      ],
+      ['into itself', (t) => mergeRecord(t.get(n('s3'))!, n('s3')), { reason: 'invalid-merge' }],
+      ['into an alias', (t) => mergeRecord(t.get(n('s3'))!, n('s2')), { reason: 'invalid-merge' }],
+      [
+        'into the unknown',
+        (t) => mergeRecord(t.get(n('s3'))!, n('zzz')),
+        { reason: 'invalid-merge' },
+      ],
+      [
+        'into another kind',
+        (t) => ({ ...mergeRecord(t.get(n('s3'))!, n('s1')), into: f('memos') }),
+        { reason: 'invalid-record' },
+      ],
+      [
+        'into a deleted folder',
+        (t) => {
+          t.apply(createFolderRecord(f('gone'), R, 'gone'), t.revision + 1);
+          t.apply(deleteRecord(t.get(f('gone'))!), t.revision + 1);
+          return mergeRecord(t.get(f('m2a'))!, f('gone'));
+        },
+        { reason: 'invalid-merge' },
+      ],
+      [
+        'a folder with children',
+        (t) => mergeRecord(t.get(f('arch'))!, f('memos')),
+        { reason: 'folder-not-empty' },
+      ],
+      [
+        'an alias, again',
+        () => mergeRecord({ id: n('s2'), object: 'note', parent: null, name: null }, n('s3')),
+        { reason: 'merged', into: n('s1') },
+      ],
+      [
+        'any other record for an alias',
+        () => createNoteRecord(n('s2'), R, 'Revived'),
+        { reason: 'merged', into: n('s1') },
+      ],
+      [
+        'a stray `into`',
+        () => ({ ...createNoteRecord(n('new'), R, 'New'), into: n('s1') }),
+        { reason: 'invalid-record' },
+      ],
+    ];
+    for (const [title, make, expected] of cases) {
+      it(title, () => {
+        const t = merged();
+        const record = make(t);
+        const before = [t.entries(), t.aliases()];
+        const revision = t.revision;
+        expect(t.apply(record, revision + 1)).toMatchObject({ ok: false, ...expected });
+        expect(nameRecordProblem(record) === null).toBe(
+          (expected as { reason: string }).reason !== 'invalid-record',
+        );
+        expect(t.revision).toBe(revision);
+        expect([t.entries(), t.aliases()]).toEqual(before);
+      });
+    }
+  });
+});
+
+describe('reading back for a conversion or with excluded targets', () => {
+  it('takes dangling ids from danglingId, and keeps what keepTarget keeps', () => {
+    const t = sample();
+    const seen: [string, string][] = [];
+    const out = readBack('[[Some Day]] [[some day]] [[private/Diary]] [[Gamma]]', t, n('a2'), {
+      danglingId: (key, name) => {
+        seen.push([key, name]);
+        return derivedId('note', `test\0${key}`);
+      },
+      keepTarget: (target, source) => {
+        expect(source).toBe('memos/Alpha.md');
+        return target.startsWith('private/');
+      },
+    });
+    const dangling = derivedId('note', 'test\0some day');
+    expect(seen).toEqual([['some day', 'Some Day']]);
+    expect(out.text).toBe(
+      `[[id:${dangling}]] [[id:${dangling}]] [[private/Diary]] [[id:${n('g')}]]`,
+    );
+    expect(out.records).toEqual([createNoteRecord(dangling, null, 'Some Day')]);
+  });
+
+  it('derives the same id from the same seed, and a different one from another', () => {
+    const a = derivedId('note', 'somememos-v1\0memos/a.md');
+    expect(a).toMatch(/^n_[0-9a-hjkmnp-tv-z]{16}$/);
+    expect(derivedId('note', 'somememos-v1\0memos/a.md')).toBe(a);
+    expect(derivedId('note', 'somememos-v1\0memos/b.md')).not.toBe(a);
+    expect(derivedId('folder', 'x')).toMatch(/^f_/);
+  });
+
+  it('hashes like Web Crypto', async () => {
+    const texts = ['', 'abc', 'é🌱'.repeat(40), 'x'.repeat(55), 'y'.repeat(64), 'z'.repeat(119)];
+    for (const text of texts) {
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+      const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+      expect(sha256HexSync(text)).toBe(hex);
+    }
   });
 });

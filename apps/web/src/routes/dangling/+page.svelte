@@ -2,7 +2,7 @@
   import type { engine } from '@somememos/core';
   import { resolve } from '$app/paths';
   import EmptyBrain from '#lib/components/EmptyBrain.svelte';
-  import { brain, host } from '#lib/ui/brain.svelte.ts';
+  import { brain, changed, host } from '#lib/ui/brain.svelte.ts';
   import { errorMessage } from '#lib/ui/errors.ts';
   import { danglingNotePath, encodeNotePath } from '#lib/ui/paths.ts';
   import { plural } from '#lib/ui/format.ts';
@@ -14,17 +14,33 @@
   let items = $state<DanglingCount[] | null>(null);
   let error = $state<string | null>(null);
 
+  /** Other names whose note was deleted: they lead nowhere until removed. */
+  let broken = $state<engine.LinkObjectView[]>([]);
+  let brokenError = $state<string | null>(null);
+
   $effect(() => {
     void brain.revision;
     void (async () => {
       try {
-        items = await (await host()).engine.danglingLinks();
+        const h = await host();
+        items = await h.engine.danglingLinks();
+        broken = await h.engine.brokenLinks();
         error = null;
       } catch (e) {
         error = errorMessage(e);
       }
     })();
   });
+
+  async function removeBroken(path: string) {
+    brokenError = null;
+    try {
+      await (await host()).engine.deleteLink(path, { message: null });
+      await changed();
+    } catch (e) {
+      brokenError = errorMessage(e);
+    }
+  }
 </script>
 
 <svelte:head>
@@ -45,10 +61,10 @@
   <p class="card">Every link points to a note that exists.</p>
 {:else if items}
   <ol class="dangling" aria-label="Links to notes not written yet">
-    {#each items.slice(0, shown) as item (item.key)}
-      {@const path = danglingNotePath(item.key, brain.roles)}
+    {#each items.slice(0, shown) as item (item.id)}
+      {@const path = danglingNotePath(item.name, brain.roles)}
       <li>
-        <span class="key">{item.key}</span>
+        <span class="key">{item.name}</span>
         <span class="count">{plural(item.count, 'note links', 'notes link')} here</span>
         {#if path}
           <a class="button" href={resolve('/edit/[...path]', { path: encodeNotePath(path) })}>
@@ -65,7 +81,35 @@
   <p class="hint" role="status">Loading…</p>
 {/if}
 
+{#if broken.length > 0}
+  <section class="broken" aria-labelledby="broken-title">
+    <h2 id="broken-title">Names that lead nowhere</h2>
+    <p class="hint">
+      Other names of notes that were deleted. Opening one finds nothing; remove the ones you don’t
+      need.
+    </p>
+    {#if brokenError}<p class="notice error" role="alert">{brokenError}</p>{/if}
+    <ul class="dangling" data-testid="broken-names">
+      {#each broken as link (link.id)}
+        <li>
+          <span class="key"><code>{link.path}</code></span>
+          <button type="button" onclick={() => removeBroken(link.path)}>Remove</button>
+        </li>
+      {/each}
+    </ul>
+  </section>
+{/if}
+
 <style>
+  .broken {
+    margin-top: var(--space-5);
+  }
+
+  .broken h2 {
+    font-size: 1.05rem;
+    margin: 0 0 var(--space-1);
+  }
+
   .dangling {
     margin: 0;
     padding: 0;

@@ -1,6 +1,6 @@
 {
   "name": "@somememos/core",
-  "version": "0.6.5",
+  "version": "0.7.0",
   "private": true,
   "description": "Isomorphic somememos logic: TimeScore, chunking, links, indexing, ranking, the engine, evaluation.",
   "license": "Apache-2.0",
@@ -19,6 +19,9 @@
     },
     "./testing/brain": {
       "source": "./src/testing/index.ts"
+    },
+    "./testing/bench": {
+      "source": "./src/engine/bench.testing.ts"
     }
   },
   "files": [

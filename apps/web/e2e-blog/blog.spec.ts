@@ -67,6 +67,8 @@ test.describe('without JavaScript', () => {
     // The private memo's link is plain text, and its path appears nowhere.
     await expect(page.getByRole('link', { name: 'baking-log' })).toHaveCount(0);
     expect(await page.content()).not.toContain('memos/');
+    // Notes are stored with links by id: no id ever reaches a public page.
+    expect(await page.content()).not.toMatch(/id:|post:|[nfl]_[0-9a-z]{16}/);
     expect(await page.locator('script').count()).toBe(0);
     await expectNoHorizontalScroll(page);
     // Code and tables scroll inside themselves on a narrow screen.

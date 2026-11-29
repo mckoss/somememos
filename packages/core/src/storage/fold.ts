@@ -2,57 +2,37 @@
 // IMPLEMENTATION.md task 1.3). Pure logic over the storage interfaces.
 //
 // Each event adds value 1 to the log score of its (item, kind, half-life),
-// unweighted. Rename records move an item's scores to its new name. Entries
-// are folded in seq order, batch by batch; each batch is written together
-// with the new cursor in one atomic `applyFold`, so a crash never counts an
-// entry twice and the next fold resumes where the last one committed.
-//
-// Renames and late events. A rename record (item → to, at time r) applies to
-// an event for `item` dated at or before r, whatever order they arrive in:
-// an event that arrives after the rename (from sync, or an import) but
-// happened before it lands on `to`, following chains of renames. An event
-// dated after the rename stays on `item`, which then names a new note (a path
-// reused after a rename, or a link that dangles again).
-//
-// Arrival order never matters. A rename record that arrives after an entry
-// dated later than it (a rename that comes through sync, or an import) may
-// apply to some events already folded under its old name and not to others,
-// which one `move` cannot express. When a batch holds such a rename, the
-// stored scores are replaced, in one atomic batch checked against the
-// cursor, by the whole log folded canonically instead: every
-// event resolved through every rename record by time, renames applied as no
-// moves. So an incremental fold, a rebuild and every synced copy holding the
-// same entries agree, whatever order each received them in. A rename logged
-// locally is dated now, after everything before it, and folds as a move.
-//
-// Ties are part of the rule (./renames.ts): renames at the same second are
-// simultaneous and never chain into each other, and of several renames of
-// one item at one second the smallest id applies. Moves applied one by one
-// are not simultaneous, so a rename that interacts with an earlier rename of
-// the same second (it starts where that one ends, or it renames the same
-// item and has the smaller id) also refolds (`outOfOrderRename`). Nothing
-// here uses `seq`, which differs on every copy, to decide where an event
-// lands.
+// unweighted, where the item is the event's note id. Name entries carry no
+// score: a rename changes a name, never an id, so nothing ever moves a score
+// (PLAN.md section 4, "Identity"). They advance the cursor and are otherwise
+// skipped. Entries are folded in seq order, batch by batch; each batch is
+// written together with the new cursor in one atomic `applyFold`, so a crash
+// never counts an entry twice and the next fold resumes where the last one
+// committed.
 //
 // The burst rule (`burstWindow`, ./burst.ts). Of one item's events of one
 // kind, an event counts only if it is at least the window after the last
-// counted one; the item is the one the event lands on after renames. The
-// canonical fold decides this over the whole log at once (`countBursts`). An
-// incremental fold decides each event from the last counted time of its
-// (item, kind), which the score store keeps beside the scores (`'last'` ops,
-// `ScoreStore.burstState`; moved by a rename's `move`). That is exact as long
-// as each group's events arrive in time order, which they do for events
-// logged locally. Two things can break it, and each makes the fold replace
-// the scores with a canonical refold, exactly as an out-of-order rename does: an
-// event dated before its group's last counted one (a late event from sync or
-// an import), and a rename onto an item that already has events of a kind
-// the old item has too (the two histories interleave in time). So the
-// result is still a function of the set of entries, never of their arrival
-// order. The cost of a refold is one pass over the whole log; at personal
-// scale that is a fraction of a second, and it happens only when a late
-// event lands on a note that has a later counted event of the same kind.
-// With a window of 0 none of this runs and folding is exactly as without
-// the rule.
+// counted one. The canonical fold decides this over the whole log at once
+// (`countBursts`). An incremental fold decides each event from the last
+// counted time of its (item, kind), which the score store keeps beside the
+// scores (`'last'` ops, `ScoreStore.burstState`). That is exact as long as
+// each group's events arrive in time order, which they do for events logged
+// locally. An event dated before its group's last counted one (a late event
+// from sync or an import) breaks it, and makes the fold replace the scores
+// with a canonical refold of the whole log, in one atomic batch checked
+// against the cursor. So the result is a function of the set of events, never
+// of their arrival order. With a window of 0 none of this runs.
+//
+// Merged ids (PLAN.md section 4: the server merges two replicas' dangling
+// targets for one name, the later an alias of the first). Events logged
+// against the alias keep its id: the log is append-only. With `resolve`, each
+// event counts for the note its item resolves to, so the survivor's scores
+// hold both histories, folded as one item: one burst rule over both ids (two
+// edits within the window, one under each id, count once), combined per kind
+// and half-life with logsumexp, unweighted. A merge is a change of `resolve`,
+// so it refolds the whole log (`foldWithNames`), as the burst rule needs:
+// the result is a function of the events and the merges, never of the order
+// they arrived in. An alias keeps no scores of its own.
 //
 // Within a batch, contributions to the same score are summed with
 // `timescore.combineAll` before they are combined into the stored score with
@@ -62,8 +42,8 @@
 import { HALF_LIVES } from '../timescore/halfLives.js';
 import { EVENT_KINDS, type EventKind } from '../timescore/kinds.js';
 import { combineAll, eventScore } from '../timescore/timescore.js';
+import type { NameView } from '../names/table.js';
 import { assertValidBurstWindow, burstDecision, burstKey, countBursts } from './burst.js';
-import { RenameIndex } from './renames.js';
 import {
   BurstWindowMismatchError,
   FoldConflictError,
@@ -71,17 +51,13 @@ import {
   type EventLog,
   type HalfLives,
   type LogEntry,
+  type MetaStore,
+  type NoteId,
   type ScoreOp,
   type ScoreStore,
   type StoredEvent,
-  type StoredRename,
 } from './types.js';
-import {
-  assertValidHalfLives,
-  compareStrings,
-  foldBurstWindow,
-  sameHalfLives,
-} from './validate.js';
+import { assertValidHalfLives, foldBurstWindow, sameHalfLives } from './validate.js';
 
 export interface FoldPendingOptions {
   /** Half-lives in seconds, by name. Default `timescore.HALF_LIVES`. */
@@ -110,20 +86,23 @@ export interface FoldPendingOptions {
   readonly maxConflictRetries?: number;
   /**
    * Start by replacing the stored scores with the canonical fold of the
-   * whole log, in one atomic batch: every event resolved through every
-   * rename record by time, renames as no moves. `rebuildScores` folds this
-   * way. Entries appended meanwhile then fold incrementally. `batchSize`
-   * does not apply to the canonical batch (its ops are per item, not per
-   * event).
+   * whole log, in one atomic batch. `rebuildScores` folds this way. Entries
+   * appended meanwhile then fold incrementally. `batchSize` does not apply to
+   * the canonical batch (its ops are per item, not per event).
    */
   readonly canonical?: boolean;
+  /**
+   * The note an event's item counts for (an alias's survivor; see the top of
+   * this file). Default: the item itself. Folding with a different `resolve`
+   * than the stored scores were folded with needs a canonical refold
+   * (`foldWithNames` does that).
+   */
+  readonly resolve?: (item: NoteId) => NoteId;
 }
 
 export interface FoldResult {
   /** Events folded by this call. */
   readonly events: number;
-  /** Rename records applied by this call. */
-  readonly renames: number;
   /** The stored cursor afterwards: the seq of the last entry folded. */
   readonly cursor: number;
   /** Batches this call committed. */
@@ -131,9 +110,8 @@ export interface FoldResult {
   /** True when stored scores were refolded because the half-lives or the burst window changed. */
   readonly rebuilt: boolean;
   /**
-   * True when an out-of-order rename record, or (with the burst rule) a late
-   * event, made this call replace the scores with the whole log folded canonically
-   * (see the top of this file).
+   * True when (with the burst rule) a late event made this call replace the
+   * scores with the whole log folded canonically (see the top of this file).
    */
   readonly refolded?: boolean;
   /** How many batches were discarded because another folder got there first. */
@@ -152,7 +130,6 @@ interface BatchPlan {
   readonly ops: ScoreOp[];
   readonly toCursor: number;
   readonly events: number;
-  readonly renames: number;
   /** Events the burst rule dropped. */
   readonly collapsed: number;
 }
@@ -162,14 +139,14 @@ class Contributions {
   private readonly halfLives: HalfLives;
   private readonly names: readonly string[];
   // item -> "kind\0halfLife" -> contributions
-  private pending = new Map<string, Map<string, number[]>>();
+  private pending = new Map<NoteId, Map<string, number[]>>();
 
   constructor(halfLives: HalfLives, names: readonly string[]) {
     this.halfLives = halfLives;
     this.names = names;
   }
 
-  add(item: string, kind: EventKind, time: number): void {
+  add(item: NoteId, kind: EventKind, time: number): void {
     let byKey = this.pending.get(item);
     if (!byKey) this.pending.set(item, (byKey = new Map()));
     for (const name of this.names) {
@@ -191,165 +168,105 @@ class Contributions {
   }
 }
 
-/**
- * A batch without the burst rule: every event counts. With `canonical`,
- * `known` holds every rename and renames are no moves; otherwise it holds
- * the renames folded before this batch, and each rename is a move.
- */
+const isEvent = (e: LogEntry): e is StoredEvent => e.kind !== 'name';
+
+/** A batch without the burst rule: every event counts. */
 function plainBatch(
   entries: readonly LogEntry[],
-  known: RenameIndex,
-  canonical: boolean,
   halfLives: HalfLives,
   names: readonly string[],
+  resolve: (item: NoteId) => NoteId,
 ): BatchPlan {
   const ops: ScoreOp[] = [];
   const pending = new Contributions(halfLives, names);
   let events = 0;
-  let renames = 0;
   for (const entry of entries) {
-    if (entry.kind === 'rename') {
-      if (!canonical) {
-        pending.flush(ops);
-        ops.push({ type: 'move', from: entry.item, to: entry.to });
-        known.add(entry);
-      }
-      renames++;
-      continue;
-    }
-    pending.add(known.resolve(entry.item, entry.time), entry.kind, entry.time);
+    if (!isEvent(entry)) continue;
+    pending.add(resolve(entry.item), entry.kind, entry.time);
     events++;
   }
   pending.flush(ops);
   const toCursor = (entries[entries.length - 1] as LogEntry).seq;
-  return { ops, toCursor, events, renames, collapsed: 0 };
+  return { ops, toCursor, events, collapsed: 0 };
 }
 
 /**
- * The canonical fold of the whole log as one batch (`reset`): every event
- * resolved through every rename record by time (./renames.ts), renames as no
- * moves, and, with a burst window, only the events `countBursts` counts,
- * with each group's last counted time. Applied atomically in place of the
- * stored scores, so no other folder ever sees, or builds on, a partial
- * refold. The ops are one per (item, kind, half-life), however long the log.
+ * The canonical fold of the whole log as one batch (`reset`): every event,
+ * and, with a burst window, only the events `countBursts` counts, with each
+ * group's last counted time. Applied atomically in place of the stored
+ * scores, so no other folder ever sees, or builds on, a partial refold. The
+ * ops are one per (item, kind, half-life), however long the log.
  */
 async function canonicalBatch(
   log: EventLog,
   window: number,
   halfLives: HalfLives,
   names: readonly string[],
+  resolve: (item: NoteId) => NoteId,
 ): Promise<BatchPlan> {
   const all = await log.readAfter(0);
-  const known = new RenameIndex();
-  for (const e of all) if (e.kind === 'rename') known.add(e);
-  const events = all.filter((e): e is StoredEvent => e.kind !== 'rename');
-  const items = events.map((e) => known.resolve(e.item, e.time));
+  const events = all.filter(isEvent).map((e) => ({ ...e, item: resolve(e.item) }));
   const counted =
     window > 0
       ? countBursts(
-          events.map((e, i) => ({ key: burstKey(e.kind, items[i] as string), time: e.time })),
+          events.map((e) => ({ key: burstKey(e.kind, e.item), time: e.time })),
           window,
         ).counted
       : null;
   const ops: ScoreOp[] = [];
   const pending = new Contributions(halfLives, names);
-  const last = new Map<string, { item: string; kind: EventKind; time: number }>();
+  const last = new Map<string, { item: NoteId; kind: EventKind; time: number }>();
   let collapsed = 0;
   events.forEach((e, i) => {
     if (counted && !counted[i]) {
       collapsed++;
       return;
     }
-    const item = items[i] as string;
-    pending.add(item, e.kind, e.time);
+    pending.add(e.item, e.kind, e.time);
     if (counted) {
-      const key = burstKey(e.kind, item);
+      const key = burstKey(e.kind, e.item);
       const was = last.get(key);
-      if (!was || was.time < e.time) last.set(key, { item, kind: e.kind, time: e.time });
+      if (!was || was.time < e.time) last.set(key, { item: e.item, kind: e.kind, time: e.time });
     }
   });
   pending.flush(ops);
   for (const { item, kind, time } of last.values()) ops.push({ type: 'last', item, kind, time });
-  return {
-    ops,
-    toCursor: all.at(-1)?.seq ?? 0,
-    events: events.length,
-    renames: all.length - events.length,
-    collapsed,
-  };
+  return { ops, toCursor: all.at(-1)?.seq ?? 0, events: events.length, collapsed };
 }
 
 /**
  * An incremental batch with the burst rule, deciding each event from the
  * stored last counted time of its (item, kind) (`burstDecision`). Returns
  * `'refold'` when that cannot be exact: an event dated before its group's
- * last counted event (it arrived late, through sync or an import), or a
- * rename that merges two items that both have events of one kind.
+ * last counted event (it arrived late, through sync or an import).
  */
 async function incrementalBurstBatch(
-  entries: readonly LogEntry[],
-  known: RenameIndex,
+  raw: readonly LogEntry[],
   scores: ScoreStore,
   window: number,
   halfLives: HalfLives,
   names: readonly string[],
+  resolve: (item: NoteId) => NoteId,
 ): Promise<BatchPlan | 'refold'> {
+  const entries = raw.map((e) => (isEvent(e) ? { ...e, item: resolve(e.item) } : e));
   const state = new Map<string, number>(); // burstKey -> last counted time
-  const loaded = new Set<string>();
-  const load = async (items: Iterable<string>): Promise<void> => {
-    const want = [...new Set(items)].filter((i) => !loaded.has(i));
-    if (want.length === 0) return;
-    for (const item of want) loaded.add(item);
-    for (const [item, kinds] of await scores.burstState(want)) {
+  const items = [...new Set(entries.filter(isEvent).map((e) => e.item))];
+  if (items.length > 0) {
+    for (const [item, kinds] of await scores.burstState(items)) {
       for (const kind of EVENT_KINDS) {
         const t = kinds[kind];
         if (t !== undefined) state.set(burstKey(kind, item), t);
       }
     }
-  };
-  // Prefetch what the batch most likely touches; anything else loads on demand.
-  const guess: string[] = [];
-  for (const e of entries) {
-    guess.push(e.item);
-    if (e.kind === 'rename') guess.push(e.to);
-    else guess.push(known.resolve(e.item, e.time));
   }
-  await load(guess);
-
   const ops: ScoreOp[] = [];
   const pending = new Contributions(halfLives, names);
-  const dirty = new Map<string, { item: string; kind: EventKind }>();
-  const flush = (): void => {
-    pending.flush(ops);
-    for (const [key, { item, kind }] of dirty) {
-      ops.push({ type: 'last', item, kind, time: state.get(key) as number });
-    }
-    dirty.clear();
-  };
+  const dirty = new Map<string, { item: NoteId; kind: EventKind }>();
   let events = 0;
-  let renames = 0;
   let collapsed = 0;
   for (const entry of entries) {
-    if (entry.kind === 'rename') {
-      flush();
-      await load([entry.item, entry.to]);
-      for (const kind of EVENT_KINDS) {
-        const from = burstKey(kind, entry.item);
-        const to = burstKey(kind, entry.to);
-        const lf = state.get(from);
-        if (lf === undefined) continue;
-        if (state.has(to)) return 'refold';
-        state.set(to, lf);
-        state.delete(from);
-      }
-      ops.push({ type: 'move', from: entry.item, to: entry.to });
-      known.add(entry);
-      renames++;
-      continue;
-    }
-    const item = known.resolve(entry.item, entry.time);
-    await load([item]);
-    const key = burstKey(entry.kind, item);
+    if (!isEvent(entry)) continue;
+    const key = burstKey(entry.kind, entry.item);
     const decision = burstDecision(state.get(key), entry.time, window);
     if (decision === 'late') return 'refold';
     events++;
@@ -358,12 +275,15 @@ async function incrementalBurstBatch(
       continue;
     }
     state.set(key, entry.time);
-    dirty.set(key, { item, kind: entry.kind });
-    pending.add(item, entry.kind, entry.time);
+    dirty.set(key, { item: entry.item, kind: entry.kind });
+    pending.add(entry.item, entry.kind, entry.time);
   }
-  flush();
+  pending.flush(ops);
+  for (const [key, { item, kind }] of dirty) {
+    ops.push({ type: 'last', item, kind, time: state.get(key) as number });
+  }
   const toCursor = (entries[entries.length - 1] as LogEntry).seq;
-  return { ops, toCursor, events, renames, collapsed };
+  return { ops, toCursor, events, collapsed };
 }
 
 /**
@@ -374,11 +294,10 @@ async function incrementalBurstBatch(
  *
  * The invariant every committed state keeps: the stored scores at cursor `c`
  * are the canonical fold of the log's entries through seq `c`. An
- * incremental batch keeps it only when its renames can fold as moves
- * (`outOfOrderRename`) and its events can be decided from the burst state;
- * otherwise, and when the half-lives or burst window changed, the fold
- * replaces the scores with the canonical fold of the whole log in one
- * atomic batch (`canonicalBatch`), checked against the cursor like any
+ * incremental batch keeps it whenever its events can be decided from the
+ * burst state; otherwise, and when the half-lives or burst window changed,
+ * the fold replaces the scores with the canonical fold of the whole log in
+ * one atomic batch (`canonicalBatch`), checked against the cursor like any
  * other. A refold is never split into batches, and never follows a separate
  * `clear()`, so a concurrent folder's batch cannot land between its steps.
  */
@@ -397,9 +316,9 @@ export async function foldPending(
   }
   const maxRetries = options.maxConflictRetries ?? 1000;
   const names = Object.keys(halfLives);
+  const resolve = options.resolve ?? ((item: NoteId) => item);
 
   let events = 0;
-  let renames = 0;
   let batches = 0;
   let conflicts = 0;
   let collapsed = 0;
@@ -427,14 +346,13 @@ export async function foldPending(
     let batch: BatchPlan | 'refold';
     let reset = false;
     if (canonical) {
-      batch = await canonicalBatch(log, window, halfLives, names);
+      batch = await canonicalBatch(log, window, halfLives, names, resolve);
       reset = true;
     } else {
       const entries = await log.readAfter(state.cursor, { limit: batchSize });
       if (entries.length === 0) {
         return {
           events,
-          renames,
           cursor: state.cursor,
           batches,
           rebuilt,
@@ -443,16 +361,10 @@ export async function foldPending(
           ...(window > 0 ? { collapsed } : {}),
         };
       }
-      if (await outOfOrderRename(log, state.cursor, entries)) {
-        batch = 'refold';
-      } else {
-        const known = new RenameIndex();
-        for (const r of await log.renames({ throughSeq: state.cursor })) known.add(r);
-        batch =
-          window > 0
-            ? await incrementalBurstBatch(entries, known, scores, window, halfLives, names)
-            : plainBatch(entries, known, false, halfLives, names);
-      }
+      batch =
+        window > 0
+          ? await incrementalBurstBatch(entries, scores, window, halfLives, names, resolve)
+          : plainBatch(entries, halfLives, names, resolve);
     }
     if (batch === 'refold') {
       canonical = true;
@@ -479,12 +391,10 @@ export async function foldPending(
     if (reset) {
       // The canonical fold replaced everything: it counts the whole log.
       events = batch.events;
-      renames = batch.renames;
       collapsed = batch.collapsed;
       canonical = false;
     } else {
       events += batch.events;
-      renames += batch.renames;
       collapsed += batch.collapsed;
     }
     batches++;
@@ -492,57 +402,9 @@ export async function foldPending(
 }
 
 /**
- * True when folding the renames among `entries` (the batch after `cursor`)
- * as moves, in arrival order, could give other scores than the canonical
- * rule (./renames.ts). A move is exact when the rename is dated at or after
- * every entry before it, and no rename before it at the same second
- * interacts with it, since renames at one second are simultaneous while
- * moves are not. Two such renames interact when this one starts where the
- * earlier one ends (moving it would carry the earlier one's history
- * further), or when both rename one item and this one has the smaller id
- * (it, not the earlier one, is the rename that applies). Renames at one
- * second that touch other items commute, so their arrival order never matters.
- */
-async function outOfOrderRename(
-  log: EventLog,
-  cursor: number,
-  entries: readonly LogEntry[],
-): Promise<boolean> {
-  const firstRename = entries.findIndex((e) => e.kind === 'rename');
-  if (firstRename < 0) return false;
-  let latest = -Infinity;
-  /** Renames dated `latest`, in arrival order. */
-  let sameSecond: StoredRename[] = [];
-  const see = (e: LogEntry): void => {
-    if (e.time > latest) {
-      latest = e.time;
-      sameSecond = [];
-    }
-    if (e.kind === 'rename' && e.time === latest) sameSecond.push(e);
-  };
-  if (cursor > 0) {
-    for (const e of await log.readAfter(0, { limit: cursor })) if (e.seq <= cursor) see(e);
-  }
-  for (const e of entries) {
-    if (e.kind === 'rename') {
-      if (e.time < latest) return true;
-      if (e.time === latest) {
-        for (const r of sameSecond) {
-          if (r.to === e.item) return true;
-          if (r.item === e.item && compareStrings(e.id, r.id) < 0) return true;
-        }
-      }
-    }
-    see(e);
-  }
-  return false;
-}
-
-/**
  * Replaces the stored scores with the whole log folded again, canonically
- * and atomically: each event lands where the rename records say by time,
- * whatever order the log holds them in, so every copy with the same entries
- * gets the same scores. Entries appended meanwhile are folded after it.
+ * and atomically, so every copy with the same events gets the same scores.
+ * Entries appended meanwhile are folded after it.
  */
 export async function rebuildScores(
   log: EventLog,
@@ -551,4 +413,46 @@ export async function rebuildScores(
 ): Promise<FoldResult> {
   const result = await foldPending(log, scores, { ...options, canonical: true });
   return { ...result, rebuilt: true };
+}
+
+/** Derived meta: the merges the stored scores were folded with (`foldWithNames`). */
+export const META_FOLD_ALIASES = 'fold.aliases';
+
+/** The note merges a view holds, as one string: alias:survivor, sorted. */
+function mergesOf(view: NameView): string {
+  return view
+    .aliases()
+    .filter((a) => a.object === 'note')
+    .map((a) => `${a.id}:${view.resolveAlias(a.id)}`)
+    .sort()
+    .join(',');
+}
+
+/**
+ * Folds the log with each event counting for the note its item resolves to
+ * in `view` (see the top of this file), recording in `indexMeta` (derived
+ * meta, cleared with the scores) which merges the scores hold. When the
+ * merges changed since, the whole log is refolded canonically. `canonical`
+ * in `options` refolds in any case.
+ */
+export async function foldWithNames(
+  log: EventLog,
+  scores: ScoreStore,
+  indexMeta: MetaStore,
+  view: NameView,
+  options: FoldPendingOptions = {},
+): Promise<FoldResult> {
+  const merges = mergesOf(view);
+  const stored = (await indexMeta.get(META_FOLD_ALIASES)) ?? '';
+  const state = await scores.foldState();
+  // Scores with nothing folded yet hold no merges, whatever was recorded.
+  const changed = merges !== stored && state.cursor > 0;
+  const resolve = (item: NoteId) => view.resolveAlias(item);
+  const result = await foldPending(log, scores, {
+    ...options,
+    resolve,
+    ...(changed ? { canonical: true } : {}),
+  });
+  if (merges !== stored) await indexMeta.set(META_FOLD_ALIASES, merges);
+  return changed ? { ...result, rebuilt: true } : result;
 }

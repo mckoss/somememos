@@ -1,22 +1,45 @@
-// The brain inside the worker: the two databases, the stores, the content
-// store and the engine, and the host operations the page can't do through
-// the engine (import, config, reset). ./worker.ts wires it to messages;
-// where the databases live (OPFS or memory) is a `DatabaseProvider`.
+// The brain inside the worker: the two databases, the stores, the text store
+// (each note's stored form by id, beside the event log) and the engine, and
+// the host operations the page can't do through the engine (import, export,
+// config, reset, the upgrade from version 1). ./worker.ts wires it to
+// messages; where the databases live (OPFS or memory) is a
+// `DatabaseProvider`.
+//
+// Opening: the stores first (a version 1 file is converted in place there,
+// in one transaction; ./upgrade.ts is the app's side of that), then the text
+// store, then `refreshNames` (the names history is empty after a conversion).
 //
 // Every request runs one at a time, in arrival order, whichever tab sent it.
 // An import holds that queue from `importBegin` to `importEnd`, so nothing
 // indexes a half-written import (an idle import is abandoned after
 // `IMPORT_IDLE_MS`, so a closed tab can't hold the brain forever).
 
-import { engine, markdown, storage, type indexing } from '@somememos/core';
+import { engine, markdown, names, storage, type indexing } from '@somememos/core';
 import {
-  createSqliteContentStore,
   createSqliteStores,
+  createSqliteTextStore,
+  eventsSchemaVersion,
   type SqlDriver,
+  type SqliteStores,
 } from '@somememos/sqlite-store';
 import type { ImportFile } from './host.ts';
+import { importNotes, type ImportRename, type ImportedFile } from './import-notes.ts';
 import { ENGINE_METHODS, type EngineMethod, type Target, type WorkerStorage } from './protocol.ts';
-import { SyncController, type SyncEventMessage } from './sync-controller.ts';
+import {
+  META_CONNECTION,
+  META_LAST_BRAIN,
+  SyncController,
+  type SyncControllerDeps,
+  type SyncEventMessage,
+} from './sync-controller.ts';
+import {
+  META_UPGRADE,
+  noteUpgrade,
+  settleUpgrade,
+  upgradeNotice,
+  upgradeRecord,
+  type UpgradeNotice,
+} from './upgrade.ts';
 import { ZipWriter } from './zip.ts';
 
 /** The event log's name inside an export archive, beside the notes. */
@@ -44,10 +67,21 @@ interface ActiveImport {
   readonly id: number;
   /** True when the brain held no notes at `importBegin`: this import is the baseline. */
   readonly baseline: boolean;
-  imported: number;
+  /** Files received so far, named and written at `importEnd` (all names first, then the texts). */
+  readonly files: ImportedFile[];
+  /** Paths received, so a path sent twice in one import is taken once. */
+  readonly paths: Set<string>;
   skipped: number;
   idle: ReturnType<typeof setTimeout> | undefined;
   release(): void;
+}
+
+/** What `importEnd` returns (`ImportResult` in ./host.ts). */
+export interface ImportEndResult {
+  readonly imported: number;
+  readonly skipped: number;
+  readonly renamed: ImportRename[];
+  readonly index: indexing.IndexSummary;
 }
 
 export interface BrainServiceOptions {
@@ -55,13 +89,20 @@ export interface BrainServiceOptions {
   readonly origin?: string;
   /** Receives sync status changes, to pass to the page. */
   readonly emit?: (event: SyncEventMessage) => void;
+  /** For tests: the network, the timers and the schedule sync uses. */
+  readonly sync?: Pick<SyncControllerDeps, 'fetch' | 'timers' | 'schedule'>;
 }
 
 /** Engine calls after which the brain may have something new to sync. */
 const CHANGE_METHODS: ReadonlySet<string> = new Set([
   'saveNote',
-  'renameNote',
+  'saveStored',
+  'move',
   'deleteNote',
+  'deleteFolder',
+  'createLink',
+  'retargetLink',
+  'deleteLink',
   'commit',
   'importLog',
   'ensureDiary',
@@ -86,15 +127,30 @@ export async function openBrainService(
   provider: DatabaseProvider,
   options: BrainServiceOptions = {},
 ): Promise<BrainService> {
-  let stores!: ReturnType<typeof createSqliteStores>;
+  let stores!: SqliteStores;
   let events!: SqlDriver;
-  let content!: storage.ContentStore;
+  let text!: storage.NoteTextStore;
   let config!: storage.BrainConfig;
   let current!: engine.Engine;
+
+  const makeEngine = (): engine.Engine =>
+    engine.createEngine({
+      stores,
+      text,
+      config,
+      // A folder move rewrote role patterns: keep the new config (it reaches
+      // the server and the other devices as a shared-config change).
+      onConfigChange: async (next) => {
+        config = next;
+        await stores.meta.set(META_CONFIG, storage.serializeBrainConfig(next));
+      },
+    });
 
   const openAll = async (): Promise<void> => {
     const dbs = provider.open();
     try {
+      // A version 1 file: decide what sync must do before it is converted.
+      if (eventsSchemaVersion(dbs.events) === 1) await noteUpgrade(dbs.events);
       stores = createSqliteStores({ events: dbs.events, index: dbs.index });
     } catch (error) {
       dbs.events.close();
@@ -102,7 +158,9 @@ export async function openBrainService(
       throw error;
     }
     events = dbs.events;
-    content = createSqliteContentStore(dbs.events);
+    // After the stores: they create (or convert) the table it lives in.
+    text = createSqliteTextStore(dbs.events);
+    await storage.refreshNames(stores.events, stores.names);
     const saved = await stores.meta.get(META_CONFIG);
     if (saved === undefined) {
       config = storage.defaultBrainConfig(storage.newId());
@@ -111,8 +169,19 @@ export async function openBrainService(
       config = storage.parseBrainConfig(JSON.parse(saved), 'the saved second brain config');
     }
     // A config change interrupted before its re-index finished is finished now.
-    await engine.reconcileConfig({ stores, content, config });
-    current = engine.createEngine({ stores, content, config });
+    await engine.reconcileConfig({ stores, text, config });
+    current = makeEngine();
+    // The conversion stores the notes' text but indexes nothing: without a
+    // first index pass the converted notes are in no list, search or link
+    // index. Run it here, as a baseline (no events), until it has run once.
+    if (
+      stores.storedV1Conversion() !== null &&
+      (await current.status()).firstIndexedAt === null &&
+      (await text.list()).length > 0
+    ) {
+      await current.index();
+    }
+    await settleUpgrade(stores.meta, async () => (await current.status()).changes);
   };
 
   await openAll();
@@ -138,6 +207,7 @@ export async function openBrainService(
   const endImport = (imp: ActiveImport): void => {
     if (imp.idle !== undefined) clearTimeout(imp.idle);
     if (active === imp) active = undefined;
+    imp.files.length = 0;
     imp.release();
   };
   const activeImport = (id: unknown): ActiveImport => {
@@ -151,11 +221,12 @@ export async function openBrainService(
         let release!: () => void;
         const held = new Promise<void>((r) => (release = r));
         try {
-          const baseline = (await content.list()).length === 0;
+          const baseline = (await text.list()).length === 0;
           const imp: ActiveImport = {
             id: nextImport++,
             baseline,
-            imported: 0,
+            files: [],
+            paths: new Set(),
             skipped: 0,
             idle: undefined,
             release,
@@ -171,10 +242,7 @@ export async function openBrainService(
       });
     });
 
-  const importChunk = async (
-    id: unknown,
-    files: unknown,
-  ): Promise<{ imported: number; skipped: number }> => {
+  const importChunk = (id: unknown, files: unknown): { imported: number; skipped: number } => {
     const imp = activeImport(id);
     if (!Array.isArray(files)) invalid('files must be an array');
     touch(imp);
@@ -182,68 +250,92 @@ export async function openBrainService(
     const now = storage.unixNow();
     let imported = 0;
     let skipped = 0;
-    events.exec('BEGIN IMMEDIATE');
-    try {
-      for (const file of files as ImportFile[]) {
-        const path = acceptedPath(file, classifier);
-        if (path === null) {
-          skipped++;
-          continue;
-        }
-        const mtime =
-          typeof file.mtime === 'number' && Number.isFinite(file.mtime) && file.mtime >= 0
-            ? Math.min(Math.floor(file.mtime), now)
-            : now;
-        await content.write(path, file.text, { mtime });
-        imported++;
+    for (const file of files as ImportFile[]) {
+      const path = acceptedPath(file, classifier);
+      if (path === null || imp.paths.has(path)) {
+        skipped++;
+        continue;
       }
-      events.exec('COMMIT');
-    } catch (error) {
-      if (events.inTransaction) events.exec('ROLLBACK');
-      throw error;
+      const mtime =
+        typeof file.mtime === 'number' && Number.isFinite(file.mtime) && file.mtime >= 0
+          ? Math.min(Math.floor(file.mtime), now)
+          : now;
+      imp.paths.add(path);
+      imp.files.push({ path, text: file.text, mtime });
+      imported++;
     }
-    imp.imported += imported;
     imp.skipped += skipped;
     touch(imp);
     return { imported, skipped };
   };
 
-  const importEnd = async (
-    id: unknown,
-  ): Promise<{ imported: number; skipped: number; index: indexing.IndexSummary }> => {
+  const importEnd = async (id: unknown): Promise<ImportEndResult> => {
     const imp = activeImport(id);
     if (imp.idle !== undefined) clearTimeout(imp.idle);
     try {
-      // A brain with no notes before this import takes it as its baseline,
-      // even if an index pass already ran over the empty brain.
-      if (imp.baseline && imp.imported > 0) await stores.resetIndex();
-      const index = await current.index();
-      const summary = imp.baseline
-        ? { ...index, warnings: index.warnings.filter((w) => !w.startsWith(EMPTY_INDEX_WARNING)) }
-        : index;
-      return { imported: imp.imported, skipped: imp.skipped, index: summary };
+      const files = imp.files.splice(0);
+      const now = storage.unixNow();
+      // Names first, then texts, in one transaction on the original data, so
+      // a tab that closes mid-way leaves the brain as it was.
+      events.exec('BEGIN IMMEDIATE');
+      let result: Awaited<ReturnType<typeof importNotes>>;
+      try {
+        result = await importNotes({ stores, text, config, files, now });
+        events.exec('COMMIT');
+      } catch (error) {
+        if (events.inTransaction) events.exec('ROLLBACK');
+        throw error;
+      }
+      const imported = result.ids.length;
+      const skipped = imp.skipped + result.skipped.length;
+      let index: indexing.IndexSummary;
+      if (imp.baseline) {
+        // A brain with no notes before this import takes it as its baseline,
+        // even if an index pass already ran over the empty brain: no events.
+        if (imported > 0) await stores.resetIndex();
+        const summary = await current.index();
+        index = {
+          ...summary,
+          warnings: summary.warnings.filter((w) => !w.startsWith(EMPTY_INDEX_WARNING)),
+        };
+      } else {
+        // Into a brain with notes: the imported notes are edits like any
+        // other, with one change record for the import.
+        const commit = await current.commit({
+          message: `Imported ${imported} ${imported === 1 ? 'note' : 'notes'}`,
+        });
+        index = commit.index;
+      }
+      return { imported, skipped, renamed: result.renamed, index };
     } finally {
       endImport(imp);
     }
   };
 
   // --- Export everything (PLAN.md section 2: the markdown plus the event log).
-  // Every file in the content table, whatever its folder's role: notes in a
-  // folder excluded after they were stored are still the person's files on
-  // this device. (An import never stores excluded files, so those were never
-  // here.) Notes are read one at a time into the zip's Blob, never joined
-  // into one string; only the event log is built as one text, by the engine.
+  // Every note with text, whatever its folder's role: notes in a folder
+  // excluded after they were stored are still the person's files on this
+  // device. (An import never stores excluded files, so those were never
+  // here.) Each is visible text (links by name) at its current path, all
+  // rendered at one names revision, which the log's `format` line records,
+  // so the archive is a plain folder of notes that reads back to the stored
+  // form. Notes are read one at a time into the zip's Blob, never joined into
+  // one string; only the event log is built as one text, by the engine.
   const exportArchive = (): Promise<{ archive: Blob; notes: number; records: number }> =>
     queue(async () => {
       const zip = new ZipWriter();
-      const entries = [...(await content.list())].sort((a, b) =>
-        a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
-      );
+      const { table } = await storage.refreshNames(stores.events, stores.names);
+      const entries: { path: string; id: string; mtime: number }[] = [];
+      for (const entry of await text.list()) {
+        const path = table.path(entry.id);
+        if (path !== null) entries.push({ path, id: entry.id, mtime: entry.mtime });
+      }
+      entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
       let notes = 0;
       for (const entry of entries) {
-        const text = await content.read(entry.path);
-        if (text === undefined) continue;
-        zip.add(entry.path, text, new Date(entry.mtime * 1000));
+        const stored = await text.read(entry.id);
+        if (stored === undefined) continue;
+        zip.add(entry.path, names.render(stored, table), new Date(entry.mtime * 1000));
         notes++;
       }
       const log = await current.exportLog();
@@ -253,18 +345,84 @@ export async function openBrainService(
       return { archive: zip.finish(), notes, records };
     });
 
+  // --- A path that names nothing now, but once named a note.
+  /**
+   * The current path of the note `path` once named, when the name history
+   * makes that unambiguous: exactly one note (or a link to it) ever had
+   * that path, and it is placed somewhere else now. Null otherwise.
+   * Excluded objects are not in the history the engine reports.
+   */
+  const formerPath = (path: unknown): Promise<string | null> =>
+    queue(async () => {
+      if (typeof path !== 'string') return null;
+      let wanted: string;
+      try {
+        wanted = engine.normalizeNotePath(path);
+      } catch {
+        return null;
+      }
+      const { table: head } = await storage.refreshNames(stores.events, stores.names);
+      if (head.lookup(wanted) !== undefined) return null;
+      const history = await current.names();
+      const replay = new names.NameTable();
+      const held = new Set<string>();
+      for (const entry of history.entries) {
+        if (entry.state === 'rejected') continue;
+        if (!replay.apply(entry.record, replay.revision + 1).ok) continue;
+        const at = replay.lookupNote(wanted);
+        if (at !== undefined) held.add(replay.resolveAlias(at));
+      }
+      if (held.size !== 1) return null;
+      const [id] = [...held] as [string];
+      const now = head.path(head.resolveAlias(id));
+      return now !== null && now !== wanted ? now : null;
+    });
+
+  // --- The upgrade from version 1 (./upgrade.ts).
+  const upgradeView = async (): Promise<UpgradeNotice | null> => {
+    const conversion = stores.storedV1Conversion();
+    const record = await upgradeRecord(stores.meta);
+    if (conversion) return upgradeNotice(conversion, record);
+    if (!record || record.sync === 'none') return null;
+    return { convertedAt: 0, notes: 0, folders: 0, renamed: [], leftOut: [], sync: record.sync };
+  };
+
+  /**
+   * Starts this copy again from the server: wipes the notes and activity on
+   * the device, keeping the connection (token and brain) and the config, so
+   * the next sync downloads everything. Used after an upgrade from version 1
+   * (the server's copy has other ids), when nothing here is waiting to be
+   * sent, or when the person chose to drop what is.
+   */
+  const restartFromServer = async (): Promise<void> => {
+    const keep: Record<string, string> = {};
+    for (const key of [META_CONNECTION, META_LAST_BRAIN, META_CONFIG]) {
+      const value = await stores.meta.get(key);
+      if (value !== undefined) keep[key] = value;
+    }
+    stores.close();
+    await provider.wipe();
+    await openAll();
+    for (const [key, value] of Object.entries(keep)) await stores.meta.set(key, value);
+    const savedConfig = keep[META_CONFIG];
+    if (savedConfig !== undefined) {
+      config = storage.parseBrainConfig(JSON.parse(savedConfig), 'the saved second brain config');
+      current = makeEngine();
+    }
+  };
+
   // --- Config and reset.
   const updateConfig = async (next: unknown): Promise<storage.BrainConfig> => {
     const parsed = storage.parseBrainConfig(next, 'the new config');
     // Core's one way to change a config (engine.applyConfigChange): edits made
     // before are logged under the old roles, then the derived data is rebuilt
     // under the new ones, logging nothing. Notes whose role is now `excluded`
-    // (or none) leave the index but stay in the content table; links into
-    // them are dropped; role, half-life and analyzer changes take effect.
+    // (or none) leave the index but stay in the text table; links into them
+    // are dropped; role, half-life and analyzer changes take effect.
     await stores.meta.set(META_CONFIG, storage.serializeBrainConfig(parsed));
-    await engine.applyConfigChange({ stores, content, from: config, to: parsed });
+    await engine.applyConfigChange({ stores, text, from: config, to: parsed });
     config = parsed;
-    current = engine.createEngine({ stores, content, config });
+    current = makeEngine();
     return config;
   };
 
@@ -280,13 +438,18 @@ export async function openBrainService(
   const sync = new SyncController({
     engine: () => current,
     meta: () => stores.meta,
-    content: () => content,
+    text: () => text,
+    table: async () => (await storage.refreshNames(stores.events, stores.names)).table,
     config: () => config,
+    upgrade: () => upgradeRecord(stores.meta),
+    restartFromServer: () => queue(() => restartFromServer()),
+    finishUpgrade: () => queue(() => Promise.resolve(stores.meta.delete(META_UPGRADE))),
     queue,
     updateConfig: (next) => queue(() => updateConfig(next)),
     emit: (event) => options.emit?.(event),
     origin: options.origin ?? '',
     online: () => (typeof navigator === 'undefined' ? true : navigator.onLine !== false),
+    ...options.sync,
   });
   if (options.origin) await sync.start();
 
@@ -311,6 +474,10 @@ export async function openBrainService(
         return sync.syncNow();
       case 'syncStartOver':
         return sync.startOver();
+      case 'syncRestart':
+        return sync.restartFromServer(args[0]);
+      case 'syncDismissNotices':
+        return sync.dismissNotices();
       case 'syncHint':
         sync.hint(args[0]);
         return Promise.resolve(undefined);
@@ -345,9 +512,8 @@ export async function openBrainService(
       return;
     }
     if (!CHANGE_METHODS.has(method)) return;
-    const status = (value as { status?: unknown; created?: unknown; committed?: unknown } | null)
-      ?.status;
-    if (method === 'saveNote' && status !== 'saved') return;
+    const status = (value as { status?: unknown } | null)?.status;
+    if ((method === 'saveNote' || method === 'saveStored') && status !== 'saved') return;
     if (method === 'ensureDiary' && (value as { created?: unknown }).created !== true) return;
     if (method === 'commit' && (value as { committed?: unknown }).committed !== true) return;
     sync.noteChange('change');
@@ -361,8 +527,10 @@ export async function openBrainService(
     async handle(target, method, args) {
       if (target === 'engine') {
         if (!ENGINE_METHOD_SET.has(method)) invalid(`no such method: ${method}`);
-        const fn = current[method as EngineMethod] as (...a: unknown[]) => Promise<unknown>;
-        const value = await queue(() => fn.apply(current, [...args]));
+        const value = await queue(() => {
+          const fn = current[method as EngineMethod] as (...a: unknown[]) => Promise<unknown>;
+          return fn.apply(current, [...args]);
+        });
         afterEngineCall(method, value);
         return value;
       }
@@ -382,6 +550,15 @@ export async function openBrainService(
           return undefined;
         case 'exportArchive':
           return exportArchive();
+        case 'formerPath':
+          return formerPath(args[0]);
+        case 'upgradeNotice':
+          return queue(() => upgradeView());
+        case 'dismissUpgradeNotice':
+          return queue(async () => {
+            stores.clearV1Conversion();
+            return upgradeView();
+          });
         case 'config':
           return config;
         case 'storageKind':

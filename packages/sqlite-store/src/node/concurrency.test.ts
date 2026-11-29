@@ -24,8 +24,8 @@ const WORKER = `
 const [brainDir, worker, rounds, perRound] = process.argv.slice(1);
 const { openSqliteFiles } = await import(${JSON.stringify(storeUrl)});
 const { join } = await import('node:path');
-const { storage } = await import('@somememos/core');
-const items = ['memos/a.md', 'memos/b.md', 'memos/c.md', 'some key'];
+const { names, storage } = await import('@somememos/core');
+const items = ['n_0000000000000001', 'n_0000000000000002', 'n_0000000000000003', 'n_000000000000000d'];
 const now = Math.floor(Date.now() / 1000);
 const stores = openSqliteFiles({ eventsPath: join(brainDir, 'events.sqlite'), indexPath: join(brainDir, 'index.sqlite') });
 let appended = 0;
@@ -39,19 +39,13 @@ for (let r = 0; r < Number(rounds); r++) {
     // Every worker also sends the same shared events, as sync retries would.
     batch.push({ id: 'shared-' + r + '-' + j, kind: 'read', item, time: now - j, client: 'w' + worker });
   }
-  // Renames that only a rule for same-second ties makes deterministic:
-  // one item renamed several times in one second (ids not in arrival order),
-  // a cycle within one second, and a chain over two seconds.
+  // Name entries between the events: they advance the cursor and fold to nothing.
   if (worker === '0' && r % 5 === 4) {
-    batch.push({ id: 'rename-' + r, kind: 'rename', item: 'some key', to: 'memos/key-' + r + '.md', time: now, client: 'w0' });
+    batch.push({ id: 'name-' + r, kind: 'name', record: names.createNoteRecord(items[3], names.ROOT_FOLDER_ID, 'key ' + r), time: now, client: 'w0' });
   }
-  if (worker === '1' && r % 7 === 3) {
-    batch.push({ id: 'cycle-' + r + '-b', kind: 'rename', item: 'memos/b.md', to: 'memos/c.md', time: now - 5, client: 'w1' });
-    batch.push({ id: 'cycle-' + r + '-a', kind: 'rename', item: 'memos/c.md', to: 'memos/b.md', time: now - 5, client: 'w1' });
-  }
-  if (worker === '2' && r % 6 === 2) {
-    batch.push({ id: 'chain-' + r + '-1', kind: 'rename', item: 'memos/a.md', to: 'memos/chain-' + r + '.md', time: now - 2, client: 'w2' });
-    batch.push({ id: 'chain-' + r + '-0', kind: 'rename', item: 'memos/chain-' + r + '.md', to: 'memos/a.md', time: now - 1, client: 'w2' });
+  if (r % 7 === 3) {
+    // The same accepted entry from every worker, as a sync response repeated.
+    batch.push({ id: 'accepted-' + r, kind: 'name', record: names.createNoteRecord(items[1], names.ROOT_FOLDER_ID, 'b ' + r), time: now - 5, client: 'server', mutation: r + 1 });
   }
   appended += (await stores.events.append(batch)).appended;
   conflicts += (await storage.foldPending(stores.events, stores.scores, { batchSize: 2 + Number(worker) })).conflicts;
@@ -104,17 +98,17 @@ it(
     const shared = rounds * perRound;
     const count = (every: number, at: number) =>
       Array.from({ length: rounds }, (_, r) => r).filter((r) => r % every === at).length;
-    const renames = count(5, 4) + 2 * count(7, 3) + 2 * count(6, 2);
+    const nameEntries = count(5, 4) + count(7, 3);
     const appended = results.reduce(
       (n, r) => n + (JSON.parse(r.stdout) as { appended: number }).appended,
       0,
     );
-    expect(appended).toBe(own + shared + renames);
+    expect(appended).toBe(own + shared + nameEntries);
 
     const stores = openBrainStores(dir);
     try {
       const log = await stores.events.readAfter(0);
-      expect(log.length).toBe(own + shared + renames);
+      expect(log.length).toBe(own + shared + nameEntries);
       expect(new Set(log.map((e) => e.id)).size).toBe(log.length);
       expect(log.map((e) => e.seq)).toEqual(log.map((_, i) => i + 1));
 

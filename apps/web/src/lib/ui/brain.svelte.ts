@@ -6,6 +6,7 @@
 
 import { getBrainHost, type BrainHost, type StorageInfo } from '#lib/brain/host.ts';
 import type { engine } from '@somememos/core';
+import { createLinkIndex, type LinkIndex, type OtherName } from './links.ts';
 import type { RolePatterns } from './paths.ts';
 
 export const brain = $state({
@@ -20,11 +21,36 @@ export const brain = $state({
   storage: null as StorageInfo | null,
   /** The brain's folder roles (read loosely: `blog` may be newer than core's types). */
   roles: {} as RolePatterns,
-  /** Every note's path, title and role, refreshed with `revision`. */
+  /** Every note's id, path, title and role, refreshed with `revision`. */
   titles: [] as engine.NoteTitle[],
+  /** Every other name of a note (a link object), refreshed with `revision`. */
+  others: [] as OtherName[],
   /** Half-life lengths in seconds, by name, from the brain's config. */
   halfLives: {} as Readonly<Record<string, number>>,
 });
+
+let indexFor: { titles: unknown; others: unknown; index: LinkIndex } | null = null;
+
+/** The current names, for resolving and spelling links in the page (rebuilt when they change). */
+export function linkIndex(): LinkIndex {
+  const { titles, others } = brain;
+  if (indexFor?.titles !== titles || indexFor.others !== others) {
+    indexFor = {
+      titles,
+      others,
+      index: createLinkIndex(
+        titles.map((t) => t.path),
+        others,
+      ),
+    };
+  }
+  return indexFor.index;
+}
+
+/** A note's title by its path, or the path itself. */
+export function titleOf(path: string): string {
+  return brain.titles.find((t) => t.path === path)?.title ?? path;
+}
 
 /**
  * Paths whose next open in the note view should not log a read, because the
@@ -33,6 +59,15 @@ export const brain = $state({
 // Not reactive on purpose: nothing renders from it.
 // eslint-disable-next-line svelte/prefer-svelte-reactivity
 export const skipNextRead = new Set<string>();
+
+/**
+ * A note's current path → the old path that led to it, when the note view
+ * followed the name history from a path that names nothing now (it shows
+ * "this note used to be at …" once, and takes the entry out).
+ */
+// Not reactive on purpose: the view reads it when it loads the note.
+// eslint-disable-next-line svelte/prefer-svelte-reactivity
+export const formerName = new Map<string, string>();
 
 let started: Promise<BrainHost> | null = null;
 
@@ -92,7 +127,9 @@ export async function retry(): Promise<void> {
 async function refreshMeta(h: BrainHost): Promise<void> {
   brain.roles = { ...(h.engine.config.roles as RolePatterns) };
   brain.halfLives = { ...h.engine.config.halfLives };
-  brain.titles = await h.engine.noteTitles();
+  const [titles, links] = await Promise.all([h.engine.noteTitles(), h.engine.links()]);
+  brain.titles = titles;
+  brain.others = links.map((l) => ({ path: l.path, targetPath: l.targetPath }));
 }
 
 /** Call after anything that changes the brain. */

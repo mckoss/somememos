@@ -1,6 +1,7 @@
 // "Export everything" on the More screen: a deflated zip of every stored
-// note plus events.jsonl, built in the worker. The zip is parsed here with a
-// reader of its own (not the app's), and every file is compared byte for byte.
+// note (visible text at its current path) plus events.jsonl (export format
+// 2), built in the worker. The zip is parsed here with a reader of its own
+// (not the app's), and every file is compared byte for byte.
 
 import { readFileSync } from 'node:fs';
 import { inflateRawSync } from 'node:zlib';
@@ -91,6 +92,13 @@ async function prepare(page: Page): Promise<{ expected: Map<string, string>; exc
   const folder = stored.find((p) => p.includes('/'))?.split('/')[0];
   expect(folder).toBeTruthy();
   const excluded = `${folder}/`;
+  // An export holds each note's visible text as the app shows it now: links
+  // in the names the notes have (a link typed `[[topic]]` reads `[[Topic]]`).
+  // Read them while every folder can still be read.
+  const shown = new Map<string, string>();
+  for (const p of stored) {
+    shown.set(p, (await engineCall<{ text: string }>(page, 'readNote', p, { record: false })).text);
+  }
   await page.evaluate(async (excluded) => {
     const host = (
       globalThis as unknown as {
@@ -108,7 +116,7 @@ async function prepare(page: Page): Promise<{ expected: Map<string, string>; exc
       roles: { ...config.roles, excluded: [...(config.roles.excluded ?? []), excluded] },
     });
   }, excluded);
-  const expected = new Map(stored.map((p) => [p, brain.files[p] as string]));
+  const expected = new Map(stored.map((p) => [p, shown.get(p) as string]));
   expected.set('events.jsonl', await engineCall<string>(page, 'exportLog'));
   return { expected, excluded };
 }
@@ -177,14 +185,22 @@ test('imports an exported zip into an empty brain: notes and log come back', asy
       return Array.from(new Uint8Array(await archive.arrayBuffer()));
     });
     const second = parseZip(Buffer.from(bytes));
+    // Every record comes back. The only new ones name the notes of the folder
+    // the first brain excluded after storing them: an export leaves excluded
+    // names out (they never reach another copy), and this brain, which
+    // doesn't exclude that folder, gave those notes names of its own.
     const lines = (e: Entry[]) =>
       e
         .find((x) => x.name === 'events.jsonl')!
         .data.toString('utf8')
         .split('\n')
-        .filter(Boolean)
+        .filter((l) => l !== '' && !l.includes('"type":"format"'))
         .sort();
-    expect(lines(second)).toEqual(lines(first));
+    expect(lines(second)).toEqual(expect.arrayContaining(lines(first)));
+    const added = lines(second).filter((l) => !lines(first).includes(l));
+    for (const l of added) {
+      expect(JSON.parse(l)).toMatchObject({ type: 'name', record: { op: 'create' } });
+    }
     const notes = (e: Entry[]) => e.filter((x) => x.name !== 'events.jsonl');
     expect(notes(second).map((x) => x.name)).toEqual(notes(first).map((x) => x.name));
     notes(second).forEach((x, i) =>

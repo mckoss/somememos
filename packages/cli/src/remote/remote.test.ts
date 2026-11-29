@@ -86,6 +86,20 @@ function filesUnder(dir: string): string[] {
   return out;
 }
 
+/**
+ * A note's text as the server gives it: the stored form rendered at the
+ * server's names (protocol 2), so a link typed with a folder path may read
+ * back in its shortest spelling. Remote reads print exactly this.
+ */
+async function serverText(brain: string, path: string): Promise<string> {
+  const r = await server.request(
+    'GET',
+    `/api/brains/${brain}/notes/${path.split('/').map(encodeURIComponent).join('/')}?record=false`,
+  );
+  expect(r.status, path).toBe(200);
+  return (r.body as { text: string }).text;
+}
+
 function newDir(name: string): string {
   const dir = join(tmp.dir, name);
   folders.push(dir);
@@ -113,6 +127,8 @@ describePg(
     let work: string;
     let files: Map<string, string>;
     let memos: string[];
+    /** Each memo as the server gives it back (`serverText`): what remote reads print. */
+    let served: Map<string, string>;
 
     beforeAll(async () => {
       tmp = tempDir('somememos-remote-');
@@ -132,7 +148,7 @@ describePg(
       await server.createBrain('garden', ROLES);
       const pushed = await ok(local, ['sync', '--server', server.url, '--brain-id', 'garden']);
       expect(pushed.stdout).toMatch(
-        /^synced with brain garden on http:\/\/127\.0\.0\.1:\d+: pushed \d+ edits/,
+        /^synced with brain garden on http:\/\/127\.0\.0\.1:\d+: pushed \d+ changes \(\d+ applied\)/,
       );
 
       work = newDir('work');
@@ -140,6 +156,8 @@ describePg(
       expect(connected.stdout).toContain(`connected ${work} to brain garden on ${server.url}`);
       files = filesAfter(brain.steps);
       memos = [...files.keys()].filter((p) => p.startsWith('memos/')).sort();
+      served = new Map();
+      for (const p of memos) served.set(p, await serverText('garden', p));
     }, 120_000);
 
     afterAll(async () => {
@@ -219,9 +237,10 @@ describePg(
       const path = memos[2] as string;
       const lr = await ok(local, ['read', path]);
       const rr = await ok(work, ['read', path]);
-      expect(rr.stdout).toBe(lr.stdout);
-      expect(rr.stdout).toBe(files.get(path));
-      expect(readFileSync(join(work, path), 'utf8')).toBe(files.get(path));
+      expect(lr.stdout).toBe(files.get(path));
+      // The server renders the stored form: the same note, links in their shortest spelling.
+      expect(rr.stdout).toBe(await serverText('garden', path));
+      expect(readFileSync(join(work, path), 'utf8')).toBe(rr.stdout);
       expect(JSON.parse((await ok(work, ['hot', '--json'])).stdout)).toEqual(
         JSON.parse((await ok(local, ['hot', '--json'])).stdout),
       );
@@ -232,9 +251,12 @@ describePg(
       await ok(work, ['read', a]);
       await ok(work, ['read', b, '--no-record']);
       const manifest = JSON.parse(readFileSync(join(work, '.somememos', 'manifest.json'), 'utf8'));
-      expect(Object.keys(manifest.notes)).toEqual(expect.arrayContaining([a, b]));
+      // By note id, each with its path.
+      expect(
+        Object.values(manifest.notes as Record<string, { path: string }>).map((n) => n.path),
+      ).toEqual(expect.arrayContaining([a, b]));
 
-      writeFileSync(join(work, a), `${files.get(a)}\nA line added in the working folder.\n`);
+      writeFileSync(join(work, a), `${served.get(a)}\nA line added in the working folder.\n`);
       mkdirSync(join(work, 'memos', 'fresh'), { recursive: true });
       writeFileSync(
         join(work, 'memos/fresh/idea.md'),
@@ -268,7 +290,7 @@ describePg(
       const other = newDir('other');
       await ok(tmp.dir, ['connect', server.url, 'garden', other]);
       expect((await ok(other, ['read', a])).stdout).toBe(
-        `${files.get(a)}\nA line added in the working folder.\n`,
+        `${served.get(a)}\nA line added in the working folder.\n`,
       );
       expect((await ok(other, ['read', 'memos/fresh/idea.md'])).stdout).toContain('Planted');
       const log = await ok(work, ['log', '--limit', '2']);
@@ -285,15 +307,15 @@ describePg(
         await ok(dir, ['read', a]);
         await ok(dir, ['read', b]);
       }
-      writeFileSync(join(theirs, a), `${files.get(a)}\nTheir change.\n`);
+      writeFileSync(join(theirs, a), `${served.get(a)}\nTheir change.\n`);
       await ok(theirs, ['commit', '-m', 'update their change']);
 
-      writeFileSync(join(mine, a), `${files.get(a)}\nMy change.\n`);
-      writeFileSync(join(mine, b), `${files.get(b)}\nMy other change.\n`);
+      writeFileSync(join(mine, a), `${served.get(a)}\nMy change.\n`);
+      writeFileSync(join(mine, b), `${served.get(b)}\nMy other change.\n`);
       // Reading the edited file again prints my copy and warns.
       const again = await cli(mine, ['read', a]);
       expect(again.code).toBe(EXIT_OK);
-      expect(again.stdout).toBe(`${files.get(a)}\nMy change.\n`);
+      expect(again.stdout).toBe(`${served.get(a)}\nMy change.\n`);
       expect(again.stderr).toMatch(/server has a newer version/);
 
       // One stale file refuses the whole commit: nothing of it lands.
@@ -306,15 +328,15 @@ describePg(
       expect(refused.stderr.trim().split('\n')).toEqual([
         `somememos commit: ${a}: not committed: the server has a newer version, saved as ${copy}; merge it into ${a}, delete ${copy}, then commit again`,
       ]);
-      expect(readFileSync(join(mine, a), 'utf8')).toBe(`${files.get(a)}\nMy change.\n`);
-      expect(readFileSync(join(mine, copy), 'utf8')).toBe(`${files.get(a)}\nTheir change.\n`);
-      expect((await ok(theirs, ['read', b])).stdout).toBe(files.get(b));
+      expect(readFileSync(join(mine, a), 'utf8')).toBe(`${served.get(a)}\nMy change.\n`);
+      expect(readFileSync(join(mine, copy), 'utf8')).toBe(`${served.get(a)}\nTheir change.\n`);
+      expect((await ok(theirs, ['read', b])).stdout).toBe(served.get(b));
       // Committing again before merging is refused again for that file.
       const still = await cli(mine, ['commit', a]);
       expect(still.code).toBe(EXIT_FAILURE);
       expect(still.stderr).toMatch(/merge .* into it, delete/);
 
-      writeFileSync(join(mine, a), `${files.get(a)}\nTheir change.\nMy change.\n`);
+      writeFileSync(join(mine, a), `${served.get(a)}\nTheir change.\nMy change.\n`);
       rmSync(join(mine, copy));
       const merged = await ok(mine, ['commit', '-m', 'update merge']);
       // Both files land as one change record.
@@ -331,7 +353,7 @@ describePg(
       expect((await ok(theirs, ['read', b])).stdout).toContain('My other change.');
       // The other folder's copy is untouched, so a repeated read fetches the merge.
       expect((await ok(theirs, ['read', a])).stdout).toBe(
-        `${files.get(a)}\nTheir change.\nMy change.\n`,
+        `${served.get(a)}\nTheir change.\nMy change.\n`,
       );
       expect(readFileSync(join(theirs, a), 'utf8')).toContain('My change.');
     });
@@ -346,23 +368,29 @@ describePg(
       rmSync(join(dir, a));
       expect((await ok(dir, ['commit'])).stdout).toMatch(/^nothing to commit/);
       expect((await ok(dir, ['status'])).stdout).toContain(`missing: 1 note deleted here`);
-      expect((await ok(newDir('check1'), ['read', a], envOnly())).stdout).toBe(files.get(a));
+      expect((await ok(newDir('check1'), ['read', a], envOnly())).stdout).toBe(served.get(a));
 
       // An edited copy is refused; an untouched one goes with the note.
       writeFileSync(join(dir, b), 'edited\n');
       const refused = await cli(dir, ['rm', b]);
       expect(refused.code).toBe(EXIT_FAILURE);
       expect(refused.stderr).toMatch(/uncommitted edits/);
-      writeFileSync(join(dir, b), files.get(b) as string);
+      writeFileSync(join(dir, b), served.get(b) as string);
 
       const moved = b.replace(/\.md$/, '-moved.md');
       expect((await ok(dir, ['mv', b, moved, '-m', 'update rename'])).stdout).toBe(
-        `renamed ${b} -> ${moved}\n`,
+        `moved ${b} -> ${moved}\n`,
       );
       expect(existsSync(join(dir, b))).toBe(false);
-      expect(readFileSync(join(dir, moved), 'utf8')).toBe(files.get(b));
+      expect(readFileSync(join(dir, moved), 'utf8')).toBe(served.get(b));
       expect((await ok(dir, ['status', '--json'])).stdout).toContain('"behind": []');
 
+      // A deleted note keeps its id (and its last name, unplaced): its history goes by id.
+      const id = (
+        (await server.request('GET', `/api/brains/garden/notes/${moved}?record=false`)).body as {
+          id: string;
+        }
+      ).id;
       expect((await ok(dir, ['rm', moved, '-m', 'lint remove'])).stdout).toBe(`deleted ${moved}\n`);
       expect(existsSync(join(dir, moved))).toBe(false);
       const gone = await cli(dir, ['read', moved]);
@@ -370,20 +398,24 @@ describePg(
       expect(gone.stderr.trim().split('\n')).toHaveLength(1);
 
       // History follows the rename and shows the delete; restore brings it back.
-      const history = await ok(dir, ['history', moved]);
+      const byPath = await cli(dir, ['history', moved]);
+      expect(byPath.code).toBe(EXIT_FAILURE);
+      expect(byPath.stderr.trim().split('\n')).toHaveLength(1);
+      const history = await ok(dir, ['history', id]);
       const lines = history.stdout.trim().split('\n');
       expect(lines[0]).toMatch(
         /^\d{4}-\d\d-\d\d \d\d:\d\d {2}[0-9a-f]{12} {2}\S+ {2}.*\(deleted\)$/,
       );
       expect(lines.some((l) => l.includes(`[${b}]`))).toBe(true);
-      const json = JSON.parse((await ok(dir, ['history', moved, '--json'])).stdout) as {
+      const json = JSON.parse((await ok(dir, ['history', id, '--json'])).stdout) as {
         versions: { commit: string; hash: string | null; path: string }[];
       };
-      const before = json.versions.find((v) => v.hash !== null && v.path === moved);
+      // The last version with text (a move makes no version: it was made at the old path).
+      const before = json.versions.find((v) => v.hash !== null);
       expect(before).toBeDefined();
-      const restored = await ok(dir, ['restore', moved, (before?.commit as string).slice(0, 12)]);
+      const restored = await ok(dir, ['restore', id, (before?.commit as string).slice(0, 12)]);
       expect(restored.stdout).toBe(`restored ${moved} to ${before?.commit.slice(0, 12)}\n`);
-      expect(readFileSync(join(dir, moved), 'utf8')).toBe(files.get(b));
+      expect(readFileSync(join(dir, moved), 'utf8')).toBe(served.get(b));
     });
 
     it('never sends or fetches excluded paths', async () => {
@@ -412,8 +444,10 @@ describePg(
       expect(r.stdout).toBe(l.stdout);
       expect(existsSync(workdir)).toBe(false); // queries write nothing
       const path = memos[9] as string;
-      expect((await ok(cwd, ['read', path], env)).stdout).toBe(files.get(path));
-      writeFileSync(join(workdir, path), `${files.get(path)}\nFrom a bare session.\n`);
+      // (A note an earlier test renamed is linked from here: read it as the server has it now.)
+      const now = await serverText('garden', path);
+      expect((await ok(cwd, ['read', path], env)).stdout).toBe(now);
+      writeFileSync(join(workdir, path), `${now}\nFrom a bare session.\n`);
       expect((await ok(cwd, ['log', '--limit', '1'], env)).stderr).toMatch(
         /1 changed note not committed/,
       );
@@ -471,6 +505,27 @@ describePg(
       expect(noBrain.stderr).toBe('somememos connect: the server has no brain by that id\n');
     });
 
+    it('refuses to send the token over plain http to anything but this machine', async () => {
+      const plain = 'http://brain.example.test';
+      for (const args of [
+        ['connect', plain, 'garden', newDir('plain-connect')],
+        ['clone', plain, 'garden', newDir('plain-clone')],
+      ]) {
+        const r = await cli(tmp.dir, args);
+        expect(r.code, args.join(' ')).toBe(EXIT_FAILURE);
+        expect(r.stderr).toMatch(
+          /refusing to send the token to brain\.example\.test over plain http/,
+        );
+        expect(r.stderr.trim().split('\n')).toHaveLength(1);
+      }
+      const viaEnv = await cli(newDir('plain-env'), ['hot'], {
+        SOMEMEMOS_SERVER: plain,
+        SOMEMEMOS_BRAIN_ID: 'garden',
+      });
+      expect(viaEnv.code).toBe(EXIT_FAILURE);
+      expect(viaEnv.stderr).toMatch(/over plain http/);
+    });
+
     describe('clone and sync', () => {
       it('clone copies the brain; local commands then work with the server stopped', async () => {
         const copy = newDir('clone-a');
@@ -480,18 +535,20 @@ describePg(
         );
         expect(existsSync(join(copy, '.somememos', 'remote.json'))).toBe(true);
         const path = memos[10] as string;
-        expect(readFileSync(join(copy, path), 'utf8')).toBe(files.get(path));
+        expect(readFileSync(join(copy, path), 'utf8')).toBe(served.get(path));
         // The clone ranks like the server.
         expect((await ok(copy, ['hot'])).stdout).toBe((await ok(work, ['hot'])).stdout);
 
         await server.stop();
         try {
           expect((await ok(copy, ['search', brain.topics[0]?.name as string])).stdout).not.toBe('');
-          expect((await ok(copy, ['read', path])).stdout).toBe(files.get(path));
-          writeFileSync(join(copy, path), `${files.get(path)}\nWritten offline.\n`);
+          expect((await ok(copy, ['read', path])).stdout).toBe(served.get(path));
+          writeFileSync(join(copy, path), `${served.get(path)}\nWritten offline.\n`);
           await ok(copy, ['commit', '-m', 'update offline']);
           const status = await ok(copy, ['status']);
-          expect(status.stdout).toMatch(/to push: 1 note, \d+ events?, 1 change record/);
+          expect(status.stdout).toMatch(
+            /to push: 1 note, \d+ name records?, \d+ events?, 1 change record/,
+          );
           const offline = await cli(copy, ['sync']);
           expect(offline.code).toBe(EXIT_FAILURE);
           expect(offline.stderr).toMatch(/^somememos sync: cannot reach the server/);
@@ -499,7 +556,7 @@ describePg(
           await server.start();
         }
         const synced = await ok(copy, ['sync']);
-        expect(synced.stdout).toMatch(/pushed 1 edit \(1 applied\)/);
+        expect(synced.stdout).toMatch(/pushed 1 change \(1 applied\)/);
         expect((await ok(work, ['read', path])).stdout).toContain('Written offline.');
       });
 
@@ -509,8 +566,8 @@ describePg(
         await ok(tmp.dir, ['clone', server.url, 'garden', a]);
         await ok(tmp.dir, ['clone', server.url, 'garden', b]);
         const [p, q] = [memos[11] as string, memos[12] as string];
-        writeFileSync(join(a, p), `${files.get(p)}\nFrom clone a.\n`);
-        writeFileSync(join(b, q), `${files.get(q)}\nFrom clone b.\n`);
+        writeFileSync(join(a, p), `${served.get(p)}\nFrom clone a.\n`);
+        writeFileSync(join(b, q), `${served.get(q)}\nFrom clone b.\n`);
         mkdirSync(join(b, 'memos'), { recursive: true });
         writeFileSync(join(b, 'memos/from-b.md'), '# From b\n\nA new note.\n');
         await ok(a, ['commit', '-m', 'update a']);
@@ -655,7 +712,7 @@ describePg(
           '# Lantern\n\nfirst wording\n',
         );
         expect((await ok(work, ['read', 'memos/lantern.md'])).stdout).toContain('first wording');
-        expect((await ok(copy, ['sync'])).stdout).toMatch(/pushed 0 edits/);
+        expect((await ok(copy, ['sync'])).stdout).toMatch(/pushed 0 changes/);
 
         // Offline: one clear line.
         await server.stop();
@@ -687,13 +744,15 @@ describePg(
         expect(r.stderr).toMatch(
           /warning: 1 note too large to sync \(over 2 MB\) stays in this copy only: memos\/huge\.md; split it to sync/,
         );
-        const record = await json<{ tooLarge: string[] }>(copy, ['sync']);
-        expect(record.tooLarge).toEqual(['memos/huge.md']);
+        const record = await json<{ tooLarge: { id: string; path: string }[] }>(copy, ['sync']);
+        expect(record.tooLarge.map((t) => t.path)).toEqual(['memos/huge.md']);
         expect(existsSync(join(copy, 'memos/huge.md'))).toBe(true);
-        rmSync(join(copy, 'memos/huge.md'));
+        // Its name went to the server (only the text stays here): delete it the explicit way.
+        await ok(copy, ['rm', 'memos/huge.md', '-m', 'remove the huge note']);
+        await ok(copy, ['sync']);
       });
 
-      it('sync keeps a note named like a folder on the server, and does not loop', async () => {
+      it('a note named like a folder elsewhere gets a conflict name everywhere, and does not loop', async () => {
         const one = newDir('clone-clash-1');
         const two = newDir('clone-clash-2');
         await ok(tmp.dir, ['clone', server.url, 'garden', one]);
@@ -702,26 +761,34 @@ describePg(
         writeFileSync(join(one, 'memos/willow.md/catkin.md'), '# Catkin\n');
         await ok(one, ['commit', '-m', 'ingest catkin']);
         await ok(one, ['sync']);
-        // The other copy makes a note of that name before it has pulled the folder.
+        // The other copy makes a note of that file name before it has pulled
+        // the folder. Both cannot be files: the server keeps the folder and
+        // gives the note a conflict name, which both copies then use.
         writeFileSync(join(two, 'memos/willow.md'), '# Willow\n');
         await ok(two, ['commit', '-m', 'ingest willow']);
-        const r = await ok(two, ['sync']);
-        expect(r.stderr).toMatch(
-          /warning: 1 note shares its name with a folder on the server, so it stays in this copy only: memos\/willow\.md; rename it to sync/,
-        );
-        for (let i = 0; i < 3; i++) {
-          const again = await json<{ nameClash: string[]; conflicts: unknown[]; rounds: number }>(
-            two,
-            ['sync'],
-          );
-          expect(again.nameClash).toEqual(['memos/willow.md']);
-          expect(again.conflicts).toEqual([]);
-          expect(again.rounds).toBe(1);
+        expect((await ok(two, ['sync'])).stderr).toBe('');
+        await ok(one, ['sync']);
+        const conflictFile = (dir: string) =>
+          filesUnder(join(dir, 'memos')).filter((f) => /willow\.conflict-.+\.md$/.test(f));
+        for (const dir of [one, two]) {
+          const [copy] = conflictFile(dir);
+          expect(copy && readFileSync(copy, 'utf8'), dir).toBe('# Willow\n');
+          expect(readFileSync(join(dir, 'memos/willow.md/catkin.md'), 'utf8')).toBe('# Catkin\n');
         }
-        expect(readFileSync(join(two, 'memos/willow.md'), 'utf8')).toBe('# Willow\n');
-        rmSync(join(two, 'memos/willow.md'));
-        rmSync(join(one, 'memos/willow.md'), { recursive: true });
-        await ok(one, ['commit', '-m', 'remove catkin']);
+        for (let i = 0; i < 3; i++) {
+          for (const dir of [one, two]) {
+            const again = await json<{
+              conflicts: unknown[];
+              rounds: number;
+              pushed: { ops: number };
+            }>(dir, ['sync']);
+            expect(again).toMatchObject({ conflicts: [], rounds: 1, pushed: { ops: 0 } });
+          }
+        }
+        // Clean up for the tests after this one.
+        const [copy] = conflictFile(one);
+        await ok(one, ['rm', (copy as string).slice(one.length + 1), '-m', 'remove willow']);
+        await ok(one, ['rm', 'memos/willow.md/catkin.md', '-m', 'remove catkin']);
         await ok(one, ['sync']);
         await ok(two, ['sync']);
       });

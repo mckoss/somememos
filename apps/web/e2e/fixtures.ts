@@ -96,7 +96,10 @@ export async function engineCall<T>(page: Page, method: string, ...args: unknown
 
 export interface Status {
   notes: { total: number } & Record<string, number>;
+  /** Log entries by kind, name records included. */
   events: Record<string, number>;
+  /** Reads, edits and mentions, and their total: the activity replicas compare. */
+  activity: Record<string, number> & { total: number };
 }
 
 export const status = (page: Page) => engineCall<Status>(page, 'status');

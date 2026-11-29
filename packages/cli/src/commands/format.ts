@@ -11,14 +11,13 @@ export function formatIndexSummary(s: IndexSummary): string {
     return `${prefix}baseline: indexed ${plural(s.indexed, 'note')}; the first index of a brain logs no events ${ms}`;
   }
   const work: string[] = [];
+  if (s.adopted.length > 0) work.push(`added ${plural(s.adopted.length, 'new file')}`);
   if (s.indexed > 0) work.push(`indexed ${plural(s.indexed, 'note')}`);
   if (s.removed > 0) work.push(`removed ${s.removed}`);
-  if (s.renamed > 0) work.push(`renamed ${s.renamed}`);
-  if (s.relinked > 0) work.push(`relinked ${s.relinked}`);
+  if (s.rerendered > 0) work.push(`re-rendered ${s.rerendered} for new names`);
   const logged: string[] = [];
   if (s.events.edit > 0) logged.push(plural(s.events.edit, 'edit'));
   if (s.events.mention > 0) logged.push(plural(s.events.mention, 'mention'));
-  if (s.events.rename > 0) logged.push(plural(s.events.rename, 'rename'));
   if (work.length === 0 && logged.length === 0) {
     return `${prefix}up to date: ${plural(s.scanned, 'note')} ${ms}`;
   }

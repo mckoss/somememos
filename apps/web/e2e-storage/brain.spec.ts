@@ -128,7 +128,9 @@ test('takes the first import as the baseline, then logs later imports', async ({
   expect(result.first).toMatchObject({ imported: 2, skipped: 2 });
   expect(result.first.index.baseline).toBe(true);
   expect(result.first.index.warnings).toEqual([]);
-  expect(Object.values(result.afterFirst).every((n) => n === 0)).toBe(true);
+  // No activity; the import's name records (each note's id and name) are not activity.
+  expect(result.afterFirst).toMatchObject({ read: 0, edit: 0, mention: 0 });
+  expect(result.afterFirst.name).toBeGreaterThan(0);
   expect(result.second.index.baseline).toBe(false);
   expect(result.events).toMatchObject({ edit: 1, mention: 1 });
 });

@@ -13,6 +13,7 @@ import {
   deleteRecord,
   idGenerator,
   linkedIds,
+  mergeRecord,
   moveRecord,
   readBack,
   render,
@@ -72,7 +73,7 @@ const LABELS = [undefined, 'label', ' two words ', 'a\\|b'];
 
 type Op =
   | { t: 'note' | 'folder' | 'link' | 'dangling'; a: number; b: number; c: number }
-  | { t: 'rename' | 'move' | 'delete' | 'retarget'; a: number; b: number; c: number };
+  | { t: 'rename' | 'move' | 'delete' | 'retarget' | 'merge'; a: number; b: number; c: number };
 
 const opArb: fc.Arbitrary<Op> = fc.record({
   t: fc.constantFrom(
@@ -87,6 +88,7 @@ const opArb: fc.Arbitrary<Op> = fc.record({
     'move',
     'delete',
     'retarget',
+    'merge',
   ),
   a: fc.nat(),
   b: fc.nat(),
@@ -141,6 +143,25 @@ function recordFor(t: NameTable, op: Op, newId: ReturnType<typeof idGenerator>):
       const target = pick(notes, op.b);
       return link && target ? retargetRecord(link, target.id) : null;
     }
+    case 'merge': {
+      // Mostly what the server merges (an unplaced note, an empty folder),
+      // sometimes what it must refuse (into itself, a placed note, into an alias).
+      const candidates = t.entries().filter((e) => e.object !== 'link');
+      const likely = [
+        ...t.unplacedNotes(),
+        ...t.folders().filter((x) => t.children(x.id).length === 0),
+      ];
+      const e = pick(op.c % 4 === 0 ? candidates : likely, op.c);
+      if (!e) return null;
+      const into =
+        op.a % 7 === 0
+          ? pick(t.aliases(), op.b)?.id
+          : pick(
+              candidates.filter((x) => x.object === e.object),
+              op.b,
+            )?.id;
+      return into === undefined ? null : mergeRecord(e, into);
+    }
   }
 }
 
@@ -177,6 +198,7 @@ function dump(view: NameView) {
   return {
     revision: view.revision,
     entries: view.entries(),
+    aliases: view.aliases().map((e) => [e.id, e.into, view.resolveAlias(e.id)]),
     paths: view.entries().map((e) => [e.id, view.path(e.id), view.noteFor(e.id)]),
     lookups: view.entries().map((e) => {
       const p = view.path(e.id);
@@ -369,8 +391,8 @@ describe('stored and visible text properties', () => {
           build(
             later.map((op): Op => ({
               ...op,
-              t: (['rename', 'move', 'delete', 'retarget'] as const)[
-                (op.a + op.b + op.c) % 4
+              t: (['rename', 'move', 'delete', 'retarget', 'merge'] as const)[
+                (op.a + op.b + op.c) % 5
               ] as Op['t'],
             })),
             seed + 1,
@@ -392,9 +414,10 @@ describe('stored and visible text properties', () => {
               return;
             }
             const r1 = resolveTarget(after, next.target, src);
-            expect(r1).toMatchObject({ kind: 'id', id: r0.id });
+            const same = after.resolveAlias(r0.id);
+            expect(r1).toMatchObject({ kind: 'id', id: same });
             const unchanged = resolveTarget(after, span.target, src);
-            if (unchanged.kind === 'id' && unchanged.id === r0.id) {
+            if (unchanged.kind === 'id' && unchanged.id === same) {
               expect(next.target).toBe(span.target);
             }
           });
@@ -406,6 +429,57 @@ describe('stored and visible text properties', () => {
       runs,
     );
     expect(changedRuns).toBeGreaterThan(0);
+  });
+
+  it('a link to an alias renders and reads back as its survivor, never as the alias', () => {
+    let aliasLinks = 0;
+    fc.assert(
+      fc.property(
+        fc.array(opArb, { maxLength: 60 }),
+        fc.nat(),
+        fc.array(fc.nat(), { minLength: 1, maxLength: 8 }),
+        (ops, seed, picks) => {
+          const { table } = build(ops, seed);
+          // Every run links at least one alias: a dangling target merged into
+          // a note (made first when the ops left none), as a server records two
+          // replicas' targets for one name.
+          const newId = idGenerator(seededRandom(seed + 1));
+          let survivor = table.entries().find((e) => e.object === 'note')?.id;
+          if (survivor === undefined) {
+            survivor = newId('note');
+            table.apply(createNoteRecord(survivor, null, 'survivor'), table.revision + 1);
+          }
+          const alias = newId('note');
+          for (const r of [
+            createNoteRecord(alias, null, 'merged target'),
+            mergeRecord({ id: alias, object: 'note', parent: null, name: null }, survivor),
+          ]) {
+            expect(table.apply(r, table.revision + 1).ok).toBe(true);
+          }
+          const ids = [
+            ...table.aliases().filter((e) => e.object === 'note'),
+            ...table.entries().filter((e) => e.object === 'note'),
+          ].map((e) => e.id);
+          const chosen = [alias, ...picks.map((p) => pick(ids, p) as string)];
+          aliasLinks += chosen.filter((x) => table.isAlias(x)).length;
+          const stored = chosen.map((x, i) => `[[id:${x}#h${i}|l${i}]]`).join(' and ');
+          const src = sourceFor(table, seed);
+          const canonical = chosen.map((x) => table.resolveAlias(x));
+          // Reading back stored text canonicalizes it, and is then stable.
+          const back = readBack(stored, table, src);
+          expect(back.records).toEqual([]);
+          expect(linkedIds(back.text)).toEqual([...new Set(canonical)]);
+          expect(linkedIds(stored, table)).toEqual([...new Set(canonical)]);
+          for (const x of linkedIds(back.text)) expect(table.isAlias(x)).toBe(false);
+          // Rendering treats an alias exactly as its survivor.
+          const rendered = render(stored, table);
+          expect(rendered).toBe(render(back.text, table));
+          expect(readBack(rendered, table, src)).toEqual({ text: back.text, records: [] });
+        },
+      ),
+      runs,
+    );
+    expect(aliasLinks).toBeGreaterThan(0);
   });
 });
 

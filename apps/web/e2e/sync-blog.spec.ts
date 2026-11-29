@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { expect, test } from '@playwright/test';
 import { expectNoHorizontalScroll, importBrain } from './fixtures.ts';
 import {
-  TEST_TOKEN,
+  API_HEADERS,
   baseURL,
   clientGo,
   connectViaUi,
@@ -30,7 +30,7 @@ const api = (method: string, path: string, body?: unknown) =>
   fetch(`${baseURL()}/api${path}`, {
     method,
     headers: {
-      authorization: `Bearer ${TEST_TOKEN}`,
+      ...API_HEADERS,
       ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
     },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),

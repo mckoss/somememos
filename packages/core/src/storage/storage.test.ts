@@ -17,10 +17,11 @@ import {
   analyzerToJson,
   compareAnalyzers,
   newEvent,
-  newRename,
+  newName,
   parseSectionId,
   sectionId,
 } from './validate.js';
+import { createNoteRecord } from '../names/records.js';
 
 describe('positions codec', () => {
   it('round-trips any ascending positions (property)', () => {
@@ -52,25 +53,27 @@ describe('positions codec', () => {
 });
 
 describe('ids', () => {
+  const A = 'n_a000000000000000';
+
   it('builds and parses section ids', () => {
-    expect(sectionId('memos/a#b.md', 3)).toBe('memos/a#b.md#3');
-    expect(parseSectionId('memos/a#b.md#3')).toEqual({ path: 'memos/a#b.md', index: 3 });
-    for (const bad of ['memos/a.md', '#3', 'memos/a.md#', 'memos/a.md#x', 'memos/a.md#01']) {
+    expect(sectionId(A, 3)).toBe(`${A}#3`);
+    expect(parseSectionId(`${A}#3`)).toEqual({ note: A, index: 3 });
+    for (const bad of [A, '#3', `${A}#`, `${A}#x`, `${A}#01`, 'memos/a.md#3', 'f_root#1']) {
       expect(parseSectionId(bad)).toBeNull();
     }
   });
 
-  it('makes live events and renames with fresh ids', () => {
-    const a = newEvent({ kind: 'read', item: 'memos/a.md', client: 'c', time: 5 });
-    const b = newEvent({ kind: 'read', item: 'memos/a.md', client: 'c' });
-    expect(a).toMatchObject({ kind: 'read', item: 'memos/a.md', client: 'c', time: 5 });
+  it('makes live events and name entries with fresh ids', () => {
+    const a = newEvent({ kind: 'read', item: A, client: 'c', time: 5 });
+    const b = newEvent({ kind: 'read', item: A, client: 'c' });
+    expect(a).toMatchObject({ kind: 'read', item: A, client: 'c', time: 5 });
     expect(a.id).not.toBe(b.id);
     expect(Number.isInteger(b.time)).toBe(true);
-    expect(newRename({ item: 'a', to: 'b', client: 'c', time: 1 })).toMatchObject({
-      kind: 'rename',
-      item: 'a',
-      to: 'b',
-    });
+    const record = createNoteRecord(A, 'f_root', 'Alpha');
+    const name = newName({ record, client: 'c', time: 1 });
+    expect(name).toMatchObject({ kind: 'name', record, client: 'c', time: 1 });
+    expect(name.id).not.toBe(newName({ record, client: 'c' }).id);
+    expect('mutation' in name).toBe(false);
   });
 });
 

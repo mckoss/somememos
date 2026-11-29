@@ -69,17 +69,13 @@ describe('metrics', () => {
 });
 
 describe('log helpers', () => {
-  it('orders by time, events before renames at the same time', () => {
+  it('orders by time and leaves name entries out', () => {
     const log: ReplayEntry[] = [
-      { kind: 'rename', item: 'a', to: 'b', time: 10 },
+      { kind: 'name', time: 10 },
       ev('a', 'edit', 10),
       ev('a', 'edit', 5),
     ];
-    expect(timeOrdered(log).map((e) => `${e.kind}@${e.time}`)).toEqual([
-      'edit@5',
-      'edit@10',
-      'rename@10',
-    ]);
+    expect(timeOrdered(log).map((e) => `${e.kind}@${e.time}`)).toEqual(['edit@5', 'edit@10']);
   });
 
   it('collapses bursts per item and kind', () => {
@@ -94,7 +90,7 @@ describe('log helpers', () => {
       ev('a', 'read', 15),
       ev('a', 'read', 16),
     ]);
-    const count = (entries: readonly ReplayEntry[]): Record<string, number> => {
+    const count = (entries: readonly ReplayEvent[]): Record<string, number> => {
       const out: Record<string, number> = {};
       for (const e of entries) out[`${e.item}/${e.kind}`] = (out[`${e.item}/${e.kind}`] ?? 0) + 1;
       return out;
@@ -108,18 +104,6 @@ describe('log helpers', () => {
     });
     expect(count(collapseBursts(log, { window: 60, kinds: ['edit'] }))['a/read']).toBe(2);
     expect(() => collapseBursts(log, { window: -1 })).toThrow(RangeError);
-  });
-
-  it('collapses bursts across a rename, exactly as the live fold does', () => {
-    const log: ReplayEntry[] = timeOrdered([
-      ev('a', 'edit', 0),
-      { kind: 'rename', item: 'a', to: 'b', time: 10 },
-      ev('b', 'edit', 30), // the same note, 30 s after its last counted edit: dropped
-      ev('b', 'edit', 70), // 70 s after: kept
-      ev('a', 'edit', 40), // a new note at the old path: its own history
-    ]);
-    const kept = collapseBursts(log, { window: 60 }).map((e) => `${e.kind}:${e.item}@${e.time}`);
-    expect(kept).toEqual(['edit:a@0', 'rename:a@10', 'edit:a@40', 'edit:b@70']);
   });
 
   it('seededRandom repeats for a seed', () => {
@@ -204,22 +188,6 @@ describe('buildOrientationCases', () => {
     expect(none.cases).toEqual([]);
     expect(none.skipped.history).toBeGreaterThan(0);
   });
-
-  it('names answers as they were at the case time', () => {
-    const log: ReplayEntry[] = [
-      ev('old.md', 'edit', 0),
-      { kind: 'rename', item: 'old.md', to: 'new.md', time: 150 },
-      ev('new.md', 'edit', 160),
-    ];
-    const { cases } = buildOrientationCases(log, {
-      start: 100,
-      end: 200,
-      window: 100,
-      samples: 10,
-      minHistory: 1,
-    });
-    for (const c of cases) expect(c.answers).toEqual(c.time <= 150 ? ['old.md'] : ['new.md']);
-  });
 });
 
 describe('runReplay', () => {
@@ -234,12 +202,12 @@ describe('runReplay', () => {
     ];
     const c: EvalCase = { id: 'c1', time: T + 3 * DAY, query: null, answers: ['memos/alpha.md'] };
     const future = [
-      // Exactly at the case time, and after it: had they counted, gamma would rank and beta would be renamed.
+      // Exactly at the case time, and after it: had they counted, gamma would rank first.
       ev('memos/gamma.md', 'edit', T + 3 * DAY),
       ev('memos/gamma.md', 'edit', T + 3 * DAY),
       ev('memos/alpha.md', 'edit', T + 4 * DAY),
       ev('memos/alpha.md', 'edit', T + 4 * DAY),
-      { kind: 'rename', item: 'memos/beta.md', to: 'memos/zeta.md', time: T + 3 * DAY } as const,
+      { kind: 'name', time: T + 3 * DAY } as const,
     ];
     const settings: EvalSetting[] = [{ name: 'hot' }];
     const base = await runReplay({ log, cases: [c], settings, notesAt, detail: true });
@@ -261,27 +229,17 @@ describe('runReplay', () => {
       detail: true,
     });
     expect(later.detail?.[0]?.ranked).toContain('memos/gamma.md');
-    expect(later.detail?.[0]?.ranked).not.toContain('memos/beta.md');
   });
 
-  it('folds incrementally to the same rankings as a fold from scratch, honoring renames', async () => {
-    const log: ReplayEntry[] = [
-      ...syntheticLog(),
-      { kind: 'rename', item: 'memos/beta.md', to: 'memos/beta2.md', time: T + 120 * DAY },
-    ];
+  it('folds incrementally to the same rankings as a fold from scratch', async () => {
+    const log: ReplayEntry[] = [...syntheticLog(), { kind: 'name', time: T + 120 * DAY }];
     const cases: EvalCase[] = [30, 80, 119, 121, 150, 199].map((d) => ({
       id: `d${d}`,
       time: T + d * DAY,
       query: null,
       answers: ['memos/alpha.md'],
     }));
-    const allNotes = notesOf(
-      'memos/alpha.md',
-      'memos/beta2.md',
-      'memos/gamma.md',
-      'memos/delta.md',
-      'memos/beta.md',
-    );
+    const allNotes = notesOf('memos/alpha.md', 'memos/gamma.md', 'memos/delta.md', 'memos/beta.md');
     const report = await runReplay({
       log,
       cases,
@@ -292,17 +250,7 @@ describe('runReplay', () => {
     });
     for (const d of report.detail ?? []) {
       const time = d.time;
-      // Reference: apply the rename by hand to events before it, fold from scratch.
-      const renamed = time > T + 120 * DAY;
-      const events = log
-        .filter((e): e is ReplayEvent => e.kind !== 'rename' && e.time < time)
-        .map((e) => ({
-          ...e,
-          item:
-            renamed && e.item === 'memos/beta.md' && e.time <= T + 120 * DAY
-              ? 'memos/beta2.md'
-              : e.item,
-        }));
+      const events = log.filter((e): e is ReplayEvent => e.kind !== 'name' && e.time < time);
       const mode = d.setting === 'hot' ? 'hot' : 'trending';
       const expected = rankByActivation(
         { scores: foldEvents(events), notes: allNotes },
@@ -310,7 +258,6 @@ describe('runReplay', () => {
         resolveRankingParams(),
       ).map((r) => r.item);
       expect(d.ranked).toEqual(expected.slice(0, 10));
-      if (renamed && d.setting === 'hot') expect(d.ranked).toContain('memos/beta2.md');
     }
   });
 
@@ -366,30 +313,6 @@ describe('runReplay', () => {
       ['alpha=1', 1],
     ]);
     expect(search.settings[0]?.orientation.cases).toBe(0);
-  });
-
-  it('applies renames of one second together, as the live fold does', async () => {
-    const t = T + DAY;
-    // Every order of the same entries: a chain of two renames in one second.
-    const entries: ReplayEntry[] = [
-      ev('memos/delta.md', 'read', t),
-      { kind: 'rename', item: 'memos/delta.md', to: 'memos/alpha.md', time: t + 6, id: 'r1' },
-      { kind: 'rename', item: 'memos/alpha.md', to: 'delta topic', time: t + 6, id: 'r2' },
-      ev('memos/alpha.md', 'read', t),
-    ];
-    const c: EvalCase = { id: 'o', time: t + 60, query: null, answers: ['delta topic'] };
-    for (const order of [entries, [...entries].reverse()]) {
-      const report = await runReplay({
-        log: order,
-        cases: [c],
-        settings: [{ name: 'off' }, { name: 'burst', fold: { burst: { window: 3 } } }],
-        notesAt: () => notesOf('memos/alpha.md', 'memos/delta.md'),
-        detail: true,
-      });
-      for (const d of report.detail ?? []) {
-        expect([...d.ranked].sort()).toEqual(['delta topic', 'memos/alpha.md']);
-      }
-    }
   });
 
   it('burst collapsing changes the counts that reach the scores', async () => {

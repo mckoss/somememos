@@ -57,6 +57,20 @@ Restore a volume backup **at least as new as** the database backup. A repository
 
 The event log is the brain's original data; the index and scores can always be rebuilt from it and the notes. A user's own export (the markdown plus `events.jsonl`) is a third copy.
 
+## Upgrading a deployed server to 0.7 (identity by id)
+
+Version 0.7 stores every note under a permanent id, with names in a name table (see [concepts.md](concepts.md#identity-ids-and-names)). The upgrade changes the database schema and, brain by brain, the data, so take it deliberately.
+
+**Back up first, as a pair.** Take a database backup and a volume backup (or a `git bundle` of each brain's repository, as above) after the old server stopped accepting writes, so the two match. Before the upgrade, have every device sync, and export the event log (`somememos export`, or More → Export events.jsonl in the web app) from any device that cannot sync. The conversion keeps the version 1 history in git and the version 1 rows aside in the database, but a backup taken before it is the only way back to 0.6.
+
+**What happens when the new version starts.**
+
+1. **Migration 6** (`identity`) runs at start-up. It marks every existing brain as log format 1, adds name entries to the event log, keys change records and note versions by id, and moves the version 1 tables aside (`content_v1`, `note_versions_v1`). It deletes all derived data (the keyword index and scores), which every brain rebuilds from its event log. It takes seconds and is safe to run from several processes at once.
+2. **Each brain converts on first use.** The first request for a version 1 brain converts it, under the brain's lock, in one transaction: every path that appears in its history gets an id, rename records become name records, the notes are rewritten in the repository as `<id>.md` with `names.json`, and `v1-paths.json` records the old paths so history before the conversion still reads. It is one commit by `server`, with one mutation number. The first request for a large brain is slow; later ones are not. A crash before the database commit leaves the brain in version 1, and the next request converts it again with the same ids. Files in a repository that no client could have sent (not markdown, or at a path sync refuses) are left where they are.
+3. **Old clients are refused plainly.** Every `/api/brains…` request needs the header `X-Somememos-Protocol: 2`. A 0.6 web app or CLI gets 426 `protocol-mismatch` ("update somememos") and changes nothing. Update the CLI, and reload the web app (it then starts its sync again from the server, keeping its notes; a copy with changes it never sent is told to export them first).
+
+After the upgrade, `/api/health` reports the new version and `migration: { current: 6, expected: 6 }`. Check one brain's titles and a note's history before calling it done.
+
 ## Running it locally
 
 ```sh

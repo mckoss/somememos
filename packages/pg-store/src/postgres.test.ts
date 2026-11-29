@@ -1,18 +1,19 @@
 // Postgres-specific tests: migrations under concurrent start, the per-brain
 // seq under concurrent appends (no reader can skip past a late commit),
-// concurrent folds, brain isolation, the mutation counter, and a generated
-// brain of ~1,000 notes indexed and searched exactly like the reference.
-// All note text is invented.
+// concurrent folds, brain isolation, the mutation counter, name entries as
+// the server numbers them, format 1 brains refused, the text store, and a
+// generated brain of ~1,000 notes indexed and searched exactly like the
+// reference. All note text is invented.
 
-import { engine, keyword, storage } from '@somememos/core';
-import { expectScoresClose } from '@somememos/core/testing/storage';
+import { keyword, names, storage } from '@somememos/core';
+import { expectScoresClose, testId } from '@somememos/core/testing/storage';
 import type pg from 'pg';
 import { afterEach, expect, it } from 'vitest';
-import { advanceMutationSeq, mutationSeq } from './brains.js';
+import { advanceMutationSeq, logFormat, mutationSeq } from './brains.js';
 import { query } from './db.js';
 import { migrate } from './migrate.js';
 import { MIGRATIONS } from './schema.js';
-import { createPgContentStore, createPgStores, type PgStores } from './stores.js';
+import { createPgStores, createPgTextStore, type PgStores } from './stores.js';
 import {
   deleteBrain,
   describePg,
@@ -26,7 +27,8 @@ import {
 warnIfSkipped();
 
 const NOW = 1_800_000_000;
-const ITEMS = ['memos/a.md', 'memos/b.md', 'memos/c.md', 'some key'];
+const ITEMS = ['a', 'b', 'c', 'some key'].map((k) => testId('n', k));
+const [A, B] = ITEMS as [string, string, string, string];
 
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -227,11 +229,11 @@ describePg('postgres store', () => {
           Array.from({ length: 5 }, () => freshStores(pool, brainId)),
         );
         let conflicts = 0;
-        const rename = (id: string, item: string, to: string, time: number): storage.LogInput => ({
+        // Name entries are in the log too, and fold to nothing.
+        const name = (id: string, item: string, to: string, time: number): storage.LogInput => ({
           id,
-          kind: 'rename',
-          item,
-          to,
+          kind: 'name',
+          record: names.createNoteRecord(item, names.ROOT_FOLDER_ID, to),
           time,
           client: 'test',
         });
@@ -241,19 +243,8 @@ describePg('postgres store', () => {
               const batch: storage.LogInput[] = [];
               for (let j = 0; j < 5; j++) batch.push(ev(`f${w}-${r}-${j}`, w * 7 + r * 3 + j));
               batch.push(ev(`shared-${r}`, r));
-              // One item renamed several times in one second (ids not in
-              // arrival order), a cycle within one second, a chain over two.
-              if (w === 0 && r % 5 === 4) {
-                batch.push(rename(`rename-${r}`, 'some key', `memos/key-${r}.md`, NOW - 500));
-              }
-              if (w === 1 && r % 7 === 3) {
-                batch.push(rename(`cycle-${r}-b`, 'memos/b.md', 'memos/c.md', NOW - 400));
-                batch.push(rename(`cycle-${r}-a`, 'memos/c.md', 'memos/b.md', NOW - 400));
-              }
-              if (w === 2 && r % 6 === 2) {
-                batch.push(rename(`chain-${r}-1`, 'memos/a.md', `memos/ch-${r}.md`, NOW - 300));
-                batch.push(rename(`chain-${r}-0`, `memos/ch-${r}.md`, 'memos/a.md', NOW - 299));
-              }
+              if (w === 0 && r % 5 === 4) batch.push(name(`name-${r}`, A, `key ${r}`, NOW - 500));
+              if (w === 1 && r % 7 === 3) batch.push(name(`name-b-${r}`, B, `b ${r}`, NOW - 400));
               await stores.events.append(batch);
               conflicts += (
                 await storage.foldPending(stores.events, stores.scores, {
@@ -293,7 +284,7 @@ describePg('postgres store', () => {
     const pool = await testPool();
     const brainId = newBrainId();
     const s = await freshStores(pool, brainId);
-    await s.terms.replaceSections('memos/a.md', 'Basalt', [{ heading: null, body: 'columns' }]);
+    await s.terms.replaceSections(A, 'Basalt', [{ heading: null, body: 'columns' }]);
     expect(s.terms.analyzerMismatch()).toBeNull();
     // As an index written before the analyzer format was recorded.
     await query(pool, `UPDATE index_state SET analyzer = '{"stem":true}' WHERE brain_id = $1`, [
@@ -341,14 +332,24 @@ describePg('postgres store', () => {
       [1, 'same', 'mention'],
     ]);
     await a.events.appendChanges([
-      { id: 'c', time: NOW, client: 't', message: null, op: null, paths: ['memos/a.md'] },
+      { id: 'c', time: NOW, client: 't', message: null, op: null, notes: [A] },
     ]);
     expect(await b.events.changes()).toEqual([]);
+    await a.names.advance({
+      fromHead: 0,
+      revisions: [
+        { revision: 1, parent: 0, entry: 'e', record: names.createNoteRecord(A, null, 'x') },
+      ],
+      head: 1,
+    });
+    expect(await b.names.head()).toBe(0);
+    expect(await b.names.revisionsAfter(0)).toEqual([]);
 
     await a.meta.set('k', 'a');
     await b.meta.set('k', 'b');
     expect(await a.meta.get('k')).toBe('a');
     await a.notes.upsertNote({
+      id: A,
       path: 'memos/a.md',
       title: 'A',
       contentHash: 'h',
@@ -356,8 +357,8 @@ describePg('postgres store', () => {
       role: 'memo',
       date: null,
     });
-    await a.terms.replaceSections('memos/a.md', 'A', [{ heading: null, body: 'harbor lantern' }]);
-    await b.terms.replaceSections('memos/a.md', 'B', [{ heading: null, body: 'harbor' }]);
+    await a.terms.replaceSections(A, 'A', [{ heading: null, body: 'harbor lantern' }]);
+    await b.terms.replaceSections(A, 'B', [{ heading: null, body: 'harbor' }]);
     await storage.foldPending(a.events, a.scores);
     expect((await b.scores.foldState()).cursor).toBe(0);
     expect(await b.notes.listNotes()).toEqual([]);
@@ -369,14 +370,14 @@ describePg('postgres store', () => {
     expect((await a.scores.foldState()).cursor).toBe(2);
     expect((await a.notes.listNotes()).length).toBe(1);
 
-    const ca = await createPgContentStore({ pool, brainId: a.brainId, now: () => NOW });
-    const cb = await createPgContentStore({ pool, brainId: b.brainId, now: () => NOW });
-    await ca.write('memos/a.md', 'one');
-    expect(await cb.read('memos/a.md')).toBeUndefined();
-    await cb.write('memos/a.md', 'two');
-    await ca.rename('memos/a.md', 'memos/z.md');
-    expect(await cb.read('memos/a.md')).toBe('two');
-    expect(await ca.list()).toHaveLength(1);
+    const ca = await createPgTextStore({ pool, brainId: a.brainId, now: () => NOW });
+    const cb = await createPgTextStore({ pool, brainId: b.brainId, now: () => NOW });
+    await ca.write(A, 'one');
+    expect(await cb.read(A)).toBeUndefined();
+    await cb.write(A, 'two');
+    await ca.remove(A);
+    expect(await cb.read(A)).toBe('two');
+    expect(await ca.list()).toHaveLength(0);
 
     expect(await advanceMutationSeq(pool, a.brainId)).toBe(1);
     expect(await mutationSeq(pool, b.brainId)).toBe(0);
@@ -409,6 +410,7 @@ describePg('postgres store', () => {
     await expect(
       s.indexTransaction(async () => {
         await s.notes.upsertNote({
+          id: A,
           path: 'memos/a.md',
           title: 'A',
           contentHash: 'h',
@@ -420,7 +422,7 @@ describePg('postgres store', () => {
         // holds a key-share lock on the brain row through the note's foreign key).
         await s.events.append([ev('during', 0)]);
         await s.events.appendChanges([
-          { id: 'c', time: NOW, client: 't', message: null, op: null, paths: [] },
+          { id: 'c', time: NOW, client: 't', message: null, op: null, notes: [] },
         ]);
         await s.meta.set('durable', 'yes');
         throw new Error('abandon the pass');
@@ -446,49 +448,151 @@ describePg('postgres store', () => {
     expect(await s.indexMeta.get('a')).toBeUndefined();
   });
 
+  it('accepts a name entry when the server numbers it, as its stamping does', async () => {
+    const pool = await testPool();
+    const s = await freshStores(pool);
+    const record = names.createNoteRecord(A, names.ROOT_FOLDER_ID, 'Harbor');
+    await s.events.append([
+      { id: 'p', kind: 'name', record, time: NOW, client: 't' },
+      { id: 'r', kind: 'name', record: { ...record, id: B }, time: NOW, client: 't' },
+      ev('e', 0),
+    ]);
+    await s.events.settleNames([{ id: 'r', state: 'rejected', reason: 'name-taken' }]);
+    // What the server's stampMutations does: number every row without a number.
+    await expect(
+      query(pool, `UPDATE events SET mutation = 7 + seq WHERE brain_id = $1 AND mutation IS NULL`, [
+        s.brainId,
+      ]),
+    ).rejects.toThrow(/events_rejected_unnumbered/);
+    await query(
+      pool,
+      `UPDATE events SET mutation = 7 + seq
+       WHERE brain_id = $1 AND mutation IS NULL AND reason IS NULL`,
+      [s.brainId],
+    );
+    expect(await s.events.names()).toEqual([
+      {
+        seq: 1,
+        id: 'p',
+        kind: 'name',
+        record,
+        time: NOW,
+        client: 't',
+        state: 'accepted',
+        mutation: 8,
+        reason: null,
+      },
+    ]);
+    expect(await s.events.settleNames([{ id: 'p', state: 'accepted', mutation: 9 }])).toEqual({
+      settled: 0,
+      ignored: 1,
+    });
+    expect((await s.events.readAfter(1))[0]).toMatchObject({ state: 'rejected', mutation: null });
+    // An event's number is the server's business: it reads as before.
+    expect((await s.events.readAfter(1))[1]).toEqual({ ...ev('e', 0), seq: 3 });
+  });
+
+  it('refuses to open a brain still in log format 1', async () => {
+    const pool = await testPool();
+    const s = await freshStores(pool);
+    expect(await logFormat(pool, s.brainId)).toBe(2);
+    await query(pool, `UPDATE brains SET log_format = 1 WHERE brain_id = $1`, [s.brainId]);
+    expect(await logFormat(pool, s.brainId)).toBe(1);
+    for (const readOnly of [false, true]) {
+      await expect(
+        createPgStores({ pool, brainId: s.brainId, now: () => NOW, readOnly }),
+      ).rejects.toThrow(storage.MigrationRequiredError);
+    }
+    await expect(createPgTextStore({ pool, brainId: s.brainId })).rejects.toThrow(
+      storage.MigrationRequiredError,
+    );
+    await expect(logFormat(pool, 'no such brain')).rejects.toThrow(RangeError);
+  });
+
+  it('keeps stored text by note id, with its size, mtime and hash', async () => {
+    const pool = await testPool();
+    const s = await freshStores(pool);
+    const text = await createPgTextStore({ pool, brainId: s.brainId, now: () => NOW });
+    const stored = `# Harbor\n\nSee [[id:${B}|the lantern]] — naïve café.\n`;
+    const entry = await text.write(A, stored);
+    expect(entry).toEqual({
+      id: A,
+      size: new TextEncoder().encode(stored).length,
+      mtime: NOW,
+      hash: await storage.contentHash(stored),
+    });
+    await text.write(B, 'lantern', { mtime: NOW - 5 });
+    expect(await text.read(A)).toBe(stored);
+    expect(await text.stat(A)).toEqual(entry);
+    expect(await text.stat(testId('n', 'none'))).toBeUndefined();
+    expect((await text.list()).map((e) => e.id)).toEqual([A, B].sort());
+    expect(await text.remove(B)).toBe(true);
+    expect(await text.remove(B)).toBe(false);
+    expect(await text.read(B)).toBeUndefined();
+  });
+
   it(
     'indexes a generated brain of 1,000 notes and searches it exactly like the reference',
     { timeout: 300_000 },
     async () => {
       const pool = await testPool();
-      const brainId = newBrainId();
-      const stores = await freshStores(pool, brainId);
-      const content = await createPgContentStore({ pool, brainId, now: () => NOW });
-      const memoryStores = storage.createMemoryStores({ now: () => NOW });
-      const memoryContent = storage.createMemoryContentStore({ now: () => NOW });
-      const files = generatedNotes(1000);
-      for (const [path, text] of files) {
-        await content.write(path, text, { mtime: NOW - 100 });
-        await memoryContent.write(path, text, { mtime: NOW - 100 });
-      }
-      const config = storage.parseBrainConfig({
-        clientId: 'test-client',
-        roles: { memo: ['memos/'], dated: [], source: [], excluded: [] },
-      });
-      const pgEngine = engine.createEngine({ stores, content, config, now: () => NOW });
-      const memEngine = engine.createEngine({
-        stores: memoryStores,
-        content: memoryContent,
-        config,
-        now: () => NOW,
-      });
+      const stores = await freshStores(pool);
+      const memory = storage.createMemoryStores({ now: () => NOW });
+      const notes = generatedNotes(1000);
 
-      let t = performance.now();
-      await pgEngine.index();
-      const indexMs = performance.now() - t;
-      t = performance.now();
-      await memEngine.index();
-      const memoryIndexMs = performance.now() - t;
+      // What an index pass writes: each note, its links and sections, in one
+      // transaction, and an edit plus a mention per link in the log.
+      const index = async (s: storage.Stores): Promise<number> => {
+        const t = performance.now();
+        await s.indexTransaction(async () => {
+          for (const note of notes) {
+            await s.notes.upsertNote({
+              id: note.id,
+              path: note.path,
+              title: note.title,
+              contentHash: note.id,
+              mtime: NOW - 100,
+              role: 'memo',
+              date: null,
+            });
+            await s.notes.replaceLinks(
+              note.id,
+              note.links.map((target) => ({ target, dangling: false })),
+            );
+            await s.terms.replaceSections(note.id, note.title, note.sections);
+          }
+        });
+        await s.events.append(
+          notes.flatMap((note, i) => [
+            { id: `edit-${i}`, kind: 'edit' as const, item: note.id, time: NOW - 100, client: 't' },
+            ...note.links.map((target, j) => ({
+              id: `mention-${i}-${j}`,
+              kind: 'mention' as const,
+              item: target,
+              time: NOW - 100,
+              client: 't',
+            })),
+          ]),
+        );
+        await storage.foldPending(s.events, s.scores);
+        return performance.now() - t;
+      };
+      const indexMs = await index(stores);
+      const memoryIndexMs = await index(memory);
 
       const stats = await stores.terms.statistics();
-      expect(stats).toEqual(await memoryStores.terms.statistics());
+      expect(stats).toEqual(await memory.terms.statistics());
       expect(stats.sectionCount).toBeGreaterThan(2000);
-      expect(await stores.scores.getAll()).toEqual(await memoryStores.scores.getAll());
+      expect(await stores.scores.getAll()).toEqual(await memory.scores.getAll());
+      expect(await stores.notes.listNotes()).toEqual(await memory.notes.listNotes());
+      expect(await stores.notes.backlinks(notes[0]?.id as string)).toEqual(
+        await memory.notes.backlinks(notes[0]?.id as string),
+      );
 
       // A fresh MemoryKeywordIndex over the stored sections.
       const reference = new keyword.MemoryKeywordIndex({ analyzer: stores.terms.analyzer });
       for (const note of await stores.notes.listNotes()) {
-        for (const sec of await stores.terms.sectionsOf(note.path)) {
+        for (const sec of await stores.terms.sectionsOf(note.id)) {
           reference.add(sec.id, { title: sec.title, heading: sec.heading ?? '', body: sec.body });
         }
       }
@@ -502,34 +606,33 @@ describePg('postgres store', () => {
       ];
       const searchTimes: number[] = [];
       for (const q of queries) {
-        t = performance.now();
+        const t = performance.now();
         const hits = await keyword.searchSource(stores.terms, q);
         searchTimes.push(performance.now() - t);
         expect(hits).toEqual(reference.search(q));
-        expect(hits).toEqual(await keyword.searchSource(memoryStores.terms, q));
+        expect(hits).toEqual(await keyword.searchSource(memory.terms, q));
       }
-      t = performance.now();
-      const response = await pgEngine.search('mirela quorn');
-      const engineSearchMs = performance.now() - t;
-      expect(response.results.length).toBeGreaterThan(0);
-
-      t = performance.now();
-      await pgEngine.index();
-      const noopIndexMs = performance.now() - t;
 
       console.info(
-        `[pg-store timing] ${files.length} notes, ${stats.sectionCount} sections, ` +
+        `[pg-store timing] ${notes.length} notes, ${stats.sectionCount} sections, ` +
           `${stats.documentFrequencies.length} terms: index ${Math.round(indexMs)} ms ` +
-          `(memory ${Math.round(memoryIndexMs)} ms), unchanged re-index ${Math.round(noopIndexMs)} ms; ` +
-          `searchSource ${searchTimes.map((x) => x.toFixed(1)).join('/')} ms; ` +
-          `engine.search ${engineSearchMs.toFixed(1)} ms`,
+          `(memory ${Math.round(memoryIndexMs)} ms); ` +
+          `searchSource ${searchTimes.map((x) => x.toFixed(1)).join('/')} ms`,
       );
     },
   );
 });
 
+interface GeneratedNote {
+  readonly id: string;
+  readonly path: string;
+  readonly title: string;
+  readonly links: string[];
+  readonly sections: storage.SectionInput[];
+}
+
 /** ~1,000 invented notes from a seeded generator: made-up words, sections and links. */
-function generatedNotes(count: number): [string, string][] {
+function generatedNotes(count: number): GeneratedNote[] {
   let state = 0x2545f491;
   const rand = (): number => {
     state ^= state << 13;
@@ -558,20 +661,23 @@ function generatedNotes(count: number): [string, string][] {
     vocabulary.add(pick(all) + pick(all) + (rand() < 0.5 ? pick(all) : ''));
   const words = [...vocabulary];
   const sentence = (n: number) => Array.from({ length: n }, () => pick(words)).join(' ');
-  const name = (i: number) => `note-${String(i).padStart(4, '0')}`;
-  const out: [string, string][] = [];
+  const id = (i: number) => testId('n', `note${String(i).padStart(4, '0')}`);
+  const out: GeneratedNote[] = [];
   for (let i = 0; i < count; i++) {
-    const parts = [
-      `# ${sentence(3)}`,
-      '',
-      `${sentence(40)} [[${name(Math.floor(rand() * count))}]].`,
-    ];
-    const sections = 1 + Math.floor(rand() * 3);
-    for (let s = 0; s < sections; s++) {
-      parts.push('', `## ${sentence(2)}`, '', sentence(60 + Math.floor(rand() * 60)));
-      if (rand() < 0.3) parts.push(`See [[${pick(words)} ${pick(words)}]].`);
+    const links = [id(Math.floor(rand() * count))];
+    const sections: storage.SectionInput[] = [{ heading: null, body: sentence(40) }];
+    const n = 1 + Math.floor(rand() * 3);
+    for (let s = 0; s < n; s++) {
+      sections.push({ heading: sentence(2), body: sentence(60 + Math.floor(rand() * 60)) });
+      if (rand() < 0.3) links.push(id(Math.floor(rand() * count)));
     }
-    out.push([`memos/${name(i)}.md`, parts.join('\n') + '\n']);
+    out.push({
+      id: id(i),
+      path: `memos/note-${String(i).padStart(4, '0')}.md`,
+      title: sentence(3),
+      links,
+      sections,
+    });
   }
   return out;
 }

@@ -1,21 +1,35 @@
-// The engine's request and result types: the contract between the brain
-// logic and its hosts (the CLI commands, the web app's worker, later the
-// server). Every argument and result is plain data that survives
-// `JSON.stringify`/`JSON.parse` unchanged (no Map, no Date, no undefined that
-// matters, no non-finite numbers), so it can cross a worker boundary or a
-// network. Failures a caller must handle are results (`SaveResult` with
-// status `'conflict'`); misuse throws an `EngineError` (see `toJSON`).
+// The engine's request and result types, version 2 (permanent ids and names;
+// PLAN.md section 4, "Identity"): the contract between the brain logic and its
+// hosts (the CLI commands, the web app's worker, the server). Every argument
+// and result is plain data that survives `JSON.stringify`/`JSON.parse`
+// unchanged (no Map, no Date, no undefined that matters, no non-finite
+// numbers), so it can cross a worker boundary or a network. Failures a caller
+// must handle are results (`SaveResult` with status `'conflict'`); misuse
+// throws an `EngineError` (see `toJSON`).
+//
+// Notes are objects with permanent ids; a path is a name. Methods take a
+// `NoteRef` (an id or a path) and every view carries both. Hosts see and send
+// **visible** text (links by name); the engine stores the **stored** form
+// (links by id) and reads visible text back against the names revision it
+// was rendered at (`asOf`). Content hashes are of the stored form, so a rename
+// never makes a linking note look changed.
 
 import type { IndexSummary } from '../indexing/pass.js';
 import type { Snippet } from '../keyword/snippet.js';
+import type { EventKind } from '../timescore/kinds.js';
 import type { FolderRolesConfig } from '../markdown/roles.js';
+import type { NameRecord } from '../names/records.js';
+import type { ObjectKind } from '../names/ids.js';
 import type { DecayedView } from '../ranking/decayed.js';
 import type { RankComponents } from '../ranking/rank.js';
 import type { RankMode } from '../ranking/params.js';
 import type { BrainConfig } from '../storage/config.js';
+import type { ConvertV1Report } from '../storage/convert-v1.js';
+import type { RespellReport, WorkingScan } from '../storage/content.js';
 import type {
   SyncChange,
   SyncEvent,
+  SyncName,
   SyncNote,
   SyncRequest,
   SyncResponse,
@@ -23,16 +37,46 @@ import type {
 import type {
   AppendResult,
   ChangeRecord,
-  DanglingCount,
+  FolderId,
   HalfLives,
   LogKind,
-  NoteLink,
+  NameState,
+  NoteId,
   NoteRole,
+  ObjectId,
+  RejectReason,
 } from '../storage/types.js';
 
 export type { IndexSummary } from '../indexing/pass.js';
 export type { RankMode } from '../ranking/params.js';
-export type { ChangeRecord, DanglingCount, NoteLink, NoteRole } from '../storage/types.js';
+export type {
+  ChangeRecord,
+  FolderId,
+  NoteId,
+  NoteRole,
+  ObjectId,
+  RejectReason,
+} from '../storage/types.js';
+
+/**
+ * A note as a host names it: its id (`n_…`), or a brain-relative path ending
+ * in `.md` (`memos/Idea.md`), resolved against the current names. A path
+ * through a link (a second name) reaches the link's note. The two cannot be
+ * confused: a path ends in `.md`, an id never does.
+ */
+export type NoteRef = string;
+
+/**
+ * An object as a host names it: an id (`n_…`, `f_…`, `l_…`), or a path: a
+ * note or link as `a/Name.md`, a folder as `a/b`.
+ */
+export type ObjectRef = string;
+
+/** A note's id with its current path, for display; `path` is null when the note is not placed (dangling or deleted). */
+export interface NoteName {
+  readonly id: NoteId;
+  readonly path: string | null;
+}
 
 /**
  * `T` with every number widened to `number | null`: a non-finite number
@@ -50,18 +94,28 @@ export type Finite<T> = T extends number
 // Errors
 
 export type EngineErrorCode =
-  /** Not a brain-relative markdown path (empty, absolute, climbs out, not `.md`). */
+  /** Not a note id, and not a brain-relative markdown path (empty, absolute, climbs out, not `.md`). */
   | 'invalid-path'
   /** The path's role is `excluded`. Nothing about it is read, stored or logged. */
   | 'excluded'
-  /** No such note, or the path has no role (roles are declared and none matches). */
+  /** No such note or object, or the path has no role (roles are declared and none matches). */
   | 'not-found'
-  /** A note already exists at the target of a rename. */
+  /** The name is taken in that folder (compared case-insensitively and NFC-normalized). */
   | 'exists'
+  /** A folder would move inside itself. */
+  | 'cycle'
+  /** A folder to delete still holds notes, folders or links. */
+  | 'not-empty'
   /** The note is a `source`, which is immutable once it exists. */
   | 'source-immutable'
   /** The brain declares no `dated` pattern, so there is no diary. */
   | 'no-dated-pattern'
+  /**
+   * A working folder has a file no note names (or a note whose file is
+   * missing) where the request needs a decision: `mv`, `rm` or `commit` says
+   * which it was (PLAN.md section 4: renames are never inferred).
+   */
+  | 'unknown-file'
   /** Any other bad argument (a malformed date, an unknown mode, a bad export line). */
   | 'invalid-argument';
 
@@ -69,7 +123,7 @@ export type EngineErrorCode =
 export class EngineError extends Error {
   override name = 'EngineError';
   readonly code: EngineErrorCode;
-  /** The path concerned, when there is one. */
+  /** The path (or id) concerned, when there is one. */
   readonly path: string | null;
   constructor(code: EngineErrorCode, message: string, path: string | null = null) {
     super(message);
@@ -96,10 +150,12 @@ export function isEngineError(value: unknown): value is { code: EngineErrorCode;
 // Index
 
 export interface IndexOptions {
-  /** Delete all derived data and rebuild it from the content and the event log. */
+  /** Delete all derived data and rebuild it from the text, the names and the event log. */
   readonly rebuild?: boolean;
-  /** Paths known to have changed; always re-read (see `indexing.IndexPassOptions.paths`). */
-  readonly paths?: readonly string[];
+  /** Notes known to have changed; always re-read (see `indexing.IndexPassOptions`). */
+  readonly ids?: readonly NoteId[];
+  /** Objects whose names changed (a `move`): they and every note linking to them are reindexed. */
+  readonly renamed?: readonly ObjectId[];
 }
 
 // ---------------------------------------------------------------------------
@@ -125,33 +181,28 @@ export interface ListOptions {
   readonly limit?: number;
 }
 
-/** One ranked note or dangling item, ready to display and explain. */
+/** One ranked note or dangling target, ready to display and explain. */
 export interface ResultView {
-  /** The scored item: a note path or a dangling key. */
-  readonly item: string;
-  /** The note path, or null for a dangling item. */
+  /** The scored item: the note's id (a dangling target is a note too). */
+  readonly item: NoteId;
+  /** The note's current path, or null for a dangling target. */
   readonly path: string | null;
   readonly dangling: boolean;
   /**
-   * The note's title; for a dangling item, the link text as written
-   * (`DanglingCount.display`, capitals kept), or the key when no link to it
-   * is left.
+   * The note's title; for a dangling target, its name in the name table (the
+   * link text as first written, capitals kept).
    */
   readonly title: string;
-  /** The note's role; null for a dangling item. */
+  /** The note's role; null for a dangling target. */
   readonly role: NoteRole | null;
   /** A dated note's (or dated blog post's) date; otherwise null. */
   readonly date: string | null;
-  /**
-   * For a blog post, whether its front matter says `published: true`; null
-   * otherwise (dangling items included). Always set by the engine; optional so
-   * older callers' literals still type-check.
-   */
-  readonly published?: boolean | null;
-  /** The best-matching section (search only), `<path>#<index>`. */
+  /** For a blog post, whether its front matter says `published: true`; null otherwise. */
+  readonly published: boolean | null;
+  /** The best-matching section (search only), `<note id>#<index>`. */
   readonly sectionId: string | null;
   readonly heading: string | null;
-  /** Search only. */
+  /** Search only. Of the visible text. */
   readonly snippet: Snippet | null;
   /** Higher ranks first. */
   readonly rankKey: number | null;
@@ -187,12 +238,33 @@ export interface SectionView {
   readonly endLine: number;
 }
 
+/** An outgoing link of a note, by id with its current name. */
+export interface LinkView {
+  readonly id: NoteId;
+  /** The note's current path; null when it is not placed. */
+  readonly path: string | null;
+  /** The name a link to it renders as (its bare name, or its full path when shared; `names.linkSpelling`). */
+  readonly name: string;
+  /** True when the target is not placed: a dangling target or a deleted note. */
+  readonly dangling: boolean;
+}
+
 export interface NoteView {
+  readonly id: NoteId;
+  /** The path it was read at: the note's own path, or the link's path when read through a link (second name). */
   readonly path: string;
-  /** The note's text, byte for byte as stored. */
+  /** The note's own current path (differs from `path` when read through a link). */
+  readonly notePath: string;
+  /** The note's **visible** text, rendered at `namesRevision`. */
   readonly text: string;
-  /** `storage.contentHash(text)`: pass it back as `baseHash` when saving. */
+  /** `storage.contentHash` of the **stored** form: pass it back as `baseHash` when saving. */
   readonly hash: string;
+  /**
+   * The names revision `text` was rendered at (the local revision on an
+   * offline copy; the server's mutation number over the remote routes).
+   * Pass it back as `asOf` when saving.
+   */
+  readonly namesRevision: number;
   /** Modification time, Unix seconds. */
   readonly mtime: number;
   readonly title: string;
@@ -204,10 +276,12 @@ export interface NoteView {
    */
   readonly published: boolean | null;
   readonly sections: SectionView[];
-  /** Outgoing links: resolved note paths, or dangling keys (`dangling: true`). Sorted. */
-  readonly links: NoteLink[];
-  /** Notes linking here, sorted. */
-  readonly backlinks: string[];
+  /** Outgoing links, by id, sorted by path then id (dangling ones last). */
+  readonly links: LinkView[];
+  /** Notes linking here, sorted by path. */
+  readonly backlinks: NoteName[];
+  /** Other names of this note (links to it), by path. */
+  readonly aliases: string[];
   /** True when this read was logged as a `read` event (scored notes only: memos and blog posts). */
   readonly recorded: boolean;
 }
@@ -216,11 +290,24 @@ export interface SaveNoteOptions {
   /** The reason, for the change record. Its first word may be an op tag. */
   readonly message?: string | null;
   /**
-   * The hash the edit was made against (`NoteView.hash`). If the stored note's
-   * hash differs, nothing is written and the result is a conflict. `null`
-   * means "create only": a conflict if the note exists. Omit to overwrite.
+   * The hash (of the stored form) the edit was made against (`NoteView.hash`).
+   * If the stored note's hash differs, nothing is written and the result is a
+   * conflict. `null` means "create only": a conflict if the note has text.
+   * Omit to overwrite.
    */
   readonly baseHash?: string | null;
+  /**
+   * The names revision the text was rendered at (`NoteView.namesRevision`):
+   * its links are read back against the names as they were then, so a link
+   * typed before a rename still finds its note. Default: the current names.
+   */
+  readonly asOf?: number;
+  /**
+   * For a note named by id that has no folder (a deleted note, a dangling
+   * target): the path to place it at, creating folders, keeping its id (a
+   * restore of a deleted note). Ignored for a placed note.
+   */
+  readonly placeAt?: string;
 }
 
 export interface ChangeOptions {
@@ -230,39 +317,135 @@ export interface ChangeOptions {
 export type SaveResult =
   | {
       readonly status: 'saved';
+      readonly id: NoteId;
       readonly path: string;
+      /** Hash of the stored form. */
       readonly hash: string;
-      /** True when the note did not exist before. */
+      /** True when the note had no text before (a new note, or a dangling target given text). */
       readonly created: boolean;
       readonly mtime: number;
+      /** The names revision after the save (a create, or new dangling targets, add name records). */
+      readonly namesRevision: number;
       readonly change: ChangeRecord;
       readonly index: IndexSummary;
     }
-  /** The text equals the stored text: nothing was written or recorded. */
-  | { readonly status: 'unchanged'; readonly path: string; readonly hash: string }
+  /** The stored form equals the stored text: nothing was written or recorded. */
+  | {
+      readonly status: 'unchanged';
+      readonly id: NoteId;
+      readonly path: string;
+      readonly hash: string;
+    }
   | {
       readonly status: 'conflict';
+      /** Null for a create whose path names nothing yet. */
+      readonly id: NoteId | null;
       readonly path: string;
       readonly baseHash: string | null;
-      /** The stored version's hash; null when the note does not exist. */
+      /** The stored version's hash; null when the note has no text. */
       readonly currentHash: string | null;
-      /** The stored version, to merge against; null when the note does not exist. */
+      /** The stored version as visible text, to merge against; null when the note has no text. */
       readonly currentText: string | null;
+      /** The names revision `currentText` is rendered at. */
+      readonly namesRevision: number;
     };
 
-export interface RenameResult {
-  readonly status: 'renamed';
+/** Moving or renaming a note, folder or link (`Engine.move`): name records only, no new version of any text. */
+export interface MoveOptions extends ChangeOptions {
+  /**
+   * The names revision `from` and `to` were typed against (default: current).
+   * Lets a host that showed the names at some revision move what it showed.
+   */
+  readonly asOf?: number;
+}
+
+export interface MoveResult {
+  readonly status: 'moved';
+  readonly id: ObjectId;
+  readonly object: ObjectKind;
+  /** Paths before and after (`a/Name.md` for a note or link, `a/b` for a folder). */
   readonly from: string;
   readonly to: string;
+  /** The names revision after the move. */
+  readonly namesRevision: number;
+  /** Role patterns in the config rewritten because the folder they name moved; empty when none. */
+  readonly rolePatterns: readonly { readonly from: string; readonly to: string }[];
+  /** A change record listing the moved note (for a folder: every note inside it). */
   readonly change: ChangeRecord;
+  /** The working folder's respell, on hosts that have one; null otherwise. */
+  readonly respelled: RespellReport | null;
   readonly index: IndexSummary;
 }
 
 export interface DeleteResult {
   readonly status: 'deleted';
+  readonly id: NoteId;
   readonly path: string;
   readonly change: ChangeRecord;
   readonly index: IndexSummary;
+}
+
+/** A folder (`Engine.folders`). Empty folders are kept but not shown, so hosts usually filter them. */
+export interface FolderView {
+  readonly id: FolderId;
+  readonly path: string;
+  /** Placed notes directly inside. */
+  readonly notes: number;
+  /** Placed folders directly inside. */
+  readonly folders: number;
+}
+
+// ---------------------------------------------------------------------------
+// Links: a second name for a note (PLAN.md section 4, "Links")
+
+/** A link object: its own id, folder and name, and a target note. */
+export interface LinkObjectView {
+  readonly id: ObjectId;
+  /** The link's own path (`a/CLAUDE.md`). */
+  readonly path: string;
+  readonly target: NoteId;
+  /** The target's current path; null when the target is not placed. */
+  readonly targetPath: string | null;
+  /** True when the target is not placed: the link resolves to nothing until retargeted or deleted. */
+  readonly broken: boolean;
+}
+
+export interface LinkResult {
+  readonly status: 'linked' | 'retargeted' | 'unlinked';
+  readonly link: LinkObjectView;
+  readonly namesRevision: number;
+  readonly change: ChangeRecord;
+}
+
+// ---------------------------------------------------------------------------
+// Names
+
+/** A name entry as the engine reports it (`Engine.names`). */
+export interface NameEntryView {
+  /** The record id. */
+  readonly id: string;
+  readonly record: NameRecord;
+  readonly time: number;
+  readonly client: string;
+  readonly state: NameState;
+  /** The server's mutation number once accepted; null otherwise. */
+  readonly mutation: number | null;
+}
+
+export interface NamesOptions {
+  /**
+   * Only entries accepted after this server mutation number, and no pending
+   * ones (the remote CLI's `names?since=`). Omit for every entry in replay
+   * order, pending included.
+   */
+  readonly sinceMutation?: number;
+}
+
+export interface NamesView {
+  /** The current names revision (the local revision; on the server, the mutation number). */
+  readonly revision: number;
+  /** Name entries in replay order (accepted by mutation, then pending), excluded objects left out. */
+  readonly entries: NameEntryView[];
 }
 
 // ---------------------------------------------------------------------------
@@ -271,8 +454,9 @@ export interface DeleteResult {
 export interface CommitOptions {
   readonly message?: string | null;
   /**
-   * Commit only uncommitted paths equal to or inside these brain-relative
-   * paths or folders (`''` is the whole brain). Default: every uncommitted path.
+   * Commit only uncommitted notes at or inside these brain-relative paths or
+   * folders (`''` is the whole brain), as typed. An unknown file named here
+   * is committed as a new note. Default: every uncommitted note.
    */
   readonly paths?: readonly string[];
 }
@@ -281,15 +465,23 @@ export interface CommitResult {
   /** False when nothing (among `paths`) was uncommitted. */
   readonly committed: boolean;
   readonly change: ChangeRecord | null;
-  /** Uncommitted paths left after this commit. */
-  readonly remaining: string[];
+  /** Uncommitted notes left after this commit. */
+  readonly remaining: NoteName[];
+  /** Unknown files committed as new notes, with their new ids. */
+  readonly created: NoteName[];
   /** The index pass the commit ran first. */
   readonly index: IndexSummary;
 }
 
+/** A change record with its notes' current paths, for display. */
+export interface ChangeView extends ChangeRecord {
+  /** `notes` in the same order, with their current paths (null when not placed). */
+  readonly paths: readonly (string | null)[];
+}
+
 export interface LogOptions {
-  /** Only changes that touched this path. */
-  readonly path?: string;
+  /** Only changes that touched this note (an id or its current path). */
+  readonly note?: NoteRef;
   /** Only changes with this op tag. */
   readonly op?: string;
   /** Only changes at or after this Unix time. */
@@ -315,11 +507,32 @@ export interface EngineStatus {
   readonly sections: number;
   /** Distinct dangling link targets. */
   readonly dangling: number;
+  /**
+   * Every log entry by kind, name records included (`EventLog.countByKind`).
+   * Replicas that hold the same activity can still differ in `name` (a
+   * server's merges, a client's pending or rejected entries): to ask "is
+   * there any activity", or to compare replicas, read `activity`.
+   */
   readonly events: Readonly<Record<LogKind, number>>;
+  /** Activity events only (reads, edits, mentions), by kind: what scores are folded from. */
+  readonly activity: Readonly<Record<EventKind, number>> & { readonly total: number };
   /** Change records. */
   readonly changes: number;
-  /** Paths changed since the last change record, sorted. */
-  readonly uncommitted: string[];
+  /** Notes changed since the last change record, sorted by path. */
+  readonly uncommitted: NoteName[];
+  /** A working folder's unknown files and missing notes (both empty for other hosts). */
+  readonly unknown: readonly string[];
+  readonly missing: WorkingScan['missing'];
+  readonly names: {
+    /** The current names revision. */
+    readonly revision: number;
+    /** A working folder's recorded revision; null for other hosts. */
+    readonly working: number | null;
+    /** Name entries not yet accepted by a server. */
+    readonly pending: number;
+    /** Name entries in the log, whatever their state (`events.name`). */
+    readonly records: number;
+  };
   readonly fold: { readonly cursor: number; readonly lastSeq: number };
   /** When the brain was first indexed, Unix seconds; null if never. */
   readonly firstIndexedAt: number | null;
@@ -327,8 +540,8 @@ export interface EngineStatus {
     readonly weights: BrainConfig['weights'];
     readonly alpha: number;
     readonly halfLives: HalfLives;
-    /** The burst rule's window in seconds (`BrainConfig.burstWindow`). Always set by the engine. */
-    readonly burstWindow?: number;
+    /** The burst rule's window in seconds (`BrainConfig.burstWindow`). */
+    readonly burstWindow: number;
     readonly roles: FolderRolesConfig;
     readonly analyzer: BrainConfig['analyzer'];
     readonly changeOps: readonly string[];
@@ -336,16 +549,23 @@ export interface EngineStatus {
 }
 
 export interface NoteTitle {
+  readonly id: NoteId;
   readonly path: string;
   readonly title: string;
   readonly role: NoteRole;
-  /**
-   * A dated note's (or dated blog post's) date; otherwise null. Always set by
-   * the engine; optional so older callers' literals still type-check.
-   */
-  readonly date?: string | null;
-  /** For a blog post, whether it is published (`NoteView.published`); null otherwise. Always set by the engine. */
-  readonly published?: boolean | null;
+  /** A dated note's (or dated blog post's) date; otherwise null. */
+  readonly date: string | null;
+  /** For a blog post, whether it is published (`NoteView.published`); null otherwise. */
+  readonly published: boolean | null;
+}
+
+/** A dangling target (`Engine.danglingLinks`): a note with no folder that notes link to. */
+export interface DanglingView {
+  readonly id: NoteId;
+  /** Its name: the link text as first written (capitals kept), and what a note created from it is called. */
+  readonly name: string;
+  /** How many notes link to it. */
+  readonly count: number;
 }
 
 export interface DiaryPath {
@@ -353,9 +573,12 @@ export interface DiaryPath {
   readonly path: string;
   /** `YYYY-MM-DD`. */
   readonly date: string;
+  /** The entry's note id, or null when it does not exist yet. */
+  readonly id: NoteId | null;
 }
 
 export interface DiaryEntry extends DiaryPath {
+  readonly id: NoteId;
   /** True when this call created the file (with a `# <date>` heading). */
   readonly created: boolean;
 }
@@ -363,15 +586,40 @@ export interface DiaryEntry extends DiaryPath {
 // ---------------------------------------------------------------------------
 // Export and import (PLAN.md section 4, "Export format")
 
-/** One line of `events.jsonl`. */
+/** The format `exportLog` writes: the first line of every version 2 export. */
+export const EXPORT_FORMAT_VERSION = 2;
+
+/**
+ * One line of `events.jsonl`, version 2. The first line is the `format`
+ * header. Then, in order: name entries in replay order, then events and
+ * change records in time order. A version 1 export has no header, `log`
+ * lines keyed by path and `rename` kinds; `importLog` converts it
+ * (`storage.convertV1`).
+ */
 export type ExportRecord =
+  | {
+      readonly type: 'format';
+      readonly version: typeof EXPORT_FORMAT_VERSION;
+      /**
+       * The names revision the export's note files were rendered at: with the
+       * `name` lines, a reader can read the files back to stored form.
+       */
+      readonly namesRevision: number;
+    }
+  | {
+      readonly type: 'name';
+      readonly id: string;
+      readonly record: NameRecord;
+      readonly time: number;
+      readonly client: string;
+      /** The server's mutation number when accepted; null when pending. Rejected entries are not exported. */
+      readonly mutation: number | null;
+    }
   | {
       readonly type: 'log';
       readonly id: string;
-      readonly kind: LogKind;
-      readonly item: string;
-      /** For `kind: 'rename'` only: the new item. */
-      readonly to?: string;
+      readonly kind: Exclude<LogKind, 'name'>;
+      readonly item: NoteId;
       readonly time: number;
       readonly client: string;
     }
@@ -382,52 +630,59 @@ export type ExportRecord =
       readonly client: string;
       readonly message: string | null;
       readonly op: string | null;
-      readonly paths: readonly string[];
+      readonly notes: readonly NoteId[];
+      readonly conflictOf: NoteId | null;
     };
 
 export interface ImportResult {
-  /** Events and rename records. */
+  /** Events. */
   readonly log: AppendResult;
+  readonly names: AppendResult;
   readonly changes: AppendResult;
   /** What folding into scores did afterwards. */
-  readonly folded: { readonly events: number; readonly renames: number };
+  readonly folded: { readonly events: number };
+  /** Set when the input was a version 1 export and was converted first. */
+  readonly converted: ConvertV1Report | null;
 }
 
 // ---------------------------------------------------------------------------
-// Sync (PLAN.md section 7, "Sync protocol (first version)")
+// Sync (PLAN.md section 7, "Sync protocol, version 2")
 
 /**
- * Changes that arrived from elsewhere, to store as they are: note states
- * (written, deleted or renamed without any base check), log entries and change
- * records. Nothing is logged for them (PLAN.md section 4, "What does not
- * count"): the client that made them logged their events, which are among
- * `events` here or arrive later.
+ * Changes that arrived from elsewhere, to store as they are: name entries
+ * (accepted, with mutation numbers), note texts by id in stored form
+ * (written or deleted without any base check), events and change records.
+ * Nothing is logged for them (PLAN.md section 4, "What does not count").
+ * Names are applied before notes.
  */
 export interface RemoteApplyInput {
+  readonly names?: readonly SyncName[];
   readonly notes?: readonly SyncNote[];
   readonly events?: readonly SyncEvent[];
   readonly changes?: readonly SyncChange[];
 }
 
 export interface RemoteApplyResult {
-  /** Paths written, removed and moved, in the order applied. */
-  readonly written: string[];
-  readonly removed: string[];
-  readonly renamed: { readonly from: string; readonly to: string }[];
-  /**
-   * Notes and log entries left out because they name an excluded path, a
-   * path with no role, or a path sync never carries (`sync.syncPathProblem`).
-   */
+  /** Notes written and removed, in the order applied. */
+  readonly written: NoteId[];
+  readonly removed: NoteId[];
+  /** Name entries appended (or settling this copy's pending ones). */
+  readonly names: AppendResult & { readonly settled: number };
+  /** The names revision afterwards. */
+  readonly namesRevision: number;
+  /** Notes, names and events left out because they are excluded here or have no role. */
   readonly skipped: number;
   readonly events: AppendResult;
   readonly changes: AppendResult;
-  /** The index pass over the written paths (it logged nothing). */
+  /** The working folder's respell after the names changed, on hosts that have one; null otherwise. */
+  readonly respelled: RespellReport | null;
+  /** The index pass over the written notes and every note whose rendering changed (it logged nothing). */
   readonly index: IndexSummary;
 }
 
 /** `Engine.syncStatus()`: where this copy stands with its server. */
 export interface SyncStatus {
-  /** The last server mutation number applied; 0 before the first sync. */
+  /** The copy's base: the last server mutation number applied; 0 before the first sync. */
   readonly since: number;
   readonly pushedEventSeq: number;
   readonly pushedChangeSeq: number;
@@ -435,16 +690,24 @@ export interface SyncStatus {
   readonly synced: number;
   /** When a sync last completed, Unix seconds; null if never. */
   readonly lastSyncAt: number | null;
-  /** What the next sync would push: notes changed, created or deleted since their base; log entries and change records. */
-  readonly pending: { readonly notes: number; readonly events: number; readonly changes: number };
+  /**
+   * What the next sync would push: name entries still pending, notes whose
+   * text changed since their base, events and change records.
+   */
+  readonly pending: {
+    readonly names: number;
+    readonly notes: number;
+    readonly events: number;
+    readonly changes: number;
+  };
 }
 
 export interface PrepareSyncOptions {
-  /** At most this many edits. Default 200. */
-  readonly maxEdits?: number;
-  /** At most about this many bytes of note text (one edit is always taken). Default 8 MiB. */
+  /** At most this many ops. Default 500. */
+  readonly maxOps?: number;
+  /** At most about this many bytes of note text (one write is always taken). Default 8 MiB. */
   readonly maxEditBytes?: number;
-  /** At most this many log entries. Default 5000. */
+  /** At most this many events. Default 5000. */
   readonly maxEvents?: number;
   /** At most this many change records. Default 1000. */
   readonly maxChanges?: number;
@@ -455,25 +718,27 @@ export interface PreparedSync {
   readonly request: SyncRequest;
   /** The local seq of the last event and change record in the request (or the previous cursor). */
   readonly cursor: { readonly eventSeq: number; readonly changeSeq: number };
+  /** For each op's `seq`: what it was (a name entry's record id, or a note's write or delete). */
+  readonly ops: readonly (
+    | { readonly seq: number; readonly op: 'name'; readonly entry: string }
+    | { readonly seq: number; readonly op: 'write' | 'delete'; readonly id: NoteId }
+  )[];
   /** True when there was more to push than fits in one request. */
   readonly more: boolean;
   /** Notes too large to sync (over `sync.SYNC_LIMITS.maxNoteBytes`); they stay local. */
-  readonly tooLarge: string[];
-  /**
-   * Notes left out because the server refused them earlier: a note and a
-   * folder would share a name (`sync.NAME_CLASH`). They stay local until
-   * their path changes.
-   */
-  readonly nameClash: string[];
+  readonly tooLarge: NoteId[];
 }
 
 export interface SyncConflict {
-  /** The note's path; the server's version is now there (or it was removed, if the server has none). */
-  readonly path: string;
-  readonly status: 'conflict' | 'refused';
-  /** For `refused`: why (e.g. `source-immutable`). */
-  readonly code: string | null;
-  /** Where this copy's version was kept; null when it had none to keep (a delete). */
+  /** The note or object concerned, and its path now. */
+  readonly id: ObjectId;
+  readonly path: string | null;
+  /** `conflict`: a stale write or delete; `rejected`: see `reason`. */
+  readonly status: 'conflict' | 'rejected';
+  /** For `rejected`: why. A newer server may send a reason this copy does not know. */
+  readonly reason: RejectReason | string | null;
+  /** For a conflict: the new note that keeps this copy's version, and its path; null when nothing was kept (a delete). */
+  readonly conflictId: NoteId | null;
   readonly conflictPath: string | null;
 }
 
@@ -484,93 +749,144 @@ export interface SyncOutcome {
   /** True when another round is needed: the server has more, or there is more to push. */
   readonly more: boolean;
   readonly pushed: {
-    readonly edits: number;
+    readonly ops: number;
     readonly applied: number;
     readonly duplicates: number;
     readonly events: number;
     readonly changes: number;
   };
-  /** Edits the server refused; tell the person. Nothing was lost. */
+  /** Ops the server did not apply; tell the person. Nothing was lost. */
   readonly conflicts: SyncConflict[];
-  readonly received: { readonly notes: number; readonly events: number; readonly changes: number };
+  /** What this copy took from the server: never its own changes echoed back. */
+  readonly received: {
+    /** Name entries from elsewhere, newly stored (this copy's own, settled, are not counted). */
+    readonly names: number;
+    /** Notes written or removed here from the server's versions (not this copy's own writes coming back). */
+    readonly notes: number;
+    readonly events: number;
+    readonly changes: number;
+  };
+  /** True when the server's names reordered this copy's pending ones (a new names revision, a respell). */
+  readonly renamed: boolean;
   /**
    * Notes the server sent that were not applied because this copy changed
    * them since the last sync. The next round pushes this copy's version,
    * which then conflicts and is kept beside the server's.
    */
-  readonly waiting: string[];
-  /** Notes and entries from the server left out (excluded, no role, or not syncable). */
+  readonly waiting: NoteId[];
+  /** Notes and entries from the server left out (excluded or no role here). */
   readonly skipped: number;
-  /**
-   * Notes the server refused this round because a note and a folder would
-   * share a name (`sync.NAME_CLASH`): kept on this copy only, not sent again
-   * until their path changes.
-   */
-  readonly nameClash: string[];
 }
 
 // ---------------------------------------------------------------------------
 // The engine
 
 /**
- * One brain's logic, over its stores and content. Every method is async and
- * its arguments and results are plain, JSON-safe data. Calls are serialized:
- * a call starts after the previous one finished, so a host may fire several
+ * One brain's logic, over its stores and text. Every method is async and its
+ * arguments and results are plain, JSON-safe data. Calls are serialized: a
+ * call starts after the previous one finished, so a host may fire several
  * at once.
  */
 export interface Engine {
-  /** The config the engine was created with. */
+  /** The config the engine was created with (or as a move last rewrote its role patterns). */
   readonly config: BrainConfig;
   /** Runs an index pass (and the fold); returns its summary. */
   index(options?: IndexOptions): Promise<IndexSummary>;
   /** Keyword search over every indexed role. An empty query is `list(mode)`. Logs nothing. */
   search(query: string, options?: SearchOptions): Promise<SearchResponse>;
-  /** The activation list for `mode` (default `'hot'`): scored notes (memos, blog posts) and dangling items. Logs nothing. */
+  /** The activation list for `mode` (default `'hot'`): scored notes (memos, blog posts) and dangling targets. Logs nothing. */
   list(mode?: RankMode, options?: ListOptions): Promise<SearchResponse>;
-  /** A note with its sections, links and backlinks; logs a `read` for a memo or blog post unless `record: false`. */
-  readNote(path: string, options?: ReadNoteOptions): Promise<NoteView>;
-  /** Writes a note (creating it if needed), indexes it, and records a change. */
-  saveNote(path: string, text: string, options?: SaveNoteOptions): Promise<SaveResult>;
-  renameNote(from: string, to: string, options?: ChangeOptions): Promise<RenameResult>;
-  deleteNote(path: string, options?: ChangeOptions): Promise<DeleteResult>;
-  /** The local-mode commit: an index pass, then one change record for the uncommitted paths. */
-  commit(options?: CommitOptions): Promise<CommitResult>;
-  /** Change records, newest first; `query` searches their messages. */
-  log(options?: LogOptions): Promise<ChangeRecord[]>;
-  status(): Promise<EngineStatus>;
-  /** Every indexed note's path, title and role, sorted by path (for link autocomplete). */
-  noteTitles(): Promise<NoteTitle[]>;
   /**
-   * Dangling link targets, most linked first: `{ key, display, count }`.
-   * `key` is the normalized (lower-cased) item; `display` is the link text
-   * as written, to show and to name a note created from it.
+   * A note with its visible text, sections, links and backlinks; logs a
+   * `read` for a memo or blog post unless `record: false`.
    */
-  danglingLinks(): Promise<DanglingCount[]>;
+  readNote(note: NoteRef, options?: ReadNoteOptions): Promise<NoteView>;
+  /**
+   * Saves visible text: reads it back against the names as of `asOf`
+   * (creating dangling targets for links that match nothing), checks the
+   * base hash, writes the stored form, indexes it, and records a change. A
+   * path that names nothing creates the note (with its folders), taking the
+   * id of a dangling target of that name if there is one.
+   */
+  saveNote(note: NoteRef, text: string, options?: SaveNoteOptions): Promise<SaveResult>;
+  /**
+   * Saves a note's stored form as it is, with no reading back (restoring a
+   * past version, applying an import). Base-checked like `saveNote`.
+   */
+  saveStored(id: NoteId, stored: string, options?: SaveNoteOptions): Promise<SaveResult>;
+  /**
+   * Renames or moves a note, folder or link to `to` (a path: `a/Name.md`, or
+   * `a/b` for a folder), creating missing folders. Writes name records only;
+   * rewrites role patterns that name a moved folder; respells the working
+   * folder on hosts that have one.
+   */
+  move(from: ObjectRef, to: string, options?: MoveOptions): Promise<MoveResult>;
+  /** Deletes a note's text and unplaces it; its id is kept (links to it now dangle). */
+  deleteNote(note: NoteRef, options?: ChangeOptions): Promise<DeleteResult>;
+  /** Deletes an empty folder (`not-empty` otherwise). */
+  deleteFolder(
+    folder: ObjectRef,
+    options?: ChangeOptions,
+  ): Promise<{ readonly id: FolderId; readonly path: string }>;
+  /** Every placed folder, sorted by path. */
+  folders(): Promise<FolderView[]>;
+
+  /** Gives `note` another name: a link at `path` (`a/CLAUDE.md`). */
+  createLink(note: NoteRef, path: string, options?: ChangeOptions): Promise<LinkResult>;
+  /** Points the link at another note. */
+  retargetLink(link: ObjectRef, note: NoteRef, options?: ChangeOptions): Promise<LinkResult>;
+  /** Deletes the link; its note is untouched. */
+  deleteLink(link: ObjectRef, options?: ChangeOptions): Promise<LinkResult>;
+  /** Every link object, sorted by path. */
+  links(): Promise<LinkObjectView[]>;
+  /** Links whose target is not placed, sorted by path. */
+  brokenLinks(): Promise<LinkObjectView[]>;
+
+  /** Name entries and the current names revision (`NamesOptions`). */
+  names(options?: NamesOptions): Promise<NamesView>;
+  /** Renders stored text at a names revision (default: current); for history and restore. */
+  render(stored: string, options?: { readonly asOf?: number }): Promise<string>;
+
+  /** The local-mode commit: an index pass, then one change record for the uncommitted notes. */
+  commit(options?: CommitOptions): Promise<CommitResult>;
+  /** Change records, newest first, with their notes' current paths; `query` searches their messages. */
+  log(options?: LogOptions): Promise<ChangeView[]>;
+  status(): Promise<EngineStatus>;
+  /** Every indexed note's id, path, title and role, sorted by path (for link autocomplete). */
+  noteTitles(): Promise<NoteTitle[]>;
+  /** Dangling targets, most linked first. */
+  danglingLinks(): Promise<DanglingView[]>;
   /** The dated entry's path for `date` (default: today, in the host's local time zone). */
   diaryPath(date?: string): Promise<DiaryPath>;
   /**
-   * `diaryPath`, creating the file (and indexing it) if it does not exist.
-   * The generated file holds only its heading and is not the person's edit,
+   * `diaryPath`, creating the note (and indexing it) if it does not exist.
+   * The generated note holds only its heading and is not the person's edit,
    * so it is not uncommitted (no reminder names it) until they write in it.
    * `uncommitted: true` marks it uncommitted at once, for a host that
    * records every file it writes (the server, whose git history and change
    * log must agree).
    */
   ensureDiary(date?: string, options?: { readonly uncommitted?: boolean }): Promise<DiaryEntry>;
-  /** The event log and change records as JSON lines, in time order. */
+  /** The export, version 2: the `format` line, name entries, then events and change records in time order, as JSON lines. */
   exportLog(): Promise<string>;
-  /** Appends exported records (JSON lines, or parsed), skipping ids already stored, then folds. */
+  /**
+   * Appends exported records (JSON lines, or parsed), skipping ids already
+   * stored, then folds. A version 1 export (no `format` line) is converted
+   * first (`storage.convertV1`, against the brain's current paths).
+   */
   importLog(entries: string | readonly ExportRecord[]): Promise<ImportResult>;
 
   // --- Sync. An offline copy calls `prepareSync`, sends `request` to the
   // server, and passes the response to `applySync`, repeating while the
   // outcome says `more` (`runSync` does the loop). The server calls
-  // `applyRemote` to store pushed edits and entries.
+  // `applyRemote` to store what it accepted.
 
   /**
    * Stores changes that arrived from elsewhere without logging events:
-   * writes, deletes and renames notes, re-indexes them (relinking other notes
-   * and resolving dangling links as usual), appends the log entries and
+   * appends name entries (settling this copy's pending ones the server
+   * accepted), refreshes the names (a new revision, and a respell of a
+   * working folder), writes and deletes note texts by id, re-indexes the
+   * written notes and every note whose rendering changed, appends events and
    * change records (ids already stored are skipped), and folds. Local changes
    * not yet indexed are indexed (and logged) first, so they are never taken
    * for remote ones. Does not change the sync state.
@@ -579,27 +895,30 @@ export interface Engine {
   /** Where this copy stands with its server, and what is waiting to be pushed. */
   syncStatus(): Promise<SyncStatus>;
   /**
-   * Indexes local changes, then builds the next sync request: notes changed
-   * since their base hash (as writes, deletes and renames), and the log
-   * entries and change records after the pushed cursors. Changes nothing.
+   * Indexes local changes, then builds the next sync request: `delete` ops
+   * for notes whose text is gone (first, so that a stale delete makes the
+   * server reject the note's delete name record after it), then pending
+   * name entries as `name` ops in local order, then `write` ops for notes
+   * whose stored hash differs from their base; then events and change
+   * records after the pushed cursors. Changes nothing.
    */
   prepareSync(options?: PrepareSyncOptions): Promise<PreparedSync>;
   /**
-   * Applies the server's response to a prepared request: records the
-   * results (a conflicting or refused edit keeps this copy's text as a
-   * conflict file and takes the server's version), writes the notes the
-   * server sent unless this copy changed them since the last sync, appends
-   * the entries and change records, folds, and advances the sync state.
+   * Applies the server's response to a prepared request: settles the name
+   * entries (accepted with their mutation numbers, rejected with their
+   * reasons; a rejected one takes the server's name), keeps a conflicting
+   * write as a conflict copy (a new note beside the original, whose change
+   * record has `conflictOf`), applies the response's names, then its notes
+   * unless this copy changed them since the last sync, appends events and
+   * change records, folds, and advances the sync state.
    */
   applySync(prepared: PreparedSync, response: SyncResponse): Promise<SyncOutcome>;
   /** Forgets the sync state: the next sync starts from `since: 0` and pushes every note. */
   resetSync(): Promise<void>;
   /**
-   * The note each of these conflict copies belongs to (copy → original),
-   * as recorded when the copy was made: in the sync state on this copy, or
-   * in the change record that kept it (synced from other devices). A copy
-   * may sit in another folder than its note (`sync.conflictCopyPath`), so
-   * its name alone cannot say. Paths with no record are left out.
+   * The note each of these conflict copies belongs to (copy → original), as
+   * recorded in the change record that kept it (`ChangeRecord.conflictOf`).
+   * Ids with no record are left out.
    */
-  conflictOriginals(paths: readonly string[]): Promise<Record<string, string>>;
+  conflictOriginals(ids: readonly NoteId[]): Promise<Record<NoteId, NoteId>>;
 }

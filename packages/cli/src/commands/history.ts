@@ -25,19 +25,21 @@ import {
   resolveToken,
 } from '../remote/config.js';
 import { type RemoteEngine, type RemoteNoteVersion, createRemoteEngine } from '../remote/engine.js';
-import { sync as coreSync } from '@somememos/core';
+import { names, sync as coreSync } from '@somememos/core';
 import { syncWithServer } from './clone.js';
-import { refreshFromServer } from '../remote/flow.js';
+import { refreshFromServer, syncNames } from '../remote/flow.js';
 import { checkNotePath } from '../remote/workfolder.js';
 import { formatLocalTime } from './log.js';
 import { oneLineText, parseLimit, resolveNotePath } from './shared.js';
 import type { Command } from './types.js';
 
-const historyUsage = `Usage: somememos history <path> [--limit N]
+const historyUsage = `Usage: somememos history <path or note id> [--limit N]
 
-List a note's versions on the server, newest first, following renames back
-to its earlier paths: when, which commit, which client, and the change's
-message. Needs a server, since only the server keeps versions: run it in a
+List a note's versions on the server, newest first: when, which commit,
+which client, and the change's message. A note keeps its id for life, so its
+history includes the versions from before it was renamed or moved. A deleted
+note has no path: name it by its id (from 'history --json' or 'log --json').
+Needs a server, since only the server keeps versions: run it in a
 working folder (see 'somememos help setup') or in an offline copy made with
 'somememos clone', which asks its server.
 
@@ -48,22 +50,20 @@ ${GLOBAL_OPTIONS_HELP}
 
 Output: one line per version:
   <YYYY-MM-DD HH:MM>  <commit>  <client>  <message>
-with "(deleted)", "(renamed to <path>)" or "(renamed from <path>)" on the
-version that did that (a rename is one version, at its new path), and
-"[<path>]" when the version is from an earlier path. Times are local. With
---json: {path, versions: [{path, mutation, commit, hash, renamedTo,
-renamedFrom, time,
-client, message}]}.
+with "(deleted)" on a version that deleted it, and "[<path>]" when the note
+had another path at that version. Times are local. With --json: {id, path,
+versions: [{path, mutation, commit, hash, time, client, message}]}.
 
 Examples:
   somememos history memos/compost-tea.md
   somememos restore memos/compost-tea.md 1a2b3c4d5e6f
 `;
 
-const restoreUsage = `Usage: somememos restore <path> <commit> [-m <message>]
+const restoreUsage = `Usage: somememos restore <path or note id> <commit> [-m <message>]
 
 Make an earlier version of a note (a commit from 'somememos history') its
-current version. Nothing is rewritten: the restore is a new version, with
+current version (a deleted note, named by its id, comes back at its last
+path). Nothing is rewritten: the restore is a new version, with
 your message or "restore <path> to its version of <commit>". The working
 folder's copy is updated unless you have edited it. Needs a server: a working
 folder, or an offline copy made with 'somememos clone', which syncs first
@@ -127,10 +127,8 @@ async function online<T>(what: string, fn: () => Promise<T>): Promise<T> {
 export function formatVersion(session: Session, path: string, v: RemoteNoteVersion): string {
   const parts = [formatLocalTime(v.time), v.commit.slice(0, 12), v.client];
   let message = oneLineText(v.message.split('\n')[0] ?? '', 100) || '(no message)';
-  if (v.renamedTo) message += ` (renamed to ${session.displayPath(v.renamedTo)})`;
-  else if (v.renamedFrom) message += ` (renamed from ${session.displayPath(v.renamedFrom)})`;
-  else if (v.hash === null) message += ' (deleted)';
-  if (v.path !== path) message += ` [${session.displayPath(v.path)}]`;
+  if (v.hash === null) message += ' (deleted)';
+  if (v.path !== null && v.path !== path) message += ` [${session.displayPath(v.path)}]`;
   parts.push(message);
   return parts.join('  ');
 }
@@ -149,13 +147,14 @@ export const historyCommand: Command = {
       ctx.stdout(historyUsage);
       return EXIT_OK;
     }
-    if (positionals.length !== 1) throw new UsageError('give exactly one note path');
+    if (positionals.length !== 1) throw new UsageError('give exactly one note path or id');
     const limit = parseLimit(values.limit, 50) as number;
     if (limit < 1 || limit > 1000) throw new UsageError('--limit must be 1 to 1000');
     return withSession(ctx, brainOptions(globals), async (session) => {
       const server = needsServer(ctx, session, 'history');
-      const path = checkNotePath(resolveNotePath(session, positionals[0] as string));
-      const history = await online('history', () => server.engine.history(path, limit));
+      const ref = await noteRef(server, session, positionals[0] as string);
+      const history = await online('history', () => server.engine.history(ref.id, limit));
+      const path = ref.path ?? history.path ?? ref.id;
       emit(ctx, globals.json, history, (h) =>
         h.versions.map((v) => formatVersion(session, path, v)),
       );
@@ -178,7 +177,7 @@ export const restoreCommand: Command = {
       ctx.stdout(restoreUsage);
       return EXIT_OK;
     }
-    if (positionals.length !== 2) throw new UsageError('give the note path and the commit');
+    if (positionals.length !== 2) throw new UsageError('give the note path (or id) and the commit');
     const commit = positionals[1] as string;
     if (!/^[0-9a-f]{4,64}$/.test(commit)) {
       throw new UsageError(`${JSON.stringify(commit)} is not a commit id (see somememos history)`);
@@ -186,18 +185,20 @@ export const restoreCommand: Command = {
     const message = (values.message ?? []).join('\n\n').trim() || null;
     return withSession(ctx, brainOptions(globals), async (session) => {
       const server = needsServer(ctx, session, 'restore');
-      const path = checkNotePath(resolveNotePath(session, positionals[0] as string));
-      const full = await online('restore', () => resolveCommit(server.engine, path, commit));
+      const ref = await noteRef(server, session, positionals[0] as string);
+      const id = ref.id;
+      let path = ref.path ?? id;
+      const full = await online('restore', () => resolveCommit(server.engine, id, commit));
       const clone = server.clone;
       let baseHash: string | null | undefined;
       if (clone) {
         // Send this copy's changes first, so the restore is made against the
         // server's current version and nothing here is overwritten unseen.
         await online('restore', () => syncWithServer(ctx, clone.brain, clone.remote));
-        baseHash = (await coreSync.readSyncState(clone.brain.stores.meta)).bases[path] ?? null;
+        baseHash = (await coreSync.readSyncState(clone.brain.stores.meta)).bases[id] ?? null;
       }
       const result = await online('restore', () =>
-        server.engine.restore(path, full, {
+        server.engine.restore(id, full, {
           ...(message ? { message } : {}),
           ...(baseHash !== undefined ? { baseHash } : {}),
         }),
@@ -207,6 +208,8 @@ export const restoreCommand: Command = {
           `the server refused the restore of ${session.displayPath(path)}: it changed meanwhile; sync and try again`,
         );
       }
+      // A deleted note named by id comes back at a path: show that one.
+      if (ref.path === null && result.status === 'saved') path = result.path;
       let notice: string | null = null;
       if (server.remote) notice = await refreshFromServer(server.remote, path, session.displayPath);
       if (clone) {
@@ -226,10 +229,42 @@ export const restoreCommand: Command = {
   },
 };
 
+/**
+ * The note an argument names: a note id as it is (a deleted note has only
+ * its id), or a path looked up in this copy's names.
+ */
+async function noteRef(
+  server: VersionServer,
+  session: Session,
+  arg: string,
+): Promise<{ id: string; path: string | null }> {
+  if (names.isNoteId(arg)) return { id: arg, path: null };
+  const path = checkNotePath(resolveNotePath(session, arg));
+  return { id: await noteIdOf(server, path, session), path };
+}
+
+/** The note's permanent id: from the offline copy, or the working folder's copy of the names. */
+async function noteIdOf(server: VersionServer, path: string, session: Session): Promise<string> {
+  if (server.clone) {
+    try {
+      return (await server.clone.brain.engine.readNote(path, { record: false })).id;
+    } catch {
+      throw new CommandError(`this copy has no note at ${session.displayPath(path)}`);
+    }
+  }
+  const remote = server.remote as RemoteSession;
+  await online('history', () => syncNames(remote));
+  const id = remote.folder.names().table.lookupNote(path);
+  if (id === undefined) {
+    throw new CommandError(`the server has no note at ${session.displayPath(path)}`);
+  }
+  return id;
+}
+
 /** A full commit id from a prefix, using the note's history. */
-async function resolveCommit(engine: RemoteEngine, path: string, prefix: string): Promise<string> {
+async function resolveCommit(engine: RemoteEngine, id: string, prefix: string): Promise<string> {
   if (prefix.length === 40 || prefix.length === 64) return prefix;
-  const { versions } = await engine.history(path, 1000);
+  const { versions } = await engine.history(id, 1000);
   const matches = [...new Set(versions.map((v) => v.commit).filter((c) => c.startsWith(prefix)))];
   if (matches.length === 1) return matches[0] as string;
   throw new CommandError(

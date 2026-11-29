@@ -8,6 +8,7 @@
   import { APP_VERSION } from '#lib/version.ts';
   import Icon, { type IconName } from '#lib/components/Icon.svelte';
   import SyncIndicator from '#lib/components/SyncIndicator.svelte';
+  import UpgradeNotice from '#lib/components/UpgradeNotice.svelte';
   import { applyUpdate, updateAvailable } from '#lib/brain/updates.ts';
   import { brain, host, retry } from '#lib/ui/brain.svelte.ts';
   import { startSync, syncState } from '#lib/ui/sync.svelte.ts';
@@ -157,6 +158,7 @@
         <a class="button" href="{resolve('/more')}#sync-conflicts">Review</a>
       </div>
     {/if}
+    {#if !editing}<UpgradeNotice />{/if}
     {#if memoryOnly}
       <div class="notice memory-warning" role="status" data-testid="memory-warning">
         <strong>Your notes are not being saved on this device.</strong>

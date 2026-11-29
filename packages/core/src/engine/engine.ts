@@ -1,39 +1,61 @@
-// The brain engine (IMPLEMENTATION.md tasks 2.0 and 2.2): one object over a
-// brain's stores and content that every host calls. The CLI commands run it
-// over SQLite files and the file system; the web app's worker over SQLite in
-// the browser. Isomorphic.
+// The brain engine (IMPLEMENTATION.md tasks 2.0, 2.2 and I.2): one object
+// over a brain's stores and text that every host calls. Notes are objects
+// with permanent ids and names in the name table (PLAN.md section 4,
+// "Identity"): hosts see visible text, the engine stores the stored form and
+// reads visible text back against the names it was rendered at. The CLI runs
+// it over SQLite and a working folder, the web app's worker over SQLite in
+// the browser, the server over Postgres and its git repository. Isomorphic.
 
-import { runIndexPass, type IndexSummary } from '../indexing/pass.js';
+import { firstIndexedAt, addPendingRemote, readUncommitted } from '../indexing/state.js';
 import { matchesAllClauses, parseQuery } from '../keyword/query.js';
-import {
-  addPendingRemote,
-  firstIndexedAt,
-  readUncommitted,
-  writeUncommitted,
-} from '../indexing/state.js';
 import * as markdown from '../markdown/index.js';
+import { normalizeDanglingKey } from '../markdown/resolve.js';
+import { isNoteId, isObjectId } from '../names/ids.js';
+import {
+  createLinkRecord,
+  createNoteRecord,
+  deleteRecord,
+  moveRecord,
+  renameRecord,
+  retargetRecord,
+  type NameRecord,
+} from '../names/records.js';
+import { ensureFolders, type NameView } from '../names/table.js';
+import { linkSpelling, readBack, render } from '../names/text.js';
 import { decayed } from '../ranking/decayed.js';
 import { isRankMode, rankingParamsFromConfig, type RankMode } from '../ranking/params.js';
 import type { RankedResult } from '../ranking/rank.js';
 import { rankActivation, rankSearch } from '../ranking/stores.js';
-import { foldOptions, type BrainConfig } from '../storage/config.js';
-import { contentHash, type ContentStore } from '../storage/content.js';
-import { foldPending } from '../storage/fold.js';
+import { foldOptions } from '../storage/config.js';
+import { contentHash } from '../storage/content.js';
+import {
+  convertV1,
+  type ConvertV1Report,
+  type V1Change,
+  type V1LogEntry,
+} from '../storage/convert-v1.js';
+import { foldWithNames } from '../storage/fold.js';
 import type {
   ChangeInput,
-  ChangeRecord,
+  EventInput,
   LogInput,
+  NameInput,
+  NoteId,
   NoteRecord,
-  NoteRole,
-  Stores,
 } from '../storage/types.js';
-import { changeOp, newId, normalizeChangePaths, unixNow } from '../storage/validate.js';
+import { newId } from '../storage/validate.js';
+import { folderPathProblem } from '../sync/protocol.js';
+import { BrainContext, nameError, pathCovers, type EngineOptions } from './context.js';
+import { localDate } from './dates.js';
 import { createSyncMethods } from './sync.js';
 import {
+  EXPORT_FORMAT_VERSION,
   EngineError,
   type ChangeOptions,
+  type ChangeView,
   type CommitOptions,
   type CommitResult,
+  type DanglingView,
   type DeleteResult,
   type DiaryEntry,
   type DiaryPath,
@@ -41,14 +63,20 @@ import {
   type EngineStatus,
   type ExportRecord,
   type Finite,
+  type FolderView,
   type ImportResult,
-  type IndexOptions,
+  type LinkObjectView,
+  type LinkResult,
+  type LinkView,
   type ListOptions,
   type LogOptions,
+  type MoveOptions,
+  type MoveResult,
+  type NameEntryView,
+  type NoteName,
   type NoteTitle,
   type NoteView,
   type ReadNoteOptions,
-  type RenameResult,
   type ResultView,
   type SaveNoteOptions,
   type SaveResult,
@@ -56,13 +84,7 @@ import {
   type SearchResponse,
 } from './types.js';
 
-export interface EngineOptions {
-  readonly stores: Stores;
-  readonly content: ContentStore;
-  readonly config: BrainConfig;
-  /** The clock, whole Unix seconds. Default: the system clock. Use the stores' clock. */
-  readonly now?: () => number;
-}
+export { META_APPLIED_CONFIG, pathCovers, type EngineOptions } from './context.js';
 
 /** Results per search or list when no limit is given. */
 export const DEFAULT_RESULT_LIMIT = 20;
@@ -79,18 +101,7 @@ export function finite<T>(value: T): Finite<T> {
   return value as Finite<T>;
 }
 
-/** The local calendar date of a Unix time, `YYYY-MM-DD`, in the host's time zone. */
-export function localDate(unixSeconds: number): string {
-  const d = new Date(unixSeconds * 1000);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
-
-/** Whether `path` is `filter` or lies inside the folder `filter` (`''` is the whole brain). */
-export function pathCovers(filter: string, path: string): boolean {
-  const f = filter.replace(/\/+$/, '');
-  return f === '' || path === f || path.startsWith(`${f}/`);
-}
+export { localDate } from './dates.js';
 
 /**
  * A brain-relative note path, normalized (`./` and `..` applied, no leading
@@ -107,575 +118,34 @@ export function normalizeNotePath(path: string): string {
   return normalized;
 }
 
+/** A brain-relative folder path, normalized, or an `EngineError('invalid-path')`. */
+export function normalizeFolderPath(path: string): string {
+  const normalized =
+    typeof path === 'string' && !path.startsWith('/') ? markdown.normalizePath(path) : null;
+  if (normalized === null || normalized === '' || folderPathProblem(normalized) !== null) {
+    throw new EngineError('invalid-path', `not a folder path inside the brain: ${String(path)}`);
+  }
+  return normalized;
+}
+
 function isDateString(value: string): boolean {
   return markdown.parseCalendarDate(value) !== null;
 }
 
-/** Creates the engine for one brain. The host owns `stores` and closes them. */
-export function createEngine(options: EngineOptions): Engine {
-  const { stores, content, config } = options;
-  const now = options.now ?? unixNow;
-  const classifier = markdown.createRoleClassifier(config.roles);
-  const rankingInput = rankingParamsFromConfig(config);
-
-  // Calls run one at a time, in order.
-  let tail: Promise<unknown> = Promise.resolve();
-  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
-    const run = tail.then(fn, fn);
-    tail = run.catch(() => undefined);
-    return run;
-  };
-
-  /** The role of a note path, or an EngineError for excluded and role-less paths. */
-  const roleOf = (path: string): NoteRole => {
-    const match = classifier.classify(path);
-    if (match?.role === 'excluded') {
-      throw new EngineError('excluded', 'that path is excluded from somememos', null);
-    }
-    if (!match) {
-      throw new EngineError('not-found', `${path} has no role in this brain's config`, path);
-    }
-    return match.role;
-  };
-
-  /** A blog post's publish state, read from its front matter; null for other roles. */
-  const publishedOf = async (note: NoteRecord): Promise<boolean | null> => {
-    if (note.role !== 'blog') return null;
-    const text = await content.read(note.path);
-    return text === undefined ? false : markdown.isPublished(text);
-  };
-
-  const pass = (opts: IndexOptions & { readonly record?: boolean } = {}): Promise<IndexSummary> =>
-    runIndexPass({
-      stores,
-      content,
-      config,
-      classifier,
-      now,
-      ...(opts.rebuild ? { rebuild: true } : {}),
-      ...(opts.paths && opts.paths.length > 0 ? { paths: opts.paths } : {}),
-      ...(opts.record === false ? { record: false } : {}),
-    });
-
-  /** Appends one change record for `paths` and drops them from the uncommitted list. Under the index lock. */
-  const recordChange = async (
-    paths: readonly string[],
-    message: string | null | undefined,
-  ): Promise<ChangeRecord> => {
-    const msg = message?.trim() ? message.trim() : null;
-    const input: ChangeInput = {
-      id: newId(),
-      time: now(),
-      client: config.clientId,
-      message: msg,
-      op: changeOp(msg, config.changeOps),
-      paths: normalizeChangePaths(paths),
-    };
-    await stores.events.appendChanges([input]);
-    const covered = new Set(input.paths);
-    await writeUncommitted(
-      stores.meta,
-      (await readUncommitted(stores.meta)).filter((p) => !covered.has(p)),
-    );
-    // The stored record carries its seq; find it (newest first, so it is near the top).
-    const stored = (await stores.events.changes({ since: input.time, limit: 50 })).find(
-      (c) => c.id === input.id,
-    );
-    return stored ?? { ...input, seq: 0 };
-  };
-
-  const view = async (
-    results: readonly RankedResult[],
-    mode: RankMode,
-    query: string | null,
-  ): Promise<SearchResponse> => {
-    const at = now();
-    const notes = new Map<string, NoteRecord>();
-    const published = new Map<string, boolean | null>();
-    const displays = new Map<string, string>();
-    if (results.some((r) => r.dangling)) {
-      for (const d of await stores.notes.danglingTargets()) displays.set(d.key, d.display);
-    }
-    for (const r of results) {
-      if (r.path === null || notes.has(r.path)) continue;
-      const n = await stores.notes.getNote(r.path);
-      if (n) {
-        notes.set(r.path, n);
-        published.set(r.path, await publishedOf(n));
-      }
-    }
-    return {
-      mode,
-      query,
-      at,
-      results: results.map((r): ResultView => {
-        const note = r.path === null ? undefined : notes.get(r.path);
-        return {
-          item: r.item,
-          path: r.path,
-          dangling: r.dangling,
-          title: r.dangling ? (displays.get(r.item) ?? r.title) : r.title,
-          role: note?.role ?? null,
-          date: note?.date ?? null,
-          published: r.path === null ? null : (published.get(r.path) ?? null),
-          sectionId: r.sectionId,
-          heading: r.heading,
-          snippet: r.snippet,
-          rankKey: Number.isFinite(r.rankKey) ? r.rankKey : null,
-          components: finite(r.components),
-          now: finite(decayed(r.components, at, config.halfLives)),
-        };
-      }),
-    };
-  };
-
-  const checkMode = (mode: unknown): RankMode => {
-    if (!isRankMode(mode)) {
-      throw new EngineError('invalid-argument', `unknown mode: ${String(mode)}`);
-    }
-    return mode;
-  };
-
-  const checkLimit = (limit: number | undefined): number => {
-    const n = limit ?? DEFAULT_RESULT_LIMIT;
-    if (!Number.isSafeInteger(n) || n < 0) {
-      throw new EngineError('invalid-argument', `limit must be an integer >= 0, not ${limit}`);
-    }
-    return n;
-  };
-
-  const listImpl = async (mode: RankMode, limit: number): Promise<SearchResponse> => {
-    const ranked = await rankActivation(stores, mode, { ...rankingInput, limit });
-    return view(ranked, mode, null);
-  };
-
-  const diaryPathImpl = (date: string | undefined): DiaryPath => {
-    const pattern = classifier.datedPatterns[0];
-    if (pattern === undefined) {
-      throw new EngineError(
-        'no-dated-pattern',
-        'this brain declares no dated pattern; add one to "roles" in its config, e.g. "dated": ["diary/{YYYY}/{MM}/{YYYY}-{MM}-{DD}.md"]',
-      );
-    }
-    const day = date ?? localDate(now());
-    if (!isDateString(day)) {
-      throw new EngineError('invalid-argument', `not a calendar date like 2026-01-31: ${day}`);
-    }
-    let path: string;
-    try {
-      path = markdown.renderDatedPath(pattern, day);
-    } catch (error) {
-      throw new EngineError(
-        'no-dated-pattern',
-        `the first dated pattern '${pattern}' cannot name an entry: ${(error as Error).message}`,
-      );
-    }
-    if (classifier.classify(path)?.role !== 'dated') {
-      throw new EngineError(
-        'no-dated-pattern',
-        `the first dated pattern '${pattern}' names a path whose role is not dated; check the roles in the config`,
-      );
-    }
-    return { path, date: day };
-  };
-
-  const sync = createSyncMethods({
-    stores,
-    content,
-    config,
-    classifier,
-    now,
-    pass: (opts = {}) => pass(opts),
-    recordChange: (paths, message) => recordChange(paths, message),
-    today: () => localDate(now()),
-  });
-
-  const engine: Engine = {
-    config,
-
-    applyRemote: (input) => serial(() => sync.applyRemote(input ?? {})),
-    syncStatus: () => serial(() => sync.syncStatus()),
-    prepareSync: (opts) => serial(() => sync.prepareSync(opts)),
-    applySync: (prepared, response) => serial(() => sync.applySync(prepared, response)),
-    resetSync: () => serial(() => sync.resetSync()),
-    conflictOriginals: (paths) => serial(() => sync.conflictOriginals(paths ?? [])),
-
-    index: (opts = {}) => serial(() => pass(opts)),
-
-    search: (query, opts: SearchOptions = {}) =>
-      serial(async () => {
-        const mode = checkMode(opts.mode ?? 'hot');
-        const limit = checkLimit(opts.limit);
-        for (const d of [opts.since, opts.until]) {
-          if (d !== undefined && !isDateString(d)) {
-            throw new EngineError('invalid-argument', `not a calendar date like 2026-01-31: ${d}`);
-          }
-        }
-        if (typeof query !== 'string' || query.trim() === '') return listImpl(mode, limit);
-        const dated = opts.since !== undefined || opts.until !== undefined;
-        let ranked = await rankSearch(stores, query, {
-          ...rankingInput,
-          mode,
-          ...(dated ? { searchRoles: ['dated', 'blog'] as const } : { limit }),
-        });
-        if (dated) {
-          const inRange = async (r: RankedResult): Promise<boolean> => {
-            const date = r.path === null ? null : (await stores.notes.getNote(r.path))?.date;
-            if (!date) return false;
-            if (opts.since !== undefined && date < opts.since) return false;
-            if (opts.until !== undefined && date > opts.until) return false;
-            return true;
-          };
-          const kept: RankedResult[] = [];
-          for (const r of ranked) {
-            if (kept.length >= limit) break;
-            if (await inRange(r)) kept.push(r);
-          }
-          ranked = kept;
-        }
-        return view(ranked, mode, query);
-      }),
-
-    list: (mode = 'hot', opts: ListOptions = {}) =>
-      serial(() => listImpl(checkMode(mode), checkLimit(opts.limit))),
-
-    readNote: (rawPath, opts: ReadNoteOptions = {}) =>
-      serial(async (): Promise<NoteView> => {
-        const path = normalizeNotePath(rawPath);
-        const role = roleOf(path);
-        const text = await content.read(path);
-        if (text === undefined) throw new EngineError('not-found', `no note at ${path}`, path);
-        const hash = await contentHash(text);
-        let note = await stores.notes.getNote(path);
-        if (!note || note.contentHash !== hash || note.role !== role) {
-          await pass({ paths: [path] });
-          note = await stores.notes.getNote(path);
-        }
-        if (!note) throw new EngineError('not-found', `no note at ${path}`, path);
-        let recorded = false;
-        if ((opts.record ?? true) && markdown.isScoredRole(note.role)) {
-          const time = now();
-          const event: LogInput = {
-            id: newId(),
-            kind: 'read',
-            item: path,
-            time,
-            client: config.clientId,
-          };
-          await stores.events.append([event], { now: time });
-          await foldPending(stores.events, stores.scores, foldOptions(config));
-          recorded = true;
-        }
-        return {
-          path,
-          text,
-          hash,
-          mtime: note.mtime,
-          title: note.title,
-          role: note.role,
-          date: note.date,
-          published: note.role === 'blog' ? markdown.isPublished(text) : null,
-          sections: (await stores.terms.sectionsOf(path)).map((s) => ({
-            index: s.index,
-            heading: s.heading,
-            startLine: s.startLine,
-            endLine: s.endLine,
-          })),
-          links: await stores.notes.linksFrom(path),
-          backlinks: await stores.notes.backlinks(path),
-          recorded,
-        };
-      }),
-
-    saveNote: (rawPath, text, opts: SaveNoteOptions = {}) =>
-      serial(async (): Promise<SaveResult> => {
-        if (typeof text !== 'string')
-          throw new EngineError('invalid-argument', 'text must be a string');
-        const path = normalizeNotePath(rawPath);
-        const role = roleOf(path);
-        const existing = await content.stat(path);
-        let currentText: string | null = null;
-        let currentHash: string | null = null;
-        if (existing) {
-          currentText = (await content.read(path)) ?? null;
-          currentHash = currentText === null ? null : await contentHash(currentText);
-        }
-        if (opts.baseHash !== undefined && opts.baseHash !== currentHash) {
-          return { status: 'conflict', path, baseHash: opts.baseHash, currentHash, currentText };
-        }
-        const hash = await contentHash(text);
-        if (currentHash !== null && currentHash === hash)
-          return { status: 'unchanged', path, hash };
-        if (role === 'source' && currentHash !== null) {
-          throw new EngineError(
-            'source-immutable',
-            `${path} is a source; sources are immutable once they exist`,
-            path,
-          );
-        }
-        const written = await content.write(path, text, { mtime: now() });
-        return stores.indexTransaction(async () => {
-          const index = await pass({ paths: [path] });
-          const change = await recordChange([path], opts.message);
-          return {
-            status: 'saved' as const,
-            path,
-            hash,
-            created: currentHash === null,
-            mtime: written.mtime,
-            change,
-            index,
-          };
-        });
-      }),
-
-    renameNote: (rawFrom, rawTo, opts: ChangeOptions = {}) =>
-      serial(async (): Promise<RenameResult> => {
-        const from = normalizeNotePath(rawFrom);
-        const to = normalizeNotePath(rawTo);
-        roleOf(from);
-        roleOf(to);
-        if (from === to)
-          throw new EngineError('invalid-argument', 'a note cannot be renamed to itself');
-        if (!(await content.stat(from)))
-          throw new EngineError('not-found', `no note at ${from}`, from);
-        if (await content.stat(to)) throw new EngineError('exists', `a note exists at ${to}`, to);
-        await content.rename(from, to);
-        return stores.indexTransaction(async () => {
-          const index = await pass({ paths: [from, to] });
-          const change = await recordChange([from, to], opts.message);
-          return { status: 'renamed' as const, from, to, change, index };
-        });
-      }),
-
-    deleteNote: (rawPath, opts: ChangeOptions = {}) =>
-      serial(async (): Promise<DeleteResult> => {
-        const path = normalizeNotePath(rawPath);
-        roleOf(path);
-        if (!(await content.remove(path))) {
-          throw new EngineError('not-found', `no note at ${path}`, path);
-        }
-        return stores.indexTransaction(async () => {
-          const index = await pass({ paths: [path] });
-          const change = await recordChange([path], opts.message);
-          return { status: 'deleted' as const, path, change, index };
-        });
-      }),
-
-    commit: (opts: CommitOptions = {}) =>
-      serial(() =>
-        stores.indexTransaction(async (): Promise<CommitResult> => {
-          const index = await pass();
-          const pending = await readUncommitted(stores.meta);
-          const filters = opts.paths ?? [];
-          const selected =
-            filters.length === 0
-              ? pending
-              : pending.filter((p) => filters.some((f) => pathCovers(f, p)));
-          const chosen = new Set(selected);
-          const remaining = pending.filter((p) => !chosen.has(p));
-          if (selected.length === 0) return { committed: false, change: null, remaining, index };
-          const change = await recordChange(selected, opts.message);
-          return { committed: true, change, remaining, index };
-        }),
-      ),
-
-    log: (opts: LogOptions = {}) =>
-      serial(async () => {
-        if (opts.query !== undefined && typeof opts.query !== 'string') {
-          throw new EngineError('invalid-argument', 'query must be a string');
-        }
-        const query = opts.query?.trim() ? parseQuery(opts.query, stores.terms.analyzer) : null;
-        const changes = await stores.events.changes({
-          ...(opts.path !== undefined ? { path: opts.path } : {}),
-          ...(opts.op !== undefined ? { op: opts.op } : {}),
-          ...(opts.since !== undefined ? { since: opts.since } : {}),
-          ...(opts.until !== undefined ? { until: opts.until } : {}),
-          ...(opts.all && opts.limit !== undefined && !query ? { limit: opts.limit } : {}),
-        });
-        // A message search scans the change records, newest first; at personal-brain
-        // scale (thousands of records) that is a few milliseconds, so there is no index.
-        const matching = query
-          ? changes.filter(
-              (c) =>
-                c.message !== null && matchesAllClauses(c.message, query, stores.terms.analyzer),
-            )
-          : changes;
-        const shown = opts.all
-          ? matching
-          : matching.filter(
-              (c) =>
-                c.paths.length === 0 ||
-                c.paths.some((p) => classifier.classify(p)?.role !== 'dated'),
-            );
-        return opts.limit === undefined ? shown : shown.slice(0, Math.max(0, opts.limit));
-      }),
-
-    status: () =>
-      serial(async (): Promise<EngineStatus> => {
-        const notes = await stores.notes.listNotes();
-        const byRole = { memo: 0, dated: 0, source: 0, blog: 0 };
-        for (const n of notes) byRole[n.role]++;
-        return {
-          clientId: config.clientId,
-          notes: { total: notes.length, ...byRole },
-          sections: (await stores.terms.statistics()).sectionCount,
-          dangling: (await stores.notes.danglingTargets()).length,
-          events: await stores.events.countByKind(),
-          changes: (await stores.events.changes()).length,
-          uncommitted: await readUncommitted(stores.meta),
-          fold: {
-            cursor: (await stores.scores.foldState()).cursor,
-            lastSeq: await stores.events.lastSeq(),
-          },
-          firstIndexedAt: await firstIndexedAt(stores.meta),
-          config: {
-            weights: config.weights,
-            alpha: config.alpha,
-            halfLives: config.halfLives,
-            burstWindow: config.burstWindow,
-            roles: config.roles,
-            analyzer: config.analyzer,
-            changeOps: config.changeOps,
-          },
-        };
-      }),
-
-    noteTitles: () =>
-      serial(async () => {
-        const out: NoteTitle[] = [];
-        for (const n of await stores.notes.listNotes()) {
-          out.push({
-            path: n.path,
-            title: n.title,
-            role: n.role,
-            date: n.date,
-            published: await publishedOf(n),
-          });
-        }
-        return out;
-      }),
-
-    danglingLinks: () => serial(async () => stores.notes.danglingTargets()),
-
-    diaryPath: (date) => serial(async () => diaryPathImpl(date)),
-
-    ensureDiary: (date, options = {}) =>
-      serial(async (): Promise<DiaryEntry> => {
-        const { path, date: day } = diaryPathImpl(date);
-        if (await content.stat(path)) return { path, date: day, created: false };
-        const stub = `# ${day}\n`;
-        if (options?.uncommitted === true) {
-          await content.write(path, stub, { mtime: now() });
-          await pass({ paths: [path] });
-          return { path, date: day, created: true };
-        }
-        // Any change already on disk is logged as usual first.
-        await pass();
-        // The generated heading is not the person's edit: it logs nothing and
-        // is not uncommitted (so no reminder names it). It is indexed like
-        // any note; the first real edit to it is uncommitted as usual.
-        await addPendingRemote(stores.meta, { [path]: await contentHash(stub) });
-        await content.write(path, stub, { mtime: now() });
-        await pass({ paths: [path] });
-        return { path, date: day, created: true };
-      }),
-
-    exportLog: () =>
-      serial(async () => {
-        const records: { time: number; order: number; record: ExportRecord }[] = [];
-        let order = 0;
-        for (const e of await stores.events.readAfter(0)) {
-          const record: ExportRecord =
-            e.kind === 'rename'
-              ? {
-                  type: 'log',
-                  id: e.id,
-                  kind: e.kind,
-                  item: e.item,
-                  to: e.to,
-                  time: e.time,
-                  client: e.client,
-                }
-              : {
-                  type: 'log',
-                  id: e.id,
-                  kind: e.kind,
-                  item: e.item,
-                  time: e.time,
-                  client: e.client,
-                };
-          records.push({ time: e.time, order: order++, record });
-        }
-        for (const c of (await stores.events.changes()).reverse()) {
-          records.push({
-            time: c.time,
-            order: order++,
-            record: {
-              type: 'change',
-              id: c.id,
-              time: c.time,
-              client: c.client,
-              message: c.message,
-              op: c.op,
-              paths: [...c.paths],
-            },
-          });
-        }
-        records.sort((a, b) => a.time - b.time || a.order - b.order);
-        return records.map((r) => `${JSON.stringify(r.record)}\n`).join('');
-      }),
-
-    importLog: (entries) =>
-      serial(async (): Promise<ImportResult> => {
-        const records = typeof entries === 'string' ? parseExport(entries) : entries;
-        const log: LogInput[] = [];
-        const changes: ChangeInput[] = [];
-        for (const r of records) {
-          if (r.type === 'log') {
-            if (r.kind === 'rename') {
-              if (typeof r.to !== 'string') {
-                throw new EngineError('invalid-argument', `rename record ${r.id} has no "to"`);
-              }
-              log.push({
-                id: r.id,
-                kind: 'rename',
-                item: r.item,
-                to: r.to,
-                time: r.time,
-                client: r.client,
-              });
-            } else {
-              log.push({ id: r.id, kind: r.kind, item: r.item, time: r.time, client: r.client });
-            }
-          } else if (r.type === 'change') {
-            changes.push({
-              id: r.id,
-              time: r.time,
-              client: r.client,
-              message: r.message ?? null,
-              op: r.op ?? null,
-              paths: r.paths ?? [],
-            });
-          } else {
-            throw new EngineError(
-              'invalid-argument',
-              `unknown record type: ${String((r as { type?: unknown }).type)}`,
-            );
-          }
-        }
-        const appendedLog = await stores.events.append(log);
-        const appendedChanges = await stores.events.appendChanges(changes);
-        const f = await foldPending(stores.events, stores.scores, foldOptions(config));
-        return {
-          log: appendedLog,
-          changes: appendedChanges,
-          folded: { events: f.events, renames: f.renames },
-        };
-      }),
-  };
-  return engine;
+/** The literal folder a role pattern names first (`memos/` → `memos`), with the rest. */
+function rewritePattern(pattern: string, from: string, to: string): string {
+  const lead = /^(?:\.\/|\/)*/.exec(pattern)?.[0] ?? '';
+  const rest = pattern.slice(lead.length);
+  if (rest === from) return lead + to;
+  if (rest.startsWith(`${from}/`)) return lead + to + rest.slice(from.length);
+  return pattern;
 }
+
+const byPath = <T extends { path: string | null; id: string }>(a: T, b: T): number => {
+  const pa = a.path ?? '￿';
+  const pb = b.path ?? '￿';
+  return pa < pb ? -1 : pa > pb ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+};
 
 /** Parses `events.jsonl` text into records (blank lines skipped). */
 export function parseExport(text: string): ExportRecord[] {
@@ -697,4 +167,1262 @@ export function parseExport(text: string): ExportRecord[] {
     out.push(value as ExportRecord);
   });
   return out;
+}
+
+/** True when exported records are version 1 (no format line, paths for items, rename records). */
+function isVersion1(records: readonly ExportRecord[]): boolean {
+  if (records.length === 0) return false;
+  if ((records[0] as { type?: unknown }).type === 'format') return false;
+  return true;
+}
+
+/** Creates the engine for one brain. The host owns `stores` and `text` and closes them. */
+export function createEngine(options: EngineOptions): Engine {
+  const ctx = new BrainContext(options);
+  const { stores } = ctx;
+  const now = ctx.now;
+  let rankingInput = rankingParamsFromConfig(ctx.config);
+
+  // Calls run one at a time, in order.
+  let tail: Promise<unknown> = Promise.resolve();
+  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = tail.then(fn, fn);
+    tail = run.catch(() => undefined);
+    return run;
+  };
+
+  /** A blog post's publish state, read from its front matter; null for other roles. */
+  const publishedOf = async (note: NoteRecord): Promise<boolean | null> => {
+    if (note.role !== 'blog') return null;
+    const stored = await ctx.loadStored(note.id, false);
+    return stored === undefined ? false : markdown.isPublished(stored);
+  };
+
+  /** A note named by id or path, at `view`. */
+  interface Resolved {
+    readonly id: NoteId;
+    /** The path asked for (the link's path when through a link), or the note's path. */
+    readonly path: string;
+    /** The note's own path; null when it is not placed. */
+    readonly notePath: string | null;
+    /** True when the path named a link. */
+    readonly viaLink: boolean;
+  }
+
+  /**
+   * Resolves a note reference. A path is checked for its role first (an
+   * excluded path is refused before anything is looked up). `missing: true`
+   * returns null for a path that names nothing.
+   */
+  function resolveNote(view: NameView, ref: string): Resolved;
+  function resolveNote(view: NameView, ref: string, missing: true): Resolved | null;
+  function resolveNote(view: NameView, ref: string, missing = false): Resolved | null {
+    if (typeof ref === 'string' && isNoteId(ref)) {
+      const entry = view.get(ref);
+      if (!entry || entry.object !== 'note') {
+        throw new EngineError('not-found', `no note with the id ${ref}`, ref);
+      }
+      const notePath = view.path(entry.id);
+      return { id: entry.id, path: notePath ?? ref, notePath, viaLink: false };
+    }
+    const path = normalizeNotePath(ref);
+    ctx.roleOf(path);
+    const found = view.lookup(path);
+    if (found === undefined) {
+      if (missing) return null;
+      throw new EngineError('not-found', `no note at ${path}`, path);
+    }
+    const entry = view.get(found);
+    if (entry?.object === 'link') {
+      const note = view.noteFor(found);
+      if (note === undefined)
+        throw new EngineError('not-found', `the link ${path} is broken`, path);
+      return { id: note, path, notePath: view.path(note), viaLink: true };
+    }
+    if (entry?.object !== 'note') throw new EngineError('not-found', `no note at ${path}`, path);
+    return {
+      id: entry.id,
+      path: view.path(entry.id) ?? path,
+      notePath: view.path(entry.id),
+      viaLink: false,
+    };
+  }
+
+  /** A link whose note is excluded is that note's second name: it is not changed from outside. */
+  const refuseExcludedLink = (view: NameView, link: { readonly target?: string }): void => {
+    if (
+      typeof link.target === 'string' &&
+      ctx.isExcludedObject(view, view.resolveAlias(link.target))
+    ) {
+      throw new EngineError('excluded', 'that path is excluded from somememos', null);
+    }
+  };
+
+  /** An object (note, folder or link) named by id or path. */
+  const resolveObject = (view: NameView, ref: string): string => {
+    if (typeof ref === 'string' && isObjectId(ref)) {
+      const entry = view.get(ref);
+      if (!entry || entry.parent === null)
+        throw new EngineError('not-found', `no object ${ref}`, ref);
+      return entry.id;
+    }
+    if (typeof ref !== 'string' || ref.trim() === '') {
+      throw new EngineError('invalid-path', 'an object is named by its id or its path');
+    }
+    const path = markdown.isMarkdownPath(ref) ? normalizeNotePath(ref) : normalizeFolderPath(ref);
+    if (markdown.isMarkdownPath(path)) ctx.roleOf(path);
+    const found = view.lookup(path);
+    if (found === undefined) throw new EngineError('not-found', `nothing at ${path}`, path);
+    return found;
+  };
+
+  const noteName = (view: NameView, id: NoteId): NoteName => ({ id, path: view.path(id) });
+
+  const view = async (
+    results: readonly RankedResult[],
+    mode: RankMode,
+    query: string | null,
+  ): Promise<SearchResponse> => {
+    const at = now();
+    const { table } = await ctx.names();
+    const notes = new Map<string, NoteRecord>();
+    const published = new Map<string, boolean | null>();
+    for (const r of results) {
+      if (r.dangling || notes.has(r.item)) continue;
+      const n = await stores.notes.getNote(r.item);
+      if (n) {
+        notes.set(r.item, n);
+        published.set(r.item, await publishedOf(n));
+      }
+    }
+    return {
+      mode,
+      query,
+      at,
+      results: results.map((r): ResultView => {
+        const note = notes.get(r.item);
+        return {
+          item: r.item,
+          path: r.dangling ? null : (note?.path ?? table.path(r.item)),
+          dangling: r.dangling,
+          title: r.dangling ? (table.get(r.item)?.name ?? r.title) : (note?.title ?? r.title),
+          role: note?.role ?? null,
+          date: note?.date ?? null,
+          published: r.dangling ? null : (published.get(r.item) ?? null),
+          sectionId: r.sectionId,
+          heading: r.heading,
+          snippet: r.snippet,
+          rankKey: Number.isFinite(r.rankKey) ? r.rankKey : null,
+          components: finite(r.components),
+          now: finite(decayed(r.components, at, ctx.config.halfLives)),
+        };
+      }),
+    };
+  };
+
+  const checkMode = (mode: unknown): RankMode => {
+    if (!isRankMode(mode)) {
+      throw new EngineError('invalid-argument', `unknown mode: ${String(mode)}`);
+    }
+    return mode;
+  };
+
+  const checkLimit = (limit: number | undefined): number => {
+    const n = limit ?? DEFAULT_RESULT_LIMIT;
+    if (!Number.isSafeInteger(n) || n < 0) {
+      throw new EngineError('invalid-argument', `limit must be an integer >= 0, not ${limit}`);
+    }
+    return n;
+  };
+
+  /** Dangling targets: unplaced notes that notes link to. */
+  const danglingSet = async (): Promise<Set<string>> =>
+    new Set((await stores.notes.danglingTargets()).map((d) => d.id));
+
+  const listImpl = async (mode: RankMode, limit: number): Promise<SearchResponse> => {
+    const ranked = await rankActivation(stores, mode, {
+      ...rankingInput,
+      limit,
+      dangling: await danglingSet(),
+    });
+    return view(ranked, mode, null);
+  };
+
+  const diaryPathImpl = (date: string | undefined): { path: string; date: string } => {
+    const pattern = ctx.classifier.datedPatterns[0];
+    if (pattern === undefined) {
+      throw new EngineError(
+        'no-dated-pattern',
+        'this brain declares no dated pattern; add one to "roles" in its config, e.g. "dated": ["diary/{YYYY}/{MM}/{YYYY}-{MM}-{DD}.md"]',
+      );
+    }
+    const day = date ?? localDate(now());
+    if (!isDateString(day)) {
+      throw new EngineError('invalid-argument', `not a calendar date like 2026-01-31: ${day}`);
+    }
+    let path: string;
+    try {
+      path = markdown.renderDatedPath(pattern, day);
+    } catch (error) {
+      throw new EngineError(
+        'no-dated-pattern',
+        `the first dated pattern '${pattern}' cannot name an entry: ${(error as Error).message}`,
+      );
+    }
+    if (ctx.roleAt(path) !== 'dated') {
+      throw new EngineError(
+        'no-dated-pattern',
+        `the first dated pattern '${pattern}' names a path whose role is not dated; check the roles in the config`,
+      );
+    }
+    return { path, date: day };
+  };
+
+  // --- Writing a note
+
+  interface WriteInput {
+    readonly id: NoteId;
+    /** Name records to append first (a create, its folders, new dangling targets). */
+    readonly records: readonly NameRecord[];
+    readonly stored: string;
+    readonly path: string;
+    readonly created: boolean;
+    readonly message: string | null | undefined;
+    /** Record the write as coming from elsewhere (not uncommitted, no events). */
+    readonly quiet?: boolean;
+    /** Skip the change record. */
+    readonly noChange?: boolean;
+  }
+
+  const writeNote = async (w: WriteInput) => {
+    await ctx.appendNames(w.records, w.path);
+    const hash = await contentHash(w.stored);
+    if (w.quiet) await addPendingRemote(stores.meta, { [w.id]: hash });
+    const written = await ctx.writeStored(w.id, w.stored, now());
+    return stores.indexTransaction(async () => {
+      const index = await ctx.pass({ ids: [w.id], only: true });
+      const change = w.noChange ? null : await ctx.recordChange([w.id], w.message);
+      const { head, table } = await ctx.names();
+      return {
+        hash,
+        mtime: written.mtime,
+        index,
+        change,
+        namesRevision: head,
+        path: table.path(w.id) ?? w.path,
+      };
+    });
+  };
+
+  /** Visible text read back for a save: the stored form and the records it needs. */
+  const readBackFor = async (
+    visible: string,
+    asOf: number | undefined,
+    source: { id: NoteId | null; path: string; created: { id: NoteId; key: string } | null },
+  ): Promise<{ stored: string; records: NameRecord[] }> => {
+    const { table: head } = await ctx.names();
+    const at = await ctx.viewAt(asOf);
+    const created = source.created;
+    const sourceRef = source.id !== null && at.get(source.id)?.parent ? source.id : source.path;
+    const back = readBack(
+      visible,
+      at,
+      sourceRef,
+      ctx.readBackOptions(at, {
+        danglingId: (key) => {
+          if (created && key === created.key) return created.id;
+          return (
+            head.danglingByKey(key).find((id) => head.get(id)?.parent === null) ?? ctx.newId('note')
+          );
+        },
+      }),
+    );
+    const records = back.records.filter(
+      (r) => head.get(r.id) === undefined && (created === null || r.id !== created.id),
+    );
+    return { stored: back.text, records };
+  };
+
+  const saveImpl = async (
+    ref: string,
+    input: { visible: string } | { stored: string },
+    opts: SaveNoteOptions,
+  ): Promise<SaveResult> => {
+    const { table } = await ctx.names();
+    const found = resolveNote(table, ref, true);
+    let id: NoteId;
+    let path: string;
+    let createRecords: NameRecord[] = [];
+    let created: { id: NoteId; key: string } | null = null;
+    if (found) {
+      if (found.notePath === null) {
+        // An unplaced note by id (a dangling target or a deleted note): only
+        // a path places it, given as `placeAt` (a restore), keeping its id.
+        if (opts.placeAt === undefined) {
+          throw new EngineError('not-found', 'that note has no folder; save it by path', ref);
+        }
+        if (ctx.isExcludedObject(table, found.id)) {
+          throw new EngineError('excluded', 'that path is excluded from somememos', null);
+        }
+        path = normalizeNotePath(opts.placeAt);
+        const folders = ensureFolders(table, markdown.dirName(path), ctx.newId);
+        if (!folders.ok) throw nameError(folders.rejection, path);
+        createRecords = [
+          ...folders.records,
+          createNoteRecord(found.id, folders.folder, markdown.stripMd(markdown.baseName(path))),
+        ];
+        id = found.id;
+      } else {
+        id = found.id;
+        path = found.notePath;
+      }
+    } else {
+      path = normalizeNotePath(ref);
+      const c = ctx.createRecords(table, path);
+      id = c.id;
+      createRecords = c.records;
+      created = { id, key: normalizeDanglingKey(markdown.stripMd(markdown.baseName(path))) };
+    }
+    const role = ctx.roleOf(path);
+    const currentStored = createRecords.length > 0 ? undefined : await ctx.loadStored(id);
+    const currentHash = currentStored === undefined ? null : await contentHash(currentStored);
+    let stored: string;
+    let dangling: NameRecord[] = [];
+    if ('visible' in input) {
+      const back = await readBackFor(input.visible, opts.asOf, {
+        id: createRecords.length > 0 ? null : id,
+        path,
+        created,
+      });
+      stored = back.stored;
+      dangling = back.records;
+    } else {
+      stored = input.stored;
+    }
+    if (opts.baseHash !== undefined && opts.baseHash !== currentHash) {
+      const names = await ctx.names();
+      return {
+        status: 'conflict',
+        id: createRecords.length > 0 ? null : id,
+        path,
+        baseHash: opts.baseHash,
+        currentHash,
+        currentText: currentStored === undefined ? null : render(currentStored, names.table),
+        namesRevision: names.head,
+      };
+    }
+    const hash = await contentHash(stored);
+    if (currentHash !== null && currentHash === hash && dangling.length === 0) {
+      return { status: 'unchanged', id, path, hash };
+    }
+    if (role === 'source' && currentHash !== null) {
+      throw new EngineError(
+        'source-immutable',
+        `${path} is a source; sources are immutable once they exist`,
+        path,
+      );
+    }
+    const w = await writeNote({
+      id,
+      records: [...createRecords, ...dangling],
+      stored,
+      path,
+      created: currentHash === null,
+      message: opts.message,
+    });
+    return {
+      status: 'saved',
+      id,
+      path: w.path,
+      hash: w.hash,
+      created: currentHash === null,
+      mtime: w.mtime,
+      namesRevision: w.namesRevision,
+      change: w.change as NonNullable<typeof w.change>,
+      index: w.index,
+    };
+  };
+
+  // --- Links
+
+  const linkView = (table: NameView, id: string): LinkObjectView => {
+    const entry = table.get(id);
+    const target = table.resolveAlias(entry?.target as string);
+    const note = table.noteFor(id);
+    return {
+      id,
+      path: table.path(id) as string,
+      target,
+      targetPath: table.path(target),
+      broken: note === undefined,
+    };
+  };
+
+  const linkChange = async (
+    status: LinkResult['status'],
+    records: NameRecord[],
+    linkId: string,
+    target: NoteId,
+    message: string | null | undefined,
+    path: string,
+  ): Promise<LinkResult> => {
+    const before = (await ctx.names()).table;
+    const shown = status === 'unlinked' ? linkView(before, linkId) : null;
+    const names = await ctx.appendNames(records, path);
+    await ctx.pass({ renamed: [linkId], only: true });
+    const change = await ctx.recordChange([target], message, null, true);
+    return {
+      status,
+      link: shown ?? linkView(names.table, linkId),
+      namesRevision: names.head,
+      change,
+    };
+  };
+
+  const sync = createSyncMethods(ctx);
+
+  const engine: Engine = {
+    get config() {
+      return ctx.config;
+    },
+
+    applyRemote: (input) => serial(() => sync.applyRemote(input ?? {})),
+    syncStatus: () => serial(() => sync.syncStatus()),
+    prepareSync: (opts) => serial(() => sync.prepareSync(opts)),
+    applySync: (prepared, response) => serial(() => sync.applySync(prepared, response)),
+    resetSync: () => serial(() => sync.resetSync()),
+    conflictOriginals: (ids) => serial(() => sync.conflictOriginals(ids ?? [])),
+
+    index: (opts = {}) =>
+      serial(() =>
+        ctx.pass({
+          ...(opts.rebuild ? { rebuild: true } : {}),
+          ...(opts.ids ? { ids: opts.ids } : {}),
+          ...(opts.renamed ? { renamed: opts.renamed } : {}),
+        }),
+      ),
+
+    search: (query, opts: SearchOptions = {}) =>
+      serial(async () => {
+        const mode = checkMode(opts.mode ?? 'hot');
+        const limit = checkLimit(opts.limit);
+        for (const d of [opts.since, opts.until]) {
+          if (d !== undefined && !isDateString(d)) {
+            throw new EngineError('invalid-argument', `not a calendar date like 2026-01-31: ${d}`);
+          }
+        }
+        if (typeof query !== 'string' || query.trim() === '') return listImpl(mode, limit);
+        const dated = opts.since !== undefined || opts.until !== undefined;
+        let ranked = await rankSearch(stores, query, {
+          ...rankingInput,
+          mode,
+          ...(dated ? { searchRoles: ['dated', 'blog'] as const } : { limit }),
+        });
+        if (dated) {
+          const kept: RankedResult[] = [];
+          for (const r of ranked) {
+            if (kept.length >= limit) break;
+            const date = (await stores.notes.getNote(r.item))?.date;
+            if (!date) continue;
+            if (opts.since !== undefined && date < opts.since) continue;
+            if (opts.until !== undefined && date > opts.until) continue;
+            kept.push(r);
+          }
+          ranked = kept;
+        }
+        return view(ranked, mode, query);
+      }),
+
+    list: (mode = 'hot', opts: ListOptions = {}) =>
+      serial(() => listImpl(checkMode(mode), checkLimit(opts.limit))),
+
+    readNote: (ref, opts: ReadNoteOptions = {}) =>
+      serial(async (): Promise<NoteView> => {
+        let { table } = await ctx.names();
+        const found = resolveNote(table, ref);
+        if (found.notePath === null) {
+          throw new EngineError(
+            'not-found',
+            'that note has no text (a dangling link or a deleted note)',
+            ref,
+          );
+        }
+        const role = ctx.roleOf(found.notePath);
+        const stored = await ctx.loadStored(found.id);
+        if (stored === undefined) {
+          throw new EngineError('not-found', `no text for ${found.path}`, found.path);
+        }
+        const hash = await contentHash(stored);
+        let note = await stores.notes.getNote(found.id);
+        if (
+          !note ||
+          note.contentHash !== hash ||
+          note.role !== role ||
+          note.path !== found.notePath
+        ) {
+          await ctx.pass({ ids: [found.id], only: true });
+          note = await stores.notes.getNote(found.id);
+        }
+        if (!note) throw new EngineError('not-found', `no note at ${found.path}`, found.path);
+        let recorded = false;
+        if ((opts.record ?? true) && markdown.isScoredRole(note.role)) {
+          const time = now();
+          const event: LogInput = {
+            id: newId(),
+            kind: 'read',
+            item: found.id,
+            time,
+            client: ctx.config.clientId,
+          };
+          await stores.events.append([event], { now: time });
+          await foldWithNames(
+            stores.events,
+            stores.scores,
+            stores.indexMeta,
+            (await ctx.names()).table,
+            foldOptions(ctx.config),
+          );
+          recorded = true;
+        }
+        const names = await ctx.names();
+        table = names.table;
+        const links: LinkView[] = (await stores.notes.linksFrom(found.id)).map((l) => {
+          const target = table.resolveAlias(l.target);
+          const path = table.path(target);
+          return { id: target, path, name: linkSpelling(table, target), dangling: path === null };
+        });
+        links.sort(byPath);
+        const backlinks = (await stores.notes.backlinks(found.id)).map((b) => noteName(table, b));
+        backlinks.sort(byPath);
+        return {
+          id: found.id,
+          path: found.path,
+          notePath: found.notePath,
+          text: render(stored, table),
+          hash,
+          namesRevision: names.head,
+          mtime: note.mtime,
+          title: note.title,
+          role: note.role,
+          date: note.date,
+          published: note.role === 'blog' ? markdown.isPublished(stored) : null,
+          sections: (await stores.terms.sectionsOf(found.id)).map((s) => ({
+            index: s.index,
+            heading: s.heading,
+            startLine: s.startLine,
+            endLine: s.endLine,
+          })),
+          links,
+          backlinks,
+          aliases: table
+            .linksTo(found.id)
+            .map((l) => table.path(l.id) as string)
+            .sort(),
+          recorded,
+        };
+      }),
+
+    saveNote: (ref, text, opts: SaveNoteOptions = {}) =>
+      serial(async (): Promise<SaveResult> => {
+        if (typeof text !== 'string') {
+          throw new EngineError('invalid-argument', 'text must be a string');
+        }
+        return saveImpl(ref, { visible: text }, opts);
+      }),
+
+    saveStored: (id, stored, opts: SaveNoteOptions = {}) =>
+      serial(async (): Promise<SaveResult> => {
+        if (typeof stored !== 'string') {
+          throw new EngineError('invalid-argument', 'text must be a string');
+        }
+        if (!isNoteId(id)) throw new EngineError('invalid-path', 'saveStored takes a note id', id);
+        return saveImpl(id, { stored }, opts);
+      }),
+
+    move: (from, to, opts: MoveOptions = {}) =>
+      serial(async (): Promise<MoveResult> => {
+        const at = await ctx.viewAt(opts.asOf);
+        const id = resolveObject(at, from);
+        const { table } = await ctx.names();
+        const current = table.get(id);
+        if (!current || current.parent === null) {
+          throw new EngineError('not-found', `nothing at ${from}`, from);
+        }
+        const object = current.object;
+        if (object === 'link') refuseExcludedLink(table, current);
+        const fromPath = table.path(id) as string;
+        if (object !== 'folder') ctx.roleOf(fromPath);
+        const toPath = object === 'folder' ? normalizeFolderPath(to) : normalizeNotePath(to);
+        if (object !== 'folder') ctx.roleOf(toPath);
+        else if (
+          ctx.roleAt(`${toPath}/x.md`) === 'excluded' ||
+          ctx.roleAt(`${fromPath}/x.md`) === 'excluded'
+        ) {
+          throw new EngineError('excluded', 'that path is excluded from somememos', null);
+        }
+        const name =
+          object === 'folder'
+            ? markdown.baseName(toPath)
+            : markdown.stripMd(markdown.baseName(toPath));
+        const folders = ensureFolders(table, markdown.dirName(toPath), ctx.newId);
+        if (!folders.ok) throw nameError(folders.rejection, toPath);
+        if (folders.folder === current.parent && name === current.name) {
+          throw new EngineError('invalid-argument', 'that is where it is already', toPath);
+        }
+        const record =
+          folders.folder === current.parent && folders.records.length === 0
+            ? renameRecord(current, name)
+            : moveRecord(current, folders.folder, name);
+        ctx.lastRespell = null;
+        const names = await ctx.appendNames([...folders.records, record], toPath);
+        const after = names.table;
+        const newPath = after.path(id) as string;
+
+        // Role patterns that name the folder follow it (PLAN.md section 4).
+        const rolePatterns: { from: string; to: string }[] = [];
+        if (object === 'folder') {
+          const roles: Record<string, string[]> = {};
+          let changedRoles = false;
+          for (const [role, patterns] of Object.entries(ctx.config.roles)) {
+            roles[role] = (patterns ?? []).map((p) => {
+              const q = rewritePattern(p, fromPath, newPath);
+              if (q !== p) {
+                rolePatterns.push({ from: p, to: q });
+                changedRoles = true;
+              }
+              return q;
+            });
+          }
+          if (changedRoles) {
+            await ctx.setConfig({ ...ctx.config, roles });
+            rankingInput = rankingParamsFromConfig(ctx.config);
+          }
+        }
+        const respelled = ctx.working ? ((await ctx.syncWorking()) ?? ctx.lastRespell) : null;
+        const moved: NoteId[] = [];
+        if (object === 'note') moved.push(id);
+        else if (object === 'link') moved.push(after.resolveAlias(current.target as string));
+        else {
+          for (const n of after.notes()) {
+            const p = after.path(n.id);
+            if (p !== null && p.startsWith(`${newPath}/`)) moved.push(n.id);
+          }
+        }
+        return stores.indexTransaction(async () => {
+          const index = await ctx.pass({ renamed: [id], only: true });
+          const change = await ctx.recordChange(moved, opts.message, null, true);
+          return {
+            status: 'moved' as const,
+            id,
+            object,
+            from: fromPath,
+            to: newPath,
+            namesRevision: names.head,
+            rolePatterns,
+            change,
+            respelled: ctx.working
+              ? (respelled ?? {
+                  from: names.head,
+                  to: names.head,
+                  rewritten: [],
+                  moved: [],
+                  kept: [],
+                  blocked: [],
+                })
+              : null,
+            index,
+          };
+        });
+      }),
+
+    deleteNote: (ref, opts: ChangeOptions = {}) =>
+      serial(async (): Promise<DeleteResult> => {
+        const { table } = await ctx.names();
+        const found = resolveNote(table, ref);
+        if (found.viaLink) {
+          throw new EngineError(
+            'invalid-argument',
+            `${found.path} is a link (another name for a note); delete the link instead`,
+            found.path,
+          );
+        }
+        if (found.notePath === null) throw new EngineError('not-found', `no note at ${ref}`, ref);
+        ctx.roleOf(found.notePath);
+        const current = table.get(found.id);
+        await ctx.removeText(found.id);
+        await ctx.appendNames(
+          [deleteRecord(current as NonNullable<typeof current>)],
+          found.notePath,
+        );
+        return stores.indexTransaction(async () => {
+          const index = await ctx.pass({ ids: [found.id], only: true });
+          const change = await ctx.recordChange([found.id], opts.message);
+          return {
+            status: 'deleted' as const,
+            id: found.id,
+            path: found.notePath as string,
+            change,
+            index,
+          };
+        });
+      }),
+
+    deleteFolder: (ref, _opts: ChangeOptions = {}) =>
+      serial(async () => {
+        const { table } = await ctx.names();
+        const id = resolveObject(table, ref);
+        const entry = table.get(id);
+        if (!entry || entry.object !== 'folder') {
+          throw new EngineError('not-found', `no folder at ${ref}`, ref);
+        }
+        if (ctx.isExcludedObject(table, id)) {
+          throw new EngineError('excluded', 'that path is excluded from somememos', null);
+        }
+        const path = table.path(id) as string;
+        if (table.children(id).length > 0) {
+          throw new EngineError('not-empty', `the folder ${path} is not empty`, path);
+        }
+        await ctx.appendNames([deleteRecord(entry)], path);
+        return { id, path };
+      }),
+
+    folders: () =>
+      serial(async () => {
+        const { table } = await ctx.names();
+        const out: FolderView[] = table.folders().map((f) => {
+          const children = table.children(f.id);
+          return {
+            id: f.id,
+            path: table.path(f.id) as string,
+            notes: children.filter((c) => c.object === 'note').length,
+            folders: children.filter((c) => c.object === 'folder').length,
+          };
+        });
+        return out.sort(byPath);
+      }),
+
+    createLink: (noteRef, path, opts: ChangeOptions = {}) =>
+      serial(async () => {
+        const { table } = await ctx.names();
+        const note = resolveNote(table, noteRef);
+        if (note.notePath === null)
+          throw new EngineError('not-found', 'that note has no folder', noteRef);
+        // No second name for an excluded note (named by id, its path was not checked).
+        ctx.roleOf(note.notePath);
+        const linkPath = normalizeNotePath(path);
+        ctx.roleOf(linkPath);
+        const folders = ensureFolders(table, markdown.dirName(linkPath), ctx.newId);
+        if (!folders.ok) throw nameError(folders.rejection, linkPath);
+        const id = ctx.newId('link');
+        const record = createLinkRecord(
+          id,
+          folders.folder,
+          markdown.stripMd(markdown.baseName(linkPath)),
+          note.id,
+        );
+        return linkChange(
+          'linked',
+          [...folders.records, record],
+          id,
+          note.id,
+          opts.message,
+          linkPath,
+        );
+      }),
+
+    retargetLink: (linkRef, noteRef, opts: ChangeOptions = {}) =>
+      serial(async () => {
+        const { table } = await ctx.names();
+        const id = resolveObject(table, linkRef);
+        const entry = table.get(id);
+        if (!entry || entry.object !== 'link')
+          throw new EngineError('not-found', `no link at ${linkRef}`, linkRef);
+        refuseExcludedLink(table, entry);
+        const note = resolveNote(table, noteRef);
+        if (note.notePath !== null) ctx.roleOf(note.notePath);
+        else if (ctx.isExcludedObject(table, note.id)) {
+          throw new EngineError('excluded', 'that path is excluded from somememos', null);
+        }
+        return linkChange(
+          'retargeted',
+          [retargetRecord(entry, note.id)],
+          id,
+          note.id,
+          opts.message,
+          table.path(id) as string,
+        );
+      }),
+
+    deleteLink: (linkRef, opts: ChangeOptions = {}) =>
+      serial(async () => {
+        const { table } = await ctx.names();
+        const id = resolveObject(table, linkRef);
+        const entry = table.get(id);
+        if (!entry || entry.object !== 'link')
+          throw new EngineError('not-found', `no link at ${linkRef}`, linkRef);
+        refuseExcludedLink(table, entry);
+        return linkChange(
+          'unlinked',
+          [deleteRecord(entry)],
+          id,
+          table.resolveAlias(entry.target as string),
+          opts.message,
+          table.path(id) as string,
+        );
+      }),
+
+    links: () =>
+      serial(async () => {
+        const { table } = await ctx.names();
+        return table
+          .links()
+          .map((l) => linkView(table, l.id))
+          .sort(byPath);
+      }),
+
+    brokenLinks: () =>
+      serial(async () => {
+        const { table } = await ctx.names();
+        return table
+          .links()
+          .map((l) => linkView(table, l.id))
+          .filter((l) => l.broken)
+          .sort(byPath);
+      }),
+
+    names: (opts = {}) =>
+      serial(async () => {
+        const { table, head } = await ctx.names();
+        const entries =
+          opts.sinceMutation !== undefined
+            ? await stores.events.names({ afterMutation: opts.sinceMutation })
+            : await stores.events.names();
+        const shown: NameEntryView[] = [];
+        for (const e of entries) {
+          if (ctx.isExcludedObject(table, e.record.id)) continue;
+          shown.push({
+            id: e.id,
+            record: e.record,
+            time: e.time,
+            client: e.client,
+            state: e.state,
+            mutation: e.mutation,
+          });
+        }
+        return { revision: head, entries: shown };
+      }),
+
+    render: (stored, opts = {}) =>
+      serial(async () => {
+        if (typeof stored !== 'string')
+          throw new EngineError('invalid-argument', 'text must be a string');
+        return render(stored, await ctx.viewAt(opts.asOf));
+      }),
+
+    commit: (opts: CommitOptions = {}) =>
+      serial(() =>
+        stores.indexTransaction(async (): Promise<CommitResult> => {
+          const filters = (opts.paths ?? []).map((p) => markdown.normalizePath(p) ?? p);
+          const index = await ctx.pass({ force: filters });
+          const { table } = await ctx.names();
+          const pending = await readUncommitted(stores.meta);
+          const selected =
+            filters.length === 0
+              ? pending
+              : pending.filter((id) => {
+                  const path = table.path(id);
+                  return path !== null && filters.some((f) => pathCovers(f, path));
+                });
+          const chosen = new Set(selected);
+          const remaining = pending
+            .filter((p) => !chosen.has(p))
+            .map((id) => noteName(table, id))
+            .sort(byPath);
+          const created = index.adopted.map((a) => noteName(table, a.id)).sort(byPath);
+          if (selected.length === 0) {
+            return { committed: false, change: null, remaining, created, index };
+          }
+          const change = await ctx.recordChange(selected, opts.message);
+          return { committed: true, change, remaining, created, index };
+        }),
+      ),
+
+    log: (opts: LogOptions = {}) =>
+      serial(async () => {
+        if (opts.query !== undefined && typeof opts.query !== 'string') {
+          throw new EngineError('invalid-argument', 'query must be a string');
+        }
+        const { table } = await ctx.names();
+        let note: NoteId | undefined;
+        if (opts.note !== undefined) {
+          if (isNoteId(opts.note)) note = table.resolveAlias(opts.note);
+          else note = resolveNote(table, opts.note).id;
+        }
+        const query = opts.query?.trim() ? parseQuery(opts.query, stores.terms.analyzer) : null;
+        const changes = await stores.events.changes({
+          ...(note !== undefined ? { note } : {}),
+          ...(opts.op !== undefined ? { op: opts.op } : {}),
+          ...(opts.since !== undefined ? { since: opts.since } : {}),
+          ...(opts.until !== undefined ? { until: opts.until } : {}),
+          ...(opts.all && opts.limit !== undefined && !query ? { limit: opts.limit } : {}),
+        });
+        const matching = query
+          ? changes.filter(
+              (c) =>
+                c.message !== null && matchesAllClauses(c.message, query, stores.terms.analyzer),
+            )
+          : changes;
+        // Excluded notes are never shown: they leave the record, and a record
+        // that named only excluded notes is left out.
+        const views: ChangeView[] = [];
+        for (const c of matching) {
+          const notes = c.notes.filter((id) => !ctx.isExcludedObject(table, id));
+          if (c.notes.length > 0 && notes.length === 0) continue;
+          views.push({ ...c, notes, paths: notes.map((id) => table.path(id)) });
+        }
+        const shown = opts.all
+          ? views
+          : views.filter(
+              (c) =>
+                c.paths.length === 0 ||
+                c.paths.some((p) => p === null || ctx.roleAt(p) !== 'dated'),
+            );
+        return opts.limit === undefined ? shown : shown.slice(0, Math.max(0, opts.limit));
+      }),
+
+    status: () =>
+      serial(async (): Promise<EngineStatus> => {
+        const { table, head } = await ctx.names();
+        const notes = await stores.notes.listNotes();
+        const byRole = { memo: 0, dated: 0, source: 0, blog: 0 };
+        for (const n of notes) byRole[n.role]++;
+        const uncommitted = (await readUncommitted(stores.meta))
+          .map((id) => noteName(table, id))
+          .sort(byPath);
+        let unknown: string[] = [];
+        let missing: { id: NoteId; path: string }[] = [];
+        if (ctx.working) {
+          const scan = await ctx.working.scan();
+          unknown = scan.unknown.filter((p) => {
+            const role = ctx.roleAt(p);
+            return role !== null && role !== 'excluded';
+          });
+          missing = scan.missing.filter((m) => ctx.roleAt(m.path) !== 'excluded');
+        }
+        const pending = (await stores.events.names()).filter((e) => e.state === 'pending').length;
+        const events = await stores.events.countByKind();
+        const activity = { read: events.read, edit: events.edit, mention: events.mention };
+        return {
+          clientId: ctx.config.clientId,
+          notes: { total: notes.length, ...byRole },
+          sections: (await stores.terms.statistics()).sectionCount,
+          dangling: (await stores.notes.danglingTargets()).length,
+          events,
+          activity: { ...activity, total: activity.read + activity.edit + activity.mention },
+          changes: (await stores.events.changes()).length,
+          uncommitted,
+          unknown,
+          missing,
+          names: {
+            revision: head,
+            working: ctx.working ? await ctx.working.revision() : null,
+            pending,
+            records: events.name,
+          },
+          fold: {
+            cursor: (await stores.scores.foldState()).cursor,
+            lastSeq: await stores.events.lastSeq(),
+          },
+          firstIndexedAt: await firstIndexedAt(stores.meta),
+          config: {
+            weights: ctx.config.weights,
+            alpha: ctx.config.alpha,
+            halfLives: ctx.config.halfLives,
+            burstWindow: ctx.config.burstWindow,
+            roles: ctx.config.roles,
+            analyzer: ctx.config.analyzer,
+            changeOps: ctx.config.changeOps,
+          },
+        };
+      }),
+
+    noteTitles: () =>
+      serial(async () => {
+        const out: NoteTitle[] = [];
+        for (const n of await stores.notes.listNotes()) {
+          out.push({
+            id: n.id,
+            path: n.path,
+            title: n.title,
+            role: n.role,
+            date: n.date,
+            published: await publishedOf(n),
+          });
+        }
+        return out;
+      }),
+
+    danglingLinks: () =>
+      serial(async (): Promise<DanglingView[]> => {
+        const { table } = await ctx.names();
+        return (await stores.notes.danglingTargets()).map((d) => ({
+          id: d.id,
+          name: table.get(d.id)?.name ?? d.id,
+          count: d.count,
+        }));
+      }),
+
+    diaryPath: (date) =>
+      serial(async (): Promise<DiaryPath> => {
+        const { path, date: day } = diaryPathImpl(date);
+        const { table } = await ctx.names();
+        return { path, date: day, id: table.lookupNote(path) ?? null };
+      }),
+
+    ensureDiary: (date, options = {}) =>
+      serial(async (): Promise<DiaryEntry> => {
+        const { path, date: day } = diaryPathImpl(date);
+        // Any change already made is logged as usual first.
+        await ctx.pass();
+        const { table } = await ctx.names();
+        const existing = table.lookupNote(path);
+        if (existing !== undefined && (await ctx.text.stat(existing))) {
+          return { path, date: day, id: existing, created: false };
+        }
+        const stub = `# ${day}\n`;
+        const c =
+          existing !== undefined ? { id: existing, records: [] } : ctx.createRecords(table, path);
+        // The generated heading is not the person's edit: it logs nothing and
+        // is not uncommitted (so no reminder names it), unless the host asks.
+        await writeNote({
+          id: c.id,
+          records: c.records,
+          stored: stub,
+          path,
+          created: true,
+          message: null,
+          quiet: options?.uncommitted !== true,
+          noChange: true,
+        });
+        return { path, date: day, id: c.id, created: true };
+      }),
+
+    exportLog: () =>
+      serial(async () => {
+        const { table, head } = await ctx.names();
+        const lines: ExportRecord[] = [
+          { type: 'format', version: EXPORT_FORMAT_VERSION, namesRevision: head },
+        ];
+        for (const e of await stores.events.names()) {
+          if (ctx.isExcludedObject(table, e.record.id)) continue;
+          lines.push({
+            type: 'name',
+            id: e.id,
+            record: e.record,
+            time: e.time,
+            client: e.client,
+            mutation: e.state === 'accepted' ? e.mutation : null,
+          });
+        }
+        const timed: { time: number; order: number; record: ExportRecord }[] = [];
+        let order = 0;
+        for (const e of await stores.events.readAfter(0)) {
+          if (e.kind === 'name') continue;
+          if (ctx.isExcludedObject(table, e.item)) continue;
+          timed.push({
+            time: e.time,
+            order: order++,
+            record: {
+              type: 'log',
+              id: e.id,
+              kind: e.kind,
+              item: e.item,
+              time: e.time,
+              client: e.client,
+            },
+          });
+        }
+        for (const c of (await stores.events.changes()).reverse()) {
+          if (c.notes.some((id) => ctx.isExcludedObject(table, id))) continue;
+          timed.push({
+            time: c.time,
+            order: order++,
+            record: {
+              type: 'change',
+              id: c.id,
+              time: c.time,
+              client: c.client,
+              message: c.message,
+              op: c.op,
+              notes: [...c.notes],
+              conflictOf: c.conflictOf,
+            },
+          });
+        }
+        timed.sort((a, b) => a.time - b.time || a.order - b.order);
+        return [...lines, ...timed.map((t) => t.record)]
+          .map((r) => `${JSON.stringify(r)}\n`)
+          .join('');
+      }),
+
+    importLog: (entries) =>
+      serial(async (): Promise<ImportResult> => {
+        const records = typeof entries === 'string' ? parseExport(entries) : entries;
+        let events: EventInput[] = [];
+        let names: NameInput[] = [];
+        let changes: ChangeInput[] = [];
+        let converted: ConvertV1Report | null = null;
+        if (isVersion1(records)) {
+          const result = await convertImport(records);
+          events = result.events;
+          names = result.names;
+          changes = result.changes;
+          converted = result.report;
+        } else {
+          for (const r of records) {
+            if (r.type === 'format') {
+              if (r.version !== EXPORT_FORMAT_VERSION) {
+                throw new EngineError(
+                  'invalid-argument',
+                  `unknown export format ${String(r.version)}`,
+                );
+              }
+            } else if (r.type === 'name') {
+              names.push({
+                id: r.id,
+                kind: 'name',
+                record: r.record,
+                time: r.time,
+                client: r.client,
+                mutation: r.mutation ?? null,
+              });
+            } else if (r.type === 'log') {
+              events.push({ id: r.id, kind: r.kind, item: r.item, time: r.time, client: r.client });
+            } else if (r.type === 'change') {
+              changes.push({
+                id: r.id,
+                time: r.time,
+                client: r.client,
+                message: r.message ?? null,
+                op: r.op ?? null,
+                notes: r.notes ?? [],
+                conflictOf: r.conflictOf ?? null,
+              });
+            } else {
+              throw new EngineError(
+                'invalid-argument',
+                `unknown record type: ${String((r as { type?: unknown }).type)}`,
+              );
+            }
+          }
+        }
+        let appendedNames;
+        let appendedLog;
+        let appendedChanges;
+        try {
+          appendedNames = await stores.events.append(names);
+          appendedLog = await stores.events.append(events);
+          appendedChanges = await stores.events.appendChanges(changes);
+        } catch (error) {
+          throw new EngineError(
+            'invalid-argument',
+            `the export holds an invalid entry: ${(error as Error).message}`,
+          );
+        }
+        await ctx.refreshNames();
+        await ctx.syncWorking();
+        await ctx.pass();
+        const f = await foldWithNames(
+          stores.events,
+          stores.scores,
+          stores.indexMeta,
+          (await ctx.names()).table,
+          foldOptions(ctx.config),
+        );
+        return {
+          log: appendedLog,
+          names: appendedNames,
+          changes: appendedChanges,
+          folded: { events: f.events },
+          converted,
+        };
+      }),
+  };
+
+  /**
+   * A version 1 export converted for this brain (`storage.convertV1`): into
+   * an empty brain as it is; into one with notes, each version 1 item that
+   * ends at a path this brain has is mapped onto that note's id.
+   */
+  async function convertImport(records: readonly ExportRecord[]) {
+    const log: V1LogEntry[] = [];
+    const v1changes: V1Change[] = [];
+    for (const raw of records) {
+      const r = raw as unknown as Record<string, unknown>;
+      if (r.type === 'log') {
+        log.push({
+          id: String(r.id),
+          kind: r.kind as V1LogEntry['kind'],
+          item: String(r.item),
+          ...(typeof r.to === 'string' ? { to: r.to } : {}),
+          time: Number(r.time),
+          client: String(r.client),
+        });
+      } else if (r.type === 'change') {
+        v1changes.push({
+          id: String(r.id),
+          time: Number(r.time),
+          client: String(r.client),
+          message: (r.message as string | null) ?? null,
+          op: (r.op as string | null) ?? null,
+          paths: Array.isArray(r.paths) ? (r.paths as string[]) : [],
+        });
+      } else {
+        throw new EngineError(
+          'invalid-argument',
+          `unknown record type in a version 1 export: ${String(r.type)}`,
+        );
+      }
+    }
+    const { table } = await ctx.names();
+    const existing = new Map<string, NoteId>();
+    for (const n of table.notes()) {
+      const p = table.path(n.id);
+      if (p !== null && ctx.roleAt(p) !== 'excluded') existing.set(p, n.id);
+    }
+    const paths = [...existing.keys()];
+    if (ctx.working) {
+      for (const p of (await ctx.working.scan()).unknown) {
+        const role = ctx.roleAt(p);
+        if (role !== null && role !== 'excluded') paths.push(p);
+      }
+    }
+    let result;
+    try {
+      result = convertV1({ log, changes: v1changes, paths, now: now() });
+    } catch (error) {
+      throw new EngineError(
+        'invalid-argument',
+        `the version 1 export cannot be converted: ${(error as Error).message}`,
+      );
+    }
+    const remap = new Map<NoteId, NoteId>();
+    for (const [path, id] of existing) {
+      const v1 = result.ids[path];
+      if (v1 !== undefined && v1 !== id) remap.set(v1, id);
+    }
+    const map = (id: NoteId) => remap.get(id) ?? id;
+    return {
+      events: result.events.map((e) => ({ ...e, item: map(e.item) })),
+      names: result.names.filter((n) => !remap.has(n.record.id)),
+      changes: result.changes.map((c) => ({
+        ...c,
+        notes: c.notes.map(map),
+        conflictOf: c.conflictOf ? map(c.conflictOf) : null,
+      })),
+      report: result.report,
+    };
+  }
+
+  return engine;
 }

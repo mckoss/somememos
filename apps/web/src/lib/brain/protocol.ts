@@ -2,7 +2,7 @@
 // ./open.ts). Everything here is structured-clone safe: plain objects,
 // strings and numbers. No library; one request gets exactly one response.
 
-import { engine, type indexing } from '@somememos/core';
+import { engine } from '@somememos/core';
 import type {
   ConflictChoice,
   ConnectPlan,
@@ -18,6 +18,8 @@ import type {
   SyncView,
 } from '../sync/types.ts';
 import type { ImportFile } from './host.ts';
+import type { ImportEndResult } from './brain-service.ts';
+import type { UpgradeNotice } from './upgrade.ts';
 
 /** The engine's methods, by name (everything but `config`). */
 export type EngineMethod = Exclude<keyof engine.Engine, 'config'>;
@@ -28,8 +30,17 @@ export const ENGINE_METHODS = [
   'list',
   'readNote',
   'saveNote',
-  'renameNote',
+  'move',
   'deleteNote',
+  'deleteFolder',
+  'folders',
+  'createLink',
+  'retargetLink',
+  'deleteLink',
+  'links',
+  'brokenLinks',
+  'names',
+  'render',
   'commit',
   'log',
   'status',
@@ -40,6 +51,7 @@ export const ENGINE_METHODS = [
   'exportLog',
   'importLog',
   'syncStatus',
+  'conflictOriginals',
 ] as const satisfies readonly EngineMethod[];
 
 /**
@@ -56,6 +68,14 @@ export const READ_ONLY_METHODS: ReadonlySet<string> = new Set([
   'diaryPath',
   'exportLog',
   'syncStatus',
+  'folders',
+  'links',
+  'brokenLinks',
+  'names',
+  'render',
+  'conflictOriginals',
+  'upgradeNotice',
+  'formerPath',
   'config',
   'storageKind',
   'syncProbe',
@@ -103,14 +123,16 @@ export interface HostCalls {
   importBegin(): number;
   /** Writes one chunk of files. */
   importChunk(id: number, files: readonly ImportFile[]): { imported: number; skipped: number };
-  /** Indexes what the import wrote and ends it. */
-  importEnd(id: number): {
-    imported: number;
-    skipped: number;
-    index: indexing.IndexSummary;
-  };
+  /** Names and writes what the import received, indexes it, and ends it. */
+  importEnd(id: number): ImportEndResult;
   /** Ends an import without indexing (the page gave up). */
   importAbort(id: number): void;
+  /** Where the note that `path` once named is now, when the name history says so unambiguously. */
+  formerPath(path: string): string | null;
+  /** What the upgrade from version 1 did, and what sync still has to do; null when nothing. */
+  upgradeNotice(): UpgradeNotice | null;
+  /** The person has read the upgrade notice. */
+  dismissUpgradeNotice(): UpgradeNotice | null;
   updateConfig(config: unknown): engine.Engine['config'];
   reset(): engine.Engine['config'];
   // Sync (./sync-controller.ts): run by the worker, which holds the token.
@@ -123,10 +145,14 @@ export interface HostCalls {
   syncView(): SyncView;
   syncNow(): SyncView;
   syncStartOver(): SyncView;
+  /** Wipes this copy and downloads it again from the server (after an upgrade). `discard` must be true when changes would be lost. */
+  syncRestart(discard: boolean): SyncView;
+  /** Forgets the sync notices the person has read. */
+  syncDismissNotices(): SyncView;
   syncHint(kind: 'online' | 'visible'): void;
   syncConflicts(): SyncConflictView[];
-  syncResolve(path: string, choice: ConflictChoice): { kept: string | null };
-  syncNoteState(path: string, hash: string): NoteSyncState;
+  syncResolve(id: string, choice: ConflictChoice): { kept: string | null };
+  syncNoteState(id: string, hash: string): NoteSyncState;
   syncConfigConflict(): ConfigConflictView | null;
   syncBlogSettings(): BlogSettingsView;
   syncSaveBlogSettings(settings: BlogSettingsInput): BlogSettingsView;

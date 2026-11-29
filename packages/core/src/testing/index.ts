@@ -6,3 +6,4 @@
 
 export * from './brain.js';
 export { createRng, type Rng } from './prng.js';
+export { ModelSyncServer, type ModelServerOptions } from './sync-server.js';

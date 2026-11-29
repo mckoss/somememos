@@ -10,7 +10,7 @@
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { evaluation, markdown, ranking } from '@somememos/core';
+import { evaluation, markdown, names, ranking, storage } from '@somememos/core';
 import {
   CommandError,
   GLOBAL_OPTIONS_HELP,
@@ -53,8 +53,8 @@ Cases:
   --window. Tests the activation lists alone.
 - --cases <file>: hand-written search cases, a JSON lines file of
   {"query": "...", "time": <unix seconds or ISO date>?, "answers": ["path", …]}
-  (paths brain-relative). Run against the current keyword index, at "time"
-  (default now).
+  (paths brain-relative, as the notes are named now). Run against the
+  current keyword index, at "time" (default now).
 - --from-git: search cases from the brain's git history. For --samples
   sampled commits, the query is the commit message and the answers are the
   memos and blog posts it modified or renamed; the keyword index, note titles
@@ -125,7 +125,11 @@ function parseCount(name: string, value: string | undefined, fallback: number): 
  * Reads hand-written cases: JSON lines of `{query, time?, answers}`. Error
  * messages give line numbers only, never the case's text.
  */
-export function readHandCases(file: string, now: number): evaluation.EvalCase[] {
+export function readHandCases(
+  file: string,
+  now: number,
+  idOf: (path: string) => string = (p) => p,
+): evaluation.EvalCase[] {
   let text: string;
   try {
     text = readFileSync(file, 'utf8');
@@ -162,7 +166,7 @@ export function readHandCases(file: string, now: number): evaluation.EvalCase[] 
       throw new CommandError(`${where}: "time" must be Unix seconds or an ISO date`);
     }
     if (time > now) throw new CommandError(`${where}: "time" is in the future`);
-    const answers = (r.answers as string[]).map((a) => markdown.normalizePath(a) ?? a);
+    const answers = (r.answers as string[]).map((a) => idOf(markdown.normalizePath(a) ?? a));
     cases.push({ id: `hand-${i + 1}`, time, query: r.query, answers });
   });
   return cases;
@@ -209,23 +213,36 @@ function formatEval(record: EvalRecord, report: evaluation.EvalReport): string[]
   return lines;
 }
 
-/** Note metadata for activation ranking: the current notes, plus every scored path the log names. */
+/**
+ * Note metadata for activation ranking, by note id: the current notes, plus
+ * each note deleted since (still a note at an earlier case time), with the
+ * role of its last path.
+ */
 async function replayNotes(
   brain: Brain,
+  table: names.NameView,
   log: readonly evaluation.ReplayEntry[],
 ): Promise<Map<string, ranking.NoteMeta>> {
   const notes = new Map<string, ranking.NoteMeta>();
   for (const n of await brain.stores.notes.listNotes()) {
-    notes.set(n.path, { path: n.path, title: n.title, role: n.role });
+    notes.set(n.id, { path: n.path, title: n.title, role: n.role });
   }
-  // A note renamed or deleted since was still a note at an earlier case time.
+  const lastPath = new Map<string, string>();
   for (const e of log) {
-    for (const item of evaluation.isRename(e) ? [e.item, e.to] : [e.item]) {
-      if (notes.has(item) || !markdown.isMarkdownPath(item)) continue;
-      const role = brain.classifier.classify(item)?.role;
-      if (role === undefined || role === 'excluded') continue;
-      notes.set(item, { path: item, title: markdown.baseName(item), role });
-    }
+    if (evaluation.isEvent(e)) continue;
+    const r = (e as unknown as { readonly record: names.NameRecord }).record;
+    if (r.object !== 'note' || r.parent === null) continue;
+    const parent = r.parent === names.ROOT_FOLDER_ID ? '' : table.path(r.parent);
+    if (parent !== null)
+      lastPath.set(r.id, parent === '' ? `${r.name}.md` : `${parent}/${r.name}.md`);
+  }
+  for (const [id, path] of lastPath) {
+    if (notes.has(id)) continue;
+    const entry = table.get(id);
+    if (entry && entry.parent !== null) continue; // placed but not indexed (excluded or no role)
+    const role = brain.classifier.classify(path)?.role;
+    if (role === undefined || role === 'excluded') continue;
+    notes.set(id, { path, title: markdown.stripMd(markdown.baseName(path)), role });
   }
   return notes;
 }
@@ -234,8 +251,8 @@ async function currentLinks(brain: Brain): Promise<ranking.LinkGraph> {
   const outgoing = new Map<string, string[]>();
   for (const n of await brain.stores.notes.listNotes()) {
     outgoing.set(
-      n.path,
-      (await brain.stores.notes.linksFrom(n.path)).map((l) => l.target),
+      n.id,
+      (await brain.stores.notes.linksFrom(n.id)).map((l) => l.target),
     );
   }
   return ranking.linkGraphFromMaps(outgoing);
@@ -290,6 +307,23 @@ export const evalCommand: Command = {
       const now = brain.now();
       const log = await brain.stores.events.readAfter(0);
       const classifier = brain.classifier;
+      const table = await storage.namesAt(brain.stores.names);
+      // Cases name notes by path; ranking names them by id. A path no note
+      // has now (renamed or deleted since) gets an id of its own, stable for
+      // the run, so it can still be found in a snapshot from git.
+      const idOf = (path: string): string => {
+        if (path.startsWith('dangling:')) {
+          const key = path.slice('dangling:'.length);
+          const here = table.danglingByKey(key)[0];
+          if (here !== undefined) return here;
+        } else {
+          const here = table.lookupNote(path);
+          if (here !== undefined) return here;
+        }
+        return names.derivedId('note', `somememos-eval\0${path}`);
+      };
+      const notes = await replayNotes(brain, table, log);
+      const dangling = new Set(table.unplacedNotes().map((n) => n.id));
 
       // Orientation cases.
       let orientation: evaluation.OrientationResult = {
@@ -301,15 +335,15 @@ export const evalCommand: Command = {
           seed,
           samples,
           window,
-          isAnswer: (item) =>
-            markdown.isMarkdownPath(item)
-              ? markdown.isScoredRole(classifier.classify(item)?.role)
-              : true,
+          isAnswer: (item) => {
+            const n = notes.get(item);
+            return n ? markdown.isScoredRole(n.role) : dangling.has(item);
+          },
         });
       }
-      const hand = casesFile ? readHandCases(casesFile, now) : [];
+      const hand = casesFile ? readHandCases(casesFile, now, idOf) : [];
       const git = values['from-git']
-        ? await buildGitCases({ brainDir: brain.root, classifier, samples, seed })
+        ? await buildGitCases({ brainDir: brain.root, classifier, samples, seed, idOf })
         : null;
       const cases: evaluation.EvalCase[] = [...orientation.cases, ...hand, ...(git?.cases ?? [])];
       const searchCases = hand.length + (git?.cases.length ?? 0);
@@ -330,11 +364,10 @@ export const evalCommand: Command = {
           'note: preset baseline compares keyword search with and without activation, and there are no search cases (give --cases or --from-git): orientation cases cannot tell its rows apart';
       }
 
-      const notes = await replayNotes(brain, log);
       let links: ranking.LinkGraph | null = null;
       const gitById = new Map<string, GitCase>((git?.cases ?? []).map((c) => [c.id, c]));
       const snapshots = git
-        ? new GitSnapshots(brain.root, classifier, brain.config.analyzer)
+        ? new GitSnapshots(brain.root, classifier, brain.config.analyzer, idOf)
         : null;
       let current: { id: string; snapshot: Snapshot } | null = null;
       const snapshotFor = async (c: evaluation.EvalCase): Promise<Snapshot | null> => {
@@ -352,6 +385,7 @@ export const evalCommand: Command = {
           settings,
           detail: values.detail ?? false,
           notesAt: async (c) => (await snapshotFor(c))?.notes ?? notes,
+          danglingAt: async (c) => (await snapshotFor(c))?.dangling ?? dangling,
           indexAt: async (c) => (await snapshotFor(c))?.index ?? brain.stores.terms,
           linksAt: async (c) => {
             const s = await snapshotFor(c);

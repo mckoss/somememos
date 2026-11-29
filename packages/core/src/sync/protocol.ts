@@ -1,8 +1,9 @@
-// The sync protocol (PLAN.md section 7, "Sync protocol (first version)"): the
-// request and response shapes of `POST /api/brains/{brain}/sync`, the limits
-// both sides enforce, and the path rule both sides share. Isomorphic: the
-// server validates with it, and every offline copy (the web app, a later
-// `somememos clone`) builds its requests with it through the engine
+// The sync protocol, version 2 (PLAN.md section 7, "Sync protocol, version 2
+// (ids and names)"): the request and response shapes of
+// `POST /api/brains/{brain}/sync`, the limits both sides enforce, the
+// protocol marker, and the path rules both sides share. Isomorphic: the
+// server validates with it, and every offline copy (the web app, `somememos
+// clone`) builds its requests with it through the engine
 // (`Engine.prepareSync` / `Engine.applySync`).
 //
 // Everything here is plain JSON data; the schemas that check it are in
@@ -12,50 +13,82 @@ import { baseName, isMarkdownPath, normalizePath } from '../markdown/paths.js';
 import type { FolderRolesConfig } from '../markdown/roles.js';
 import type * as v from 'valibot';
 import type {
+  NamesResponseSchema,
   SyncChangeSchema,
-  SyncEditResultSchema,
-  SyncEditSchema,
   SyncEventSchema,
+  SyncNameSchema,
   SyncNoteSchema,
+  SyncOpResultSchema,
+  SyncOpSchema,
   SyncRequestSchema,
   SyncResponseSchema,
 } from './schema.js';
 
 // ---------------------------------------------------------------------------
+// The protocol version
+
+/** The sync protocol this build speaks. Version 1 (by path, with rename edits) is gone. */
+export const SYNC_PROTOCOL_VERSION = 2;
+
+/**
+ * The request header every client sends on every API request (sync, the
+ * change set, the engine routes, `names`): `X-Somememos-Protocol: 2`. A
+ * server answers a request without it, or with another version, with HTTP
+ * 426 and `protocolProblem`'s message, before reading the body, so a version
+ * 1 client is refused plainly and never half-understood.
+ */
+export const PROTOCOL_HEADER = 'X-Somememos-Protocol';
+
+/** The error code a server answers a protocol mismatch with. */
+export const PROTOCOL_MISMATCH = 'protocol-mismatch';
+
+/**
+ * Why a request's `PROTOCOL_HEADER` value (null or undefined when absent)
+ * cannot be served, or null when it is version 2. Plain, for the person:
+ * the message says to update somememos.
+ */
+export function protocolProblem(value: string | null | undefined): string | null {
+  if (value === null || value === undefined || value.trim() === '') {
+    return 'this server speaks sync protocol 2, and this client sent none (an older somememos): update somememos, then sync again';
+  }
+  if (value.trim() !== String(SYNC_PROTOCOL_VERSION)) {
+    return `this server speaks sync protocol ${SYNC_PROTOCOL_VERSION}, not the one this client sent: update somememos and the server to the same release`;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
 // The shapes on the wire, inferred from their schemas (./schema.ts), which
 // document each field.
 
-/** An event or rename record as sync sends it: `storage.LogInput` without `seq`. */
+/** An event as sync sends it: `storage.EventInput`. */
 export type SyncEvent = v.InferOutput<typeof SyncEventSchema>;
 
 /** A change record as sync sends it: `storage.ChangeInput`. */
 export type SyncChange = v.InferOutput<typeof SyncChangeSchema>;
 
-/** One note change pushed by an offline copy (`SyncEditSchema`). */
-export type SyncEdit = v.InferOutput<typeof SyncEditSchema>;
-export type SyncEditOp = SyncEdit['op'];
+/** One op of a copy's queue (`SyncOpSchema`). */
+export type SyncOp = v.InferOutput<typeof SyncOpSchema>;
+export type SyncOpKind = SyncOp['op'];
 
 /** `POST /api/brains/{brain}/sync` (`SyncRequestSchema`). */
 export type SyncRequest = v.InferOutput<typeof SyncRequestSchema>;
 
-/** One result per pushed edit (`SyncEditResultSchema`). */
-export type SyncEditResult = v.InferOutput<typeof SyncEditResultSchema>;
-export type SyncEditStatus = SyncEditResult['status'];
+/** One result per op (`SyncOpResultSchema`). */
+export type SyncOpResult = v.InferOutput<typeof SyncOpResultSchema>;
+export type SyncOpStatus = SyncOpResult['status'];
 
-/** A note's state after the response's window (`SyncNoteSchema`). */
+/** A name entry the server accepted (`SyncNameSchema`). */
+export type SyncName = v.InferOutput<typeof SyncNameSchema>;
+
+/** A note's text after the response's window (`SyncNoteSchema`). */
 export type SyncNote = v.InferOutput<typeof SyncNoteSchema>;
 
 /** The answer to a sync request (`SyncResponseSchema`). */
 export type SyncResponse = v.InferOutput<typeof SyncResponseSchema>;
 
-/**
- * The `refused` code for a note the server cannot store because a note and a
- * folder would share a name (`a.md` beside `a.md/b.md`): the server keeps
- * notes as files. A copy that gets it keeps the note on that copy only and
- * does not send it again until its path changes (no conflict copy, which
- * would clash the same way).
- */
-export const NAME_CLASH = 'name-clash';
+/** `GET /api/brains/{brain}/names?since=` (`NamesResponseSchema`). */
+export type NamesResponse = v.InferOutput<typeof NamesResponseSchema>;
 
 // ---------------------------------------------------------------------------
 // Limits (the server refuses a request over them; `prepareSync` stays under them)
@@ -65,15 +98,14 @@ export const SYNC_LIMITS = Object.freeze({
   maxNoteBytes: 2 * 1024 * 1024,
   /** The largest request body, in bytes. */
   maxRequestBytes: 32 * 1024 * 1024,
-  maxEdits: 1000,
+  /** Ops (names, writes and deletes) per request. */
+  maxOps: 2000,
   maxEvents: 20_000,
   maxChanges: 5000,
-  /** The longest note path, in UTF-8 bytes. */
+  /** The longest typed path (a move's target, a route parameter), in UTF-8 bytes. */
   maxPathBytes: 1024,
   /** The longest change message, in characters. */
   maxMessageLength: 20_000,
-  /** The longest edit id. */
-  maxEditIdLength: 128,
 });
 
 /**
@@ -129,6 +161,35 @@ export function syncPathProblem(path: unknown): string | null {
 /** True when `syncPathProblem(path)` is null. */
 export function isSyncablePath(path: string): boolean {
   return syncPathProblem(path) === null;
+}
+
+/**
+ * Why `path` cannot be a folder's path (a move's target for a folder), or
+ * null when it can: the rules of `syncPathProblem` except the `.md` ending,
+ * and not the root (`''`). The message never repeats the path.
+ */
+export function folderPathProblem(path: unknown): string | null {
+  if (typeof path !== 'string' || path === '') return 'a folder path must be a non-empty string';
+  return syncPathProblem(`${path}/x.md`);
+}
+
+/**
+ * The name a conflicting local version is kept under, beside the note
+ * (PLAN.md section 4): `<name>.conflict-<client>-<date>` (a note's name has
+ * no `.md`), with `-2`, `-3`, … added until `taken` says the name is free in
+ * that folder. The client id is reduced to letters, digits, `.`, `_` and `-`.
+ */
+export function conflictName(
+  name: string,
+  client: string,
+  date: string,
+  taken: (candidate: string) => boolean,
+): string {
+  const who = client.replace(/[^A-Za-z0-9._-]/g, '-').replace(/^\.+/, '') || 'client';
+  const base = `${name}.conflict-${who}-${date}`;
+  let candidate = base;
+  for (let n = 2; taken(candidate); n++) candidate = `${base}-${n}`;
+  return candidate;
 }
 
 /**

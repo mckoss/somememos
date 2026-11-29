@@ -235,6 +235,7 @@ describePg('the public blog boundary', () => {
           'description',
           'hash',
           'key',
+          'name',
           'published',
           'slug',
           'title',
@@ -242,19 +243,30 @@ describePg('the public blog boundary', () => {
         ].sort(),
       );
       expect(JSON.stringify(p)).not.toMatch(/memos\/|diary\/|sources\/|blog\//);
+      // Stored by id, but no id ever leaves the snapshot.
+      expect(JSON.stringify(p)).not.toMatch(/id:|[nfl]_[0-9a-z]{16}/);
     }
 
-    // Links resolve to published posts only; a private memo, a draft or nothing gives null.
-    expect(snapshot.link('2026-04-01-spring-garden', pi)?.key).toBe('2026/04/01/spring-garden');
-    expect(snapshot.link('blog/2026/2026-04-01-spring-garden.md', pi)?.key).toBe(
+    // Links to published posts arrive by key; a private memo or a draft as its bare name.
+    expect(pi.body).toContain('[[post:2026/04/01/spring-garden|my garden]]');
+    expect(pi.body).toContain('[[recipe-box]]');
+    expect(pi.body).toContain('[[draft-idea]]');
+    expect(snapshot.link('post:2026/04/01/spring-garden', pi)?.key).toBe(
       '2026/04/01/spring-garden',
     );
-    expect(snapshot.link('about', pi)?.key).toBe('p/about');
+    expect(snapshot.link('post:p/about', pi)?.key).toBe('p/about');
+    // Names never resolve: whether a private note of that name exists cannot matter.
+    expect(snapshot.link('2026-04-01-spring-garden', pi)).toBeNull();
+    expect(snapshot.link('blog/2026/2026-04-01-spring-garden.md', pi)).toBeNull();
     expect(snapshot.link('recipe-box', pi)).toBeNull();
     expect(snapshot.link('memos/recipe-box', pi)).toBeNull();
-    expect(snapshot.link('2026-05-02-draft-idea', pi)).toBeNull();
+    expect(snapshot.link('post:2026/05/02/draft-idea', pi)).toBeNull();
     expect(snapshot.link('diary/2026/03/2026-03-14', pi)).toBeNull();
     expect(snapshot.link('nowhere', pi)).toBeNull();
+    // The summary spells a link to a post by the post's name.
+    expect(snapshot.byKey('2026/04/01/spring-garden')!.body).toContain(
+      '[[post:2026/03/14/pi-day]]',
+    );
   });
 
   it('follows publishing, unpublishing, renames and deletes through sync, at once', async () => {
@@ -298,7 +310,7 @@ describePg('the public blog boundary', () => {
     );
 
     // Renamed: the old address is gone (no redirect), the new one serves.
-    await phone.engine.renameNote(path, 'blog/2026/2026-07-04-night-sky.md');
+    await phone.engine.move(path, 'blog/2026/2026-07-04-night-sky.md');
     await phone.sync();
     const renamed = (await blogs.open('garden'))!.snapshot;
     expect(renamed.posts.map((p) => p.key)).toEqual(['2026/07/04/night-sky']);
@@ -393,6 +405,8 @@ describePg('the public blog boundary', () => {
     expect(one.posts.map((p) => p.title)).toEqual(['Hello from one']);
     expect(two.posts.map((p) => p.title)).toEqual(['Two']);
     expect(one.link('shared-name', one.posts[0]!)).toBeNull();
+    expect(one.link('post:2026/01/02/shared-name', one.posts[0]!)).toBeNull();
+    expect(two.link('post:2026/01/02/shared-name', two.posts[0]!)?.title).toBe('Two');
     // A post of another blog cannot be passed in as the source of a link.
     expect(one.link('shared-name', two.posts[0]!)).toBeNull();
   });

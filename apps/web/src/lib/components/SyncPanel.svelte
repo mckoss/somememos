@@ -176,8 +176,34 @@
     }
   }
 
+  async function dismissNotices() {
+    try {
+      syncState.view = await (await host()).sync.dismissNotices();
+    } catch (e) {
+      actionError = message(e);
+    }
+  }
+
+  let restartOpen = $state(false);
+  async function restart(close: () => void) {
+    close();
+    syncing = true;
+    actionError = null;
+    try {
+      syncState.view = await (await host()).sync.restart(true);
+      syncState.revision += 1;
+      await changed();
+    } catch (e) {
+      actionError = message(e);
+    } finally {
+      syncing = false;
+    }
+  }
+
   function pendingText(v: SyncView): string {
     const parts: string[] = [];
+    if (v.pending.names > 0)
+      parts.push(plural(v.pending.names, 'rename or move', 'renames and moves'));
     if (v.pending.notes > 0) parts.push(plural(v.pending.notes, 'note'));
     if (v.pending.changes > 0) parts.push(plural(v.pending.changes, 'change record'));
     if (v.pending.events > 0) parts.push(plural(v.pending.events, 'activity event'));
@@ -271,6 +297,20 @@
       </div>
     {/if}
 
+    {#if view.upgrade === 'export-first'}
+      <div class="row" data-testid="sync-upgrade">
+        <a class="button primary" href="#export">Export everything</a>
+        <button type="button" class="danger" onclick={() => (restartOpen = true)}>
+          Start again from the server…
+        </button>
+      </div>
+    {:else if view.upgrade === 'restart'}
+      <p class="hint" data-testid="sync-upgrade">
+        After the upgrade, this device’s copy is downloaded again from the server at the next sync.
+        Nothing here is waiting to be sent.
+      </p>
+    {/if}
+
     <dl class="facts">
       <div>
         <dt>Last synced</dt>
@@ -324,20 +364,24 @@
         <p>Split a note into smaller ones to sync it.</p>
       </div>
     {/if}
-    {#if view.lastRun && view.lastRun.nameClash.length > 0}
-      <div class="notice" data-testid="sync-name-clash">
+    {#if view.notices.length > 0}
+      <div class="notice notices" data-testid="sync-notices">
         <p>
-          {view.lastRun.nameClash.length === 1
-            ? 'One note has the same name as a folder, which the server can’t store, so it stays on this device only:'
-            : `${view.lastRun.nameClash.length} notes have the same name as a folder, which the server can’t store, so they stay on this device only:`}
+          <strong>
+            {view.notices.length === 1
+              ? 'Something to know from syncing:'
+              : `${view.notices.length} things to know from syncing:`}
+          </strong>
         </p>
         <ul>
-          {#each view.lastRun.nameClash.slice(0, 20) as p (p)}<li><code>{p}</code></li>{/each}
+          {#each view.notices.slice(-20) as n, i (i)}
+            <li data-testid="sync-notice" data-kind={n.kind}>{n.message}</li>
+          {/each}
         </ul>
-        {#if view.lastRun.nameClash.length > 20}
-          <p>…and {view.lastRun.nameClash.length - 20} more.</p>
+        {#if view.notices.length > 20}
+          <p>…and {view.notices.length - 20} earlier.</p>
         {/if}
-        <p>Rename a note to sync it.</p>
+        <button type="button" onclick={dismissNotices}>Got it</button>
       </div>
     {/if}
 
@@ -491,7 +535,7 @@
     This device stops syncing and forgets its access token. Your notes and activity stay here, and
     nothing is deleted from the server.
   </p>
-  {#if view && view.pending.notes + view.pending.changes > 0}
+  {#if view && view.pending.names + view.pending.notes + view.pending.changes > 0}
     <p class="notice">
       {pendingText(view)} haven’t reached the server yet. They stay on this device and are sent if you
       connect to the same second brain again.
@@ -515,7 +559,37 @@
   {/snippet}
 </Dialog>
 
+<Dialog bind:open={restartOpen} title="Start again from the server?">
+  <p>
+    This deletes the notes and activity on this device and downloads the second brain again from the
+    server. Changes made here that the server never received are lost, unless you exported them
+    first. Your connection and settings stay.
+  </p>
+  {#snippet actions(close)}
+    <button type="button" onclick={close}>Cancel</button>
+    <button
+      type="button"
+      class="danger solid"
+      onclick={() => restart(close)}
+      data-testid="sync-restart"
+    >
+      Delete here and download
+    </button>
+  {/snippet}
+</Dialog>
+
 <style>
+  .notices ul {
+    margin: var(--space-2) 0;
+    padding-inline-start: 1.2rem;
+    display: grid;
+    gap: var(--space-1);
+  }
+
+  .notices p {
+    margin: 0;
+  }
+
   .mono {
     font-family: var(--font-mono);
     font-size: 0.9em;

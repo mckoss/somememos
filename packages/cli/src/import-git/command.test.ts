@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { Context } from '../context.js';
 import { brainPaths } from '../store/index.js';
 import { EXCLUDED_FOLDER, generateBrain, materializeGitHistory } from '../testing/index.js';
+import { run } from '../index.js';
 import { importGitCommand } from './command.js';
 
 const dirs: string[] = [];
@@ -64,11 +65,14 @@ describe('somememos import-git', () => {
     const again = fakeContext(dir);
     expect(await importGitCommand.run(['--json'], again.ctx)).toBe(0);
     const json = JSON.parse(again.stdout()) as {
-      appended: { log: number; changes: number };
-      duplicates: { log: number; changes: number };
+      fresh: boolean;
+      appended: { names: number; log: number; changes: number };
+      duplicates: { names: number; log: number; changes: number };
       folded: { events: number };
     };
-    expect(json.appended).toEqual({ log: 0, changes: 0 });
+    // The second run finds names (and an index), so it maps onto them and adds nothing.
+    expect(json.fresh).toBe(false);
+    expect(json.appended).toEqual({ names: 0, log: 0, changes: 0 });
     expect(json.duplicates.log).toBeGreaterThan(0);
     expect(json.folded.events).toBe(0);
   });
@@ -97,22 +101,40 @@ describe('somememos import-git', () => {
     expect(existsSync(brainPaths(dir).indexPath)).toBe(false);
   });
 
-  it('runs the index pass first (the baseline, where the import stops) unless --no-index', async () => {
+  it('imports the whole history, names included, into a brain never indexed', async () => {
+    const fresh = brain();
+    const b = fakeContext(fresh);
+    expect(await importGitCommand.run(['--json'], b.ctx)).toBe(0);
+    const record = JSON.parse(b.stdout()) as {
+      fresh: boolean;
+      cutoff: { source: string };
+      nameRecords: number;
+      appended: { names: number };
+    };
+    expect(record).toMatchObject({ fresh: true, cutoff: { source: 'now' } });
+    expect(record.appended.names).toBe(record.nameRecords);
+
+    // A brain indexed first: the import stops at its first index, and its notes keep their ids.
     const indexed = brain();
+    const first = fakeContext(indexed);
+    expect(await run(['index'], first.ctx)).toBe(0);
     const a = fakeContext(indexed);
     expect(await importGitCommand.run(['--json'], a.ctx)).toBe(0);
-    expect(JSON.parse(a.stdout()).cutoff.source).toBe('first-indexed');
-
-    const skipped = brain();
-    const b = fakeContext(skipped);
-    expect(await importGitCommand.run(['--json', '--no-index'], b.ctx)).toBe(0);
-    expect(JSON.parse(b.stdout()).cutoff.source).toBe('now');
+    expect(JSON.parse(a.stdout())).toMatchObject({
+      fresh: false,
+      cutoff: { source: 'first-indexed' },
+    });
     // Same history either way.
     const counts = (out: string) => {
       const r = JSON.parse(out) as { events: unknown; renames: unknown; changeRecords: number };
       return [r.events, r.renames, r.changeRecords];
     };
     expect(counts(a.stdout())).toEqual(counts(b.stdout()));
+
+    // --no-index on an indexed brain reads up to now.
+    const c = fakeContext(indexed);
+    expect(await importGitCommand.run(['--json', '--no-index'], c.ctx)).toBe(0);
+    expect(JSON.parse(c.stdout()).cutoff.source).toBe('first-indexed');
   });
 
   it('rejects stray arguments and an empty --until', async () => {
