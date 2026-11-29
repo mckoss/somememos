@@ -606,6 +606,14 @@ Deferred to milestone 5, where it arrives as a remote endpoint with authenticati
 - **Getting notes in before a server exists:** import a folder of markdown files from the device.
 - **Installable:** a web app manifest and a service worker cache the app, so it opens offline from the home screen.
 
+**Browse: the whole second brain as an outline** (asked for 2026-11-29; milestone B in IMPLEMENTATION.md, built after the web app's sign-in work).
+
+- **One tree of everything.** A Browse screen shows the folders and the notes in them as an outline that opens and closes, at phone and desktop width. Each folder says what it is for (memos, diary, blog, sources, guidance) and how many notes it holds; a second name for a note is marked as one. Excluded folders are not shown.
+- **Act where you are.** Each row offers what applies to it: open, rename, move, delete, and for a folder "new note here" and "new folder here". Renames and moves are the name records of section 4, so nothing here is a new mechanism. Browse replaces the separate Folders page.
+- **A new note starts from a folder, not from a kind.** The New screen asks where the note goes (the folder you were browsing, else the memos folder) and for a title. Notes are not typed: what a note *is* comes only from the role of the folder it is in. The screen says what that folder gives you: in a dated folder, today's entry, named by its date, one per day; in a blog folder, a post named by date and title that can be published; in a sources folder, a source that cannot be changed once committed; anywhere else, a memo named from its title.
+- **The CLI gets the same view:** `somememos tree` prints the outline, with roles, for agents and people.
+- **Guidance folders come with it** (milestone G.1 brought forward): new second brains start with `AGENTS.md`, `preferences/` and `skills/` beside `memos/`, `diary/`, `blog/` and `sources/`, and an existing second brain is offered them on the Browse screen, never given them unasked.
+
 ## 7. Clients, sync and offline use
 
 The server's filesystem is the home of the notes. Clients come in two shapes.

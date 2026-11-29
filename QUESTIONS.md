@@ -95,3 +95,9 @@ Collected while Mike was away overnight (from 2026-11-27). None of these blocked
     - Converting a second brain from the old format had a bug that left some deleted notes out of the name table (scores were right; the note could not be found or restored by name). Fixed before release, with the failing case kept as a test.
     - An independent security review of the new server code found three high-severity leaks of excluded notes' text and several smaller ones. All were fixed before release; see docs/security-review-2026-11-29.md. Its list of things that are safe only with one user is now part of the sign-in milestone.
 
+24. **Browse and creating notes: choices to confirm** (PLAN.md section 6, "Browse"; asked for on 29 November).
+    - Browse replaces the Folders page. Where it sits in the bottom bar on a phone is open: the bar already has six entries. I will have the screens drawn both ways (Browse in the bar with Trending and Neglected as tabs of Hot, or Browse at the top of More) and show you.
+    - Notes stay untyped: a note is a diary entry, a post, a source or a memo only because of the folder it is in. The New screen will ask for the folder and tell you what that folder gives you.
+    - The guidance folders (`AGENTS.md`, `preferences/`, `skills/`) are created for new second brains and only offered to an existing one.
+    - Whether creating a memo should weigh more than an ordinary edit needs a new `create` event kind and an experiment. Not started.
+

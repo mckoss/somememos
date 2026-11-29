@@ -82,6 +82,7 @@ Decided with Mike on 28 November: PLAN.md section 4, "Identity"; tasks in IMPLEM
     - [ ] CLI: `somememos login`, expiry warning
     - [ ] Web app: sign in and out, the approval page, Settings token, Clients page, client shown in the change log and history (S.4, S.5)
     - [ ] Independent security review and fixes (S.6)
+- [ ] Milestone B (asked for on 29 November): a Browse tree of the whole second brain with rename, move and delete on each row; a new note starts from a folder; `somememos tree`; the guidance folders (`AGENTS.md`, `preferences/`, `skills/`). Starts when the web app's sign-in work lands.
 - [ ] Notes over 2 MB: the name syncs without the text (found while finishing 0.7.0)
 - [ ] Milestone G: the `guide` role, `preferences/` and `skills/` (backlog)
 
