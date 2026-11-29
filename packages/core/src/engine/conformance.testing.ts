@@ -38,7 +38,7 @@ import { ModelSyncServer } from '../testing/sync-server.js';
 import { createEngine, localDate } from './engine.js';
 import { applyConfigChange, reconcileConfig } from './reconfigure.js';
 import { runSync, toSyncChange, toSyncEvent } from './sync.js';
-import { EngineError, type Engine, type SyncConflict } from './types.js';
+import { EngineError, type Engine, type SyncConflict, type TreeFolder } from './types.js';
 
 /** What a host provides for one test: fresh, empty stores and text. */
 export interface EngineHost {
@@ -1074,6 +1074,139 @@ export function describeEngineConformance(
       expect(unlinked.status).toBe('unlinked');
       expect(await b.engine.links()).toEqual([]);
     });
+
+    it(
+      'returns the outline: folders with roles and counts, notes, second names, no excluded folder',
+      { timeout },
+      async () => {
+        const b = await brain();
+        await b.engine.index();
+        const save = (path: string, text: string) => b.engine.saveNote(path, text);
+        const basil = await save('memos/garden/Basil.md', '# Sweet basil\n');
+        await save('memos/garden/sub/thyme.md', '# Thyme\n');
+        await save('memos/Zinnia.md', '# Zinnia\n');
+        const apple = await save('memos/apple.md', '# Apple\n');
+        await save('memos/Éclair.md', '# Éclair\n');
+        await save('memos/Garden.md', '# Garden, the note\n');
+        await save('sources/lantern.md', '# Lantern\n');
+        await save('diary/2027/03/2027-03-04.md', '# 2027-03-04\n');
+        await save('memos/hush/quiet.md', '# Quiet\n');
+        await save('memos/hush/deep/still.md', '# Still\n');
+        await b.engine.createLink('memos/apple.md', 'memos/garden/Apple pie.md');
+        await b.engine.createLink('memos/hush/quiet.md', 'memos/to-quiet.md');
+        await b.engine.createLink('memos/Zinnia.md', 'memos/gone.md');
+        await b.engine.deleteNote('memos/Zinnia.md');
+        // `memos/hush/` becomes excluded: it, its notes and the link into it disappear.
+        const hidden = configWith({ ...ROLES, excluded: ['private/', 'memos/hush/'] });
+        await applyConfigChange({ stores: b.stores, text: b.text, from: b.config, to: hidden });
+        const e = createEngine({ stores: b.stores, text: b.text, config: hidden, now: b.clock });
+
+        const tree = await e.tree();
+        expectJsonSafe(tree);
+        expect(JSON.stringify(tree)).not.toMatch(/hush|quiet|still|to-quiet/i);
+        expect(tree.namesRevision).toBe(
+          (await e.readNote('memos/apple.md', { record: false })).namesRevision,
+        );
+        type Row = [string, string, string | null, number?, number?];
+        const rows: Row[] = [];
+        const visit = (f: TreeFolder) => {
+          rows.push(['folder', f.path, f.role, f.notes, f.total]);
+          for (const x of f.entries ?? []) {
+            if (x.kind === 'folder') visit(x);
+            else rows.push([x.kind, x.path, x.role]);
+          }
+        };
+        visit(tree.root);
+        expect(rows).toEqual([
+          ['folder', '', null, 0, 7],
+          ['folder', 'diary', 'dated', 0, 1],
+          ['folder', 'diary/2027', 'dated', 0, 1],
+          ['folder', 'diary/2027/03', 'dated', 1, 1],
+          ['note', 'diary/2027/03/2027-03-04.md', 'dated'],
+          ['folder', 'memos', 'memo', 3, 5],
+          // `garden` the folder before `Garden.md` the note; then by case-folded name.
+          ['folder', 'memos/garden', 'memo', 1, 2],
+          ['folder', 'memos/garden/sub', 'memo', 1, 1],
+          ['note', 'memos/garden/sub/thyme.md', 'memo'],
+          ['link', 'memos/garden/Apple pie.md', 'memo'],
+          ['note', 'memos/garden/Basil.md', 'memo'],
+          ['note', 'memos/apple.md', 'memo'],
+          ['note', 'memos/Garden.md', 'memo'],
+          ['link', 'memos/gone.md', null],
+          ['note', 'memos/Éclair.md', 'memo'],
+          ['folder', 'sources', 'source', 1, 1],
+          ['note', 'sources/lantern.md', 'source'],
+        ]);
+        const memos = tree.root.entries?.[1] as TreeFolder;
+        expect(memos.entries?.[0]).toMatchObject({ kind: 'folder', name: 'garden', folders: 1 });
+        const gardenFolder = memos.entries?.[0] as TreeFolder;
+        expect(gardenFolder.entries?.slice(1)).toEqual([
+          {
+            kind: 'link',
+            id: expect.stringMatching(/^l_/),
+            name: 'Apple pie.md',
+            path: 'memos/garden/Apple pie.md',
+            target: apple.id,
+            targetPath: 'memos/apple.md',
+            broken: false,
+            title: 'Apple',
+            role: 'memo',
+          },
+          {
+            kind: 'note',
+            id: basil.id,
+            name: 'Basil.md',
+            path: 'memos/garden/Basil.md',
+            role: 'memo',
+            title: 'Sweet basil',
+          },
+        ]);
+        expect((memos.entries ?? []).find((x) => x.path === 'memos/gone.md')).toMatchObject({
+          broken: true,
+          targetPath: null,
+          title: null,
+        });
+
+        // A subtree, by path or id, and a depth limit.
+        const sub = await e.tree({ folder: 'memos/garden', depth: 1 });
+        expect(sub.root).toMatchObject({
+          path: 'memos/garden',
+          name: 'garden',
+          notes: 1,
+          total: 2,
+        });
+        expect(
+          sub.root.entries?.map((x) => [x.path, x.kind === 'folder' ? x.entries : '-']),
+        ).toEqual([
+          ['memos/garden/sub', null],
+          ['memos/garden/Apple pie.md', '-'],
+          ['memos/garden/Basil.md', '-'],
+        ]);
+        expect((await e.tree({ folder: sub.root.id })).root).toEqual(
+          (await e.tree({ folder: 'memos/garden/' })).root,
+        );
+        expect((await e.tree({ depth: 0 })).root).toMatchObject({ total: 7, entries: null });
+        // An excluded or missing folder is refused without naming it.
+        expect(await code(e.tree({ folder: 'memos/hush' }))).toBe('excluded');
+        expect(await code(e.tree({ folder: 'private' }))).toBe('excluded');
+        expect(await code(e.tree({ folder: 'memos/none' }))).toBe('not-found');
+        expect(await code(e.tree({ folder: 'memos/apple.md' }))).toBe('not-found');
+        expect(await code(e.tree({ depth: -1 }))).toBe('invalid-argument');
+        expect(await code(e.tree({ depth: 1.5 }))).toBe('invalid-argument');
+        // An empty folder is kept: a host may hide it.
+        await e.move('memos/garden/sub/thyme.md', 'memos/thyme.md');
+        expect((await e.tree({ folder: 'memos/garden/sub' })).root).toMatchObject({
+          notes: 0,
+          total: 0,
+          folders: 0,
+          entries: [],
+        });
+        // Reading the outline logs nothing.
+        const before = await b.entries();
+        await e.tree();
+        expect(await b.entries()).toEqual(before);
+      },
+    );
 
     it(
       'round-trips visible text: what is saved reads back, and respelling a link is no change',

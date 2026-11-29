@@ -30,6 +30,7 @@
 //   POST   /api/brains/{b}/links/retarget { link, note, message? } → LinkResult
 //   POST   /api/brains/{b}/links/delete { link, message? }       → LinkResult
 //   GET    /api/brains/{b}/folders                               → { folders: FolderView[] }
+//   GET    /api/brains/{b}/tree?folder=&depth=                   → TreeView
 //   POST   /api/brains/{b}/folders/delete { folder, message? }   → { id, path }
 //   GET    /api/brains/{b}/log?note=&op=&since=&until=&limit=&all=&q=  → { changes: ChangeView[] }
 //   GET    /api/brains/{b}/status                                → EngineStatus
@@ -64,7 +65,7 @@
 // and git commits are authored by it.
 //
 // Requests that log nothing (search, list, names, log, status, titles,
-// dangling, links, folders, history and versions, GET diary, a note read
+// dangling, links, folders, tree, history and versions, GET diary, a note read
 // with `record=false`) run without the brain's lock on a read-only snapshot
 // (`BrainService.readBrain`); everything else is serialized per brain
 // (`BrainService.withBrain`).
@@ -138,6 +139,7 @@ import {
   LinkDeleteBody,
   LinkRetargetBody,
   LinksQuery,
+  TreeQuery,
   ListQuery,
   LogQuery,
   MoveBody,
@@ -732,6 +734,14 @@ export function createApp(options: AppOptions): App {
         );
       }
       throw new HttpError(404, 'not-found', 'no such route');
+    }
+
+    // The outline (Browse, `somememos tree`). The engine leaves excluded
+    // folders, their notes and links into them out before counting.
+    if (action === 'tree' && tail.length === 0) {
+      allow('GET');
+      const { folder, depth } = parseQuery(TreeQuery, params);
+      return answer(await readBrain((ctx) => ctx.engine.tree(defined({ folder, depth }))));
     }
 
     if (tail.length > 0) throw new HttpError(404, 'not-found', 'no such route');

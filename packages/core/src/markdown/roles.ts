@@ -276,6 +276,61 @@ export function createRoleClassifier(config: FolderRolesConfig = {}): RoleClassi
   };
 }
 
+/**
+ * The folder a role pattern names, or null when it names none: the leading
+ * literal segments that are folders (`memos/` → `memos`,
+ * `diary/{YYYY}/{MM}/{YYYY}-{MM}-{DD}.md` → `diary`). A pattern for files at
+ * the root (`AGENTS.md`, `*.md`) names no folder; one that starts with `**`
+ * names the root (`''`), since it reaches into every folder.
+ */
+export function patternRoleFolder(pattern: string): string | null {
+  let p = pattern.trim().replace(/^(?:\.\/|\/)+/, '');
+  if (p === '') return null;
+  if (p.endsWith('/')) p += '**';
+  const segments = p.split('/').filter((s) => s !== '');
+  const literal: string[] = [];
+  for (const segment of segments.slice(0, -1)) {
+    if (/[*?{]/.test(segment)) break;
+    literal.push(segment);
+  }
+  if (literal.length > 0) return literal.join('/');
+  return segments[0] === '**' ? '' : null;
+}
+
+/**
+ * What a folder is for, from the role patterns (the Browse outline, `somememos
+ * tree`): the role of the pattern that names the folder or the nearest folder
+ * above it (`patternRoleFolder`); of two patterns naming the same folder, the
+ * one whose role comes first in `ROLE_PRECEDENCE`. A folder no pattern names
+ * has no role (null), even though some files in it may (`AGENTS.md` at the
+ * root is guidance; the root is not). A config that declares no roles makes
+ * every folder a memo folder, as it makes every note a memo.
+ */
+export function createFolderRoleResolver(
+  config: FolderRolesConfig = {},
+): (folderPath: string) => FolderRole | null {
+  const named: { folder: string; role: FolderRole }[] = [];
+  let declared = false;
+  for (const role of ROLE_PRECEDENCE) {
+    for (const pattern of config[role] ?? []) {
+      declared = true;
+      const folder = patternRoleFolder(pattern);
+      if (folder !== null) named.push({ folder, role });
+    }
+  }
+  return (folderPath) => {
+    if (!declared) return 'memo';
+    let best: { folder: string; role: FolderRole } | null = null;
+    for (const n of named) {
+      const covers =
+        n.folder === '' || folderPath === n.folder || folderPath.startsWith(`${n.folder}/`);
+      // Deepest wins; on a tie the earlier entry (higher precedence) stays.
+      if (covers && (best === null || n.folder.length > best.folder.length)) best = n;
+    }
+    return best?.role ?? null;
+  };
+}
+
 /** Classifies one path. Builds a classifier each call: use `createRoleClassifier` for many. */
 export function classifyPath(path: string, config: FolderRolesConfig = {}): RoleMatch | null {
   return createRoleClassifier(config).classify(path);

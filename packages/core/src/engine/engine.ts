@@ -10,7 +10,7 @@ import { firstIndexedAt, addPendingRemote, readUncommitted } from '../indexing/s
 import { matchesAllClauses, parseQuery } from '../keyword/query.js';
 import * as markdown from '../markdown/index.js';
 import { normalizeDanglingKey } from '../markdown/resolve.js';
-import { isNoteId, isObjectId } from '../names/ids.js';
+import { ROOT_FOLDER_ID, isNoteId, isObjectId } from '../names/ids.js';
 import {
   createLinkRecord,
   createNoteRecord,
@@ -47,6 +47,7 @@ import { newId } from '../storage/validate.js';
 import { folderPathProblem } from '../sync/protocol.js';
 import { BrainContext, nameError, pathCovers, type EngineOptions } from './context.js';
 import { localDate } from './dates.js';
+import { buildTree, treeDepth } from './tree.js';
 import { createSyncMethods } from './sync.js';
 import {
   EXPORT_FORMAT_VERSION,
@@ -82,6 +83,8 @@ import {
   type SaveResult,
   type SearchOptions,
   type SearchResponse,
+  type TreeOptions,
+  type TreeView,
 } from './types.js';
 
 export { META_APPLIED_CONFIG, pathCovers, type EngineOptions } from './context.js';
@@ -899,6 +902,46 @@ export function createEngine(options: EngineOptions): Engine {
           };
         });
         return out.sort(byPath);
+      }),
+
+    tree: (opts: TreeOptions = {}) =>
+      serial(async (): Promise<TreeView> => {
+        const depth = treeDepth(opts.depth);
+        const { table, head } = await ctx.names();
+        const ref = opts.folder;
+        let start = ROOT_FOLDER_ID;
+        if (ref !== undefined && ref !== '' && ref !== ROOT_FOLDER_ID) {
+          let id: string | undefined;
+          if (typeof ref === 'string' && isObjectId(ref)) {
+            id = table.resolveAlias(ref);
+          } else {
+            const path = normalizeFolderPath(ref.replace(/\/+$/, ''));
+            if (ctx.roleAt(`${path}/x.md`) === 'excluded') {
+              throw new EngineError('excluded', 'that path is excluded from somememos', null);
+            }
+            id = table.lookup(path);
+          }
+          const entry = id === undefined ? undefined : table.get(id);
+          if (!entry || entry.object !== 'folder' || table.path(entry.id) === null) {
+            throw new EngineError('not-found', `no folder ${ref}`, null);
+          }
+          if (ctx.isExcludedObject(table, entry.id)) {
+            throw new EngineError('excluded', 'that path is excluded from somememos', null);
+          }
+          start = entry.id;
+        }
+        const notes = new Map((await stores.notes.listNotes()).map((n) => [n.id, n]));
+        const root = buildTree(
+          {
+            view: table,
+            notes,
+            config: ctx.config.roles,
+            isExcluded: (id) => ctx.isExcludedObject(table, id),
+          },
+          start,
+          depth,
+        );
+        return { namesRevision: head, root };
       }),
 
     createLink: (noteRef, path, opts: ChangeOptions = {}) =>

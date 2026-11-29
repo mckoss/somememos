@@ -241,6 +241,11 @@ const nonNegative = v.pipe(
 );
 export const NamesQuery = v.object({ since: nonNegative });
 export const LinksQuery = v.object({ broken: flag });
+/** `GET …/tree`: the outline from `folder` (an id or a path; default the root), `depth` levels deep. */
+export const TreeQuery = v.object({
+  folder: v.optional(RefSchema),
+  depth: integer('an integer >= 0'),
+});
 export const DeleteQuery = v.object({ message: v.optional(sync.MessageSchema) });
 export const HistoryQuery = v.object({
   limit: v.pipe(
