@@ -280,6 +280,17 @@ function formatRemoteCommit(session: Session, r: CommitOutcome, message: string 
   return lines;
 }
 
+/** The folders the working folder's copy of the names holds, folded as the brain compares names. */
+function remoteFolders(remote: RemoteSession): Set<string> {
+  const table = remote.folder.names().table;
+  const out = new Set<string>();
+  for (const f of table.folders()) {
+    const path = table.path(f.id);
+    if (path !== null && path !== '') out.add(markdown.foldName(path));
+  }
+  return out;
+}
+
 async function commitRemote(
   ctx: Context,
   session: Session,
@@ -288,11 +299,29 @@ async function commitRemote(
   filters: string[],
   json: boolean,
 ): Promise<number> {
+  const before = remoteFolders(remote);
   const outcome = await commitFolder(remote, { message, filters, display: session.displayPath });
-  const made = outcome.saved
+  const notes = outcome.saved
     .filter((s) => s.created)
     .map((s) => ({ kind: 'note' as const, path: s.path }));
-  for (const w of nameWarnings(made, session.displayPath)) warn(ctx, w);
+  // The folders the server made for the new notes: those not in the names before.
+  const folders: { kind: 'folder'; path: string }[] = [];
+  const seen = new Set<string>();
+  for (const n of notes) {
+    let at = '';
+    for (const part of markdown
+      .dirName(n.path)
+      .split('/')
+      .filter((p) => p !== '')) {
+      at = at === '' ? part : `${at}/${part}`;
+      const key = markdown.foldName(at);
+      if (before.has(key) || seen.has(key)) continue;
+      seen.add(key);
+      folders.push({ kind: 'folder', path: at });
+    }
+  }
+  folders.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  for (const w of nameWarnings([...folders, ...notes], session.displayPath)) warn(ctx, w);
   emit(ctx, json, outcome, (r) => formatRemoteCommit(session, r, message));
   if (!json) {
     const { missing, unknown } = outcome.undecided;

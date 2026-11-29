@@ -314,6 +314,22 @@ describePg(
       expect((await ok(other, ['read', 'memos/fresh/idea.md'])).stdout).toContain('Planted');
       const log = await ok(work, ['log', '--limit', '2']);
       expect(log.stdout).toContain('update  add a line and an idea');
+
+      // A new note or folder whose name is not a slug is committed, with a warning, as in local mode.
+      mkdirSync(join(work, 'memos', 'Seed Trays', 'Early'), { recursive: true });
+      writeFileSync(join(work, 'memos/Seed Trays/Early/first-sowing.md'), '# First sowing\n');
+      writeFileSync(join(work, 'memos/fresh/Late Idea.md'), '# Late idea\n');
+      const named = await ok(work, ['commit', '-m', 'ingest trays']);
+      expect(named.stdout).toContain('committed 2 notes');
+      const warnings = named.stderr.trim().split('\n');
+      expect(warnings).toEqual([
+        'somememos: warning: memos/Seed Trays: the name of this new folder is not lower-case words joined by hyphens; committed as it is (to rename it: somememos mv "memos/Seed Trays" memos/seed-trays)',
+        'somememos: warning: memos/Seed Trays/Early: the name of this new folder is not lower-case words joined by hyphens; committed as it is (to rename it: somememos mv "memos/Seed Trays/Early" memos/Seed Trays/early)',
+        'somememos: warning: memos/fresh/Late Idea.md: the name of this new note is not lower-case words joined by hyphens; committed as it is (to rename it: somememos mv "memos/fresh/Late Idea.md" memos/fresh/late-idea.md)',
+      ]);
+      // Folders that existed are never warned about, even when a new note goes in them.
+      writeFileSync(join(work, 'memos/Seed Trays/second-sowing.md'), '# Second sowing\n');
+      expect((await ok(work, ['commit', '-m', 'ingest more trays'])).stderr).toBe('');
     });
 
     it('one commit is one change set; a stale base refuses it all and keeps both versions', async () => {
