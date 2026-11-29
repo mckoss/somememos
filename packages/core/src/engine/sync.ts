@@ -772,6 +772,9 @@ export function createSyncMethods(ctx: BrainContext) {
     let respelledWrites = 0;
     for (const op of written) {
       if (handled.has(op.id)) continue;
+      // Only a note this copy can send again: one with no folder (deleted
+      // elsewhere) keeps the text the server holds, so its delete still applies.
+      if (!acceptsPath(table.path(op.id))) continue;
       const canonical = withoutAliases(op.text, table);
       const hash = await contentHash(canonical);
       const mine = await ctx.storedHash(op.id);

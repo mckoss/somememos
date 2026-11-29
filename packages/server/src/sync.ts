@@ -318,7 +318,10 @@ class Run {
     const curHash = cur?.hash ?? null;
     if (op.op === 'write') {
       if (cur && cur.text === op.text) return { seq: op.seq, status: 'duplicate', hash: cur.hash };
-      if (op.baseHash !== curHash) {
+      // A note with no folder was deleted by another replica: an edit racing
+      // that delete is stale even when the delete took no text with it (after
+      // a reset), as in the model server (core's testing/sync-server.ts).
+      if (op.baseHash !== curHash || path === null) {
         this.failed.add(op.id);
         return { seq: op.seq, status: 'conflict', ...current };
       }

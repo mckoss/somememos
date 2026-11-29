@@ -281,6 +281,48 @@ describePg('sync, protocol 2', () => {
   );
 
   it(
+    'takes an edit to a note deleted by name only (after a reset) as stale',
+    { timeout: TIMEOUT },
+    async () => {
+      // Both copies move to a new, empty brain. The phone's delete goes by name
+      // only, so the server holds no text to check the laptop's edit against;
+      // the edit is still a conflict, kept by the laptop as a conflict copy.
+      const server = await testServer();
+      await createBrain(server, 'first');
+      await createBrain(server, 'second');
+      const a = testClient(server, 'first', 'phone');
+      const b = testClient(server, 'first', 'laptop');
+      await a.engine.index();
+      await a.engine.saveNote('memos/basil.md', '# Basil\n\nsow in spring\n');
+      await a.sync();
+      await b.sync();
+      const toSecond = async (r: sync.SyncRequest) =>
+        (await server.request('POST', '/api/brains/second/sync', r)).body as sync.SyncResponse;
+      for (const c of [a, b]) await c.engine.resetSync();
+      server.now.tick();
+      await b.engine.saveNote('memos/basil.md', '# Basil\n\nsow in spring, water daily\n');
+      await a.engine.deleteNote('memos/basil.md');
+      expect((await coreEngine.runSync(a.engine, toSecond)).conflicts).toEqual([]);
+      const prepared = await b.engine.prepareSync();
+      const response = await toSecond(prepared.request);
+      expect(response.results.find((r) => r.status !== 'duplicate')).toMatchObject({
+        status: 'conflict',
+        currentHash: null,
+      });
+      const outcome = await b.engine.applySync(prepared, response);
+      const kept = outcome.conflicts[0]?.conflictPath as string;
+      expect(kept).toMatch(/^memos\/basil\.conflict-laptop-/);
+      for (let i = 0; i < 2; i++) {
+        for (const c of [b, a]) await coreEngine.runSync(c.engine, toSecond);
+      }
+      for (const c of [a, b]) {
+        expect((await c.engine.noteTitles()).map((t) => t.path)).toEqual([kept]);
+        expect(await clientText(c, kept)).toBe('# Basil\n\nsow in spring, water daily\n');
+      }
+    },
+  );
+
+  it(
     'applies the conflict table: clashing names, merged folders, cycles, dependants',
     { timeout: TIMEOUT },
     async () => {

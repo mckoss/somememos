@@ -16,13 +16,14 @@ function device(clientId: string) {
   let t = 1_800_000_000;
   const now = () => t;
   const stores = createMemoryStores({ now });
+  const text = createMemoryTextStore({ now });
   const engine = createEngine({
     stores,
-    text: createMemoryTextStore({ now }),
+    text,
     config: parseBrainConfig({ clientId, roles: ROLES }),
     now,
   });
-  return { engine, stores, now, tick: () => (t += 60) };
+  return { engine, stores, text, now, tick: () => (t += 60) };
 }
 
 const placed = (s: ModelSyncServer) =>
@@ -107,6 +108,81 @@ describe('resetSync', () => {
     expect(await paths(a)).toEqual(['memos/p/one.md', 'memos/p/two.md']);
     expect(await paths(b)).toEqual(await paths(a));
     for (const x of [a, b]) expect((await x.engine.prepareSync()).request.ops).toEqual([]);
+  });
+
+  describe('an edit on one copy and a delete on the other, after both reset', () => {
+    // Both copies start over with a new, empty server. The delete then goes
+    // by name only (no copy has a base any more), so the server holds no text
+    // to check the edit against: the edit must still be taken as racing the
+    // delete, and kept as a conflict copy on both, never dropped and never
+    // left on one copy only.
+    const setUp = async () => {
+      const phone = device('phone');
+      const laptop = device('laptop');
+      for (const x of [phone, laptop]) await x.engine.index();
+      await phone.engine.saveNote('memos/basil.md', '# Basil\n\nsow in spring\n');
+      const one = new ModelSyncServer({ roles: ROLES, now: phone.now });
+      await runSync(phone.engine, (r) => one.handle(r));
+      await runSync(laptop.engine, (r) => one.handle(r));
+      const two = new ModelSyncServer({ roles: ROLES, now: phone.now });
+      for (const x of [phone, laptop]) await x.engine.resetSync();
+      return { phone, laptop, two };
+    };
+    const texts = async (x: ReturnType<typeof device>) =>
+      (await x.engine.noteTitles()).map((t) => t.path);
+    const settle = async (
+      two: ModelSyncServer,
+      ...copies: ReturnType<typeof device>[]
+    ): Promise<number> => {
+      let conflicts = 0;
+      for (let i = 0; i < 3; i++) {
+        for (const x of copies) {
+          conflicts += (await runSync(x.engine, (r) => two.handle(r))).conflicts.length;
+        }
+      }
+      return conflicts;
+    };
+
+    it('keeps the edit as a conflict copy when the delete arrives first', async () => {
+      const { phone, laptop, two } = await setUp();
+      await laptop.engine.saveNote('memos/basil.md', '# Basil\n\nsow in spring, water daily\n');
+      await phone.engine.deleteNote('memos/basil.md');
+      expect(await settle(two, phone, laptop)).toBe(1);
+      const paths = await texts(laptop);
+      expect(paths).toHaveLength(1);
+      expect(paths[0]).toMatch(/^memos\/basil\.conflict-laptop-/);
+      expect(await texts(phone)).toEqual(paths);
+      const copy = await phone.engine.readNote(paths[0] as string, { record: false });
+      expect(copy.text).toBe('# Basil\n\nsow in spring, water daily\n');
+    });
+
+    it('ends in step when the edit names a dangling target the server merges', async () => {
+      // The laptop's edit links a name the phone also links from a new note:
+      // the server merges the two dangling targets, and the laptop's own
+      // version would be respelled to the survivor for a note deleted meanwhile.
+      const { phone, laptop, two } = await setUp();
+      laptop.tick();
+      await laptop.engine.saveNote('memos/basil.md', '# Basil\n\n[[thyme]]\n');
+      phone.tick();
+      await phone.engine.deleteNote('memos/basil.md');
+      await phone.engine.saveNote('memos/sage.md', '# Sage\n\n[[thyme]]\n');
+      await settle(two, phone, laptop);
+      const stored = async (x: ReturnType<typeof device>) => {
+        const out: Record<string, string | undefined> = {};
+        for (const e of await x.text.list()) out[e.id] = await x.text.read(e.id);
+        return out;
+      };
+      expect(await stored(phone)).toEqual(await stored(laptop));
+      expect(Object.fromEntries([...two.texts].map(([id, t]) => [id, t.text]))).toEqual(
+        await stored(phone),
+      );
+      expect(await texts(phone)).toEqual(await texts(laptop));
+      expect((await texts(phone)).some((p) => p.startsWith('memos/basil.conflict-laptop-'))).toBe(
+        true,
+      );
+      for (const x of [phone, laptop])
+        expect((await x.engine.prepareSync()).request.ops).toEqual([]);
+    });
   });
 
   it('sends a merge another server made as the create it stood for', async () => {
