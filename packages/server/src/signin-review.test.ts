@@ -2,13 +2,58 @@
 // (docs/security-review-2026-11-29-sign-in.md). Every person is invented.
 
 import { names } from '@somememos/core';
-import { expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { ADA, GRACE, accountsServer, setCookie } from './accounts-env.testing.js';
+import { safeReturn } from './auth-routes.js';
 import { loadServerConfig } from './config.js';
 import { describePg } from './test-env.testing.js';
 
 const DAY = 86400;
 const NOTE = names.generateId('note');
+
+describe('the return path (finding 8)', () => {
+  it('percent-encodes what is outside printable ASCII, and refuses what cannot be encoded', () => {
+    expect(safeReturn('/notes/café-✓')).toBe('/notes/caf%C3%A9-%E2%9C%93');
+    expect(safeReturn('/a b?x=1#y')).toBe('/a%20b?x=1#y');
+    expect(safeReturn('/plain/path?q=1')).toBe('/plain/path?q=1');
+    expect(safeReturn('/bad\ud800')).toBe('/');
+    expect(safeReturn('/c1\u0085')).toBe('/');
+    expect(safeReturn('//elsewhere.example')).toBe('/');
+  });
+});
+
+describePg('signing in with a return path outside ASCII (finding 8)', () => {
+  it('signs in and returns there, with one session and nothing left over', async () => {
+    const s = await accountsServer();
+    const session = await s.signIn(ADA, { returnTo: '/notes/café-✓' });
+    expect(session).toBeTruthy();
+    const { rows } = await s.pool.query<{ n: number }>('SELECT count(*)::int AS n FROM sessions');
+    expect(rows[0]!.n).toBe(1);
+    // The redirect itself:
+    s.issuer.user = ADA;
+    const { location, signInCookie } = await s.startSignIn('/notes/café-✓');
+    const callback = new URL(await s.authorize(location));
+    const r = await s.fetch('GET', `${callback.pathname}${callback.search}`, {
+      headers: { cookie: `somememos_signin=${signInCookie}` },
+    });
+    expect(r.status).toBe(303);
+    expect(r.headers.get('location')).toBe('/notes/caf%C3%A9-%E2%9C%93');
+    // A stored return path is checked again at the callback, before any session is opened.
+    const before = (await s.pool.query<{ n: number }>('SELECT count(*)::int AS n FROM sessions'))
+      .rows[0]!.n;
+    const next = await s.startSignIn('/');
+    await s.pool.query("UPDATE sign_ins SET return_to = '/x✓'");
+    const cb = new URL(await s.authorize(next.location));
+    const bad = await s.fetch('GET', `${cb.pathname}${cb.search}`, {
+      headers: { cookie: `somememos_signin=${next.signInCookie}` },
+    });
+    expect(bad.status).toBe(303);
+    expect(bad.headers.get('location')).toBe('/x%E2%9C%93');
+    const after = (await s.pool.query<{ n: number }>('SELECT count(*)::int AS n FROM sessions'))
+      .rows[0]!.n;
+    expect(after).toBe(before + 1);
+  });
+});
 
 describePg('a copy id belongs to one account (finding 7)', () => {
   it('refuses a copy id of another account, as it refuses another client’s', async () => {

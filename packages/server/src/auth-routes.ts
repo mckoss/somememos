@@ -86,14 +86,24 @@ export function cookie(url: URL, name: string, value: string, options: { maxAge:
   ].join('; ');
 }
 
-/** A path on this site to return to after sign-in; anything else becomes `/`. */
+/**
+ * A path on this site to return to after sign-in; anything else becomes `/`.
+ * Characters outside printable ASCII (a space, `é`, `✓`) are percent-encoded,
+ * so the path always fits in a `Location` header; control characters,
+ * backslashes and text that cannot be encoded (a lone surrogate) give `/`.
+ */
 export function safeReturn(value: string | null): string {
   if (value === null || value.length > 1000) return '/';
   // eslint-disable-next-line no-control-regex
-  if (!value.startsWith('/') || value.startsWith('//') || /[\\\u0000-\u001f\u007f]/.test(value)) {
-    return '/';
+  const unsafe = /[\\\u0000-\u001f\u007f-\u009f]/;
+  if (!value.startsWith('/') || value.startsWith('//') || unsafe.test(value)) return '/';
+  let encoded: string;
+  try {
+    encoded = value.replace(/[^\u0021-\u007e]+/gu, (run) => encodeURIComponent(run));
+  } catch {
+    return '/'; // a lone surrogate
   }
-  return value;
+  return encoded.length > 3000 ? '/' : encoded;
 }
 
 /** True when a cookie-authenticated request that changes state comes from this site. */
@@ -237,6 +247,11 @@ export class AuthRoutes {
     if (state === null || cookieState === null || !sameSecret(state, cookieState)) return invalid();
     const pending = await this.accounts.takeSignIn(state);
     if (!pending) return invalid();
+    // The answer's headers, but for the session cookie, are made before anything is
+    // stored, so a bad header can never leave a session (or a browser client) behind.
+    const redirect = new Headers(headers);
+    redirect.set('location', safeReturn(pending.returnTo));
+    redirect.set('cache-control', 'no-store');
     const redirectUri = new URL('/auth/google/callback', url).href;
     let claims;
     try {
@@ -291,14 +306,12 @@ export class AuthRoutes {
       userAgent: request.headers.get('user-agent'),
       address,
     });
-    headers.append(
+    redirect.append(
       'set-cookie',
       // The browser keeps it as long as the session can last; the server ends idle ones itself.
       cookie(url, SESSION_COOKIE, session, { maxAge: this.accounts.sessionMaxSeconds }),
     );
-    headers.set('location', pending.returnTo);
-    headers.set('cache-control', 'no-store');
-    return new Response(null, { status: 303, headers });
+    return new Response(null, { status: 303, headers: redirect });
   }
 
   private async signOut(request: Request, as: { location: string } | null): Promise<Response> {
