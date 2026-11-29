@@ -3,7 +3,7 @@ import { AGENTS_GUIDE, SETUP_GUIDE } from './commands/agents.js';
 import { commands, findCommand } from './commands/index.js';
 import { EXIT_FAILURE, EXIT_OK, EXIT_USAGE, UsageError, processContext } from './context.js';
 import type { Context } from './context.js';
-import { oneLine } from './brain/output.js';
+import { oneLine, printError, terminalField } from './brain/output.js';
 
 export { EXIT_FAILURE, EXIT_OK, EXIT_USAGE, UsageError } from './context.js';
 export type { Context } from './context.js';
@@ -46,7 +46,7 @@ traces on errors.
 }
 
 function usageError(ctx: Context, message: string): number {
-  ctx.stderr(`somememos: ${message}\nRun 'somememos --help' for usage.\n`);
+  ctx.stderr(`somememos: ${terminalField(message)}\nRun 'somememos --help' for usage.\n`);
   return EXIT_USAGE;
 }
 
@@ -140,7 +140,7 @@ export async function run(argv: string[], ctx: Context = processContext()): Prom
       return usageError(ctx, `${name}: ${(error as Error).message}`);
     }
     const message = error instanceof Error ? error.message : String(error);
-    ctx.stderr(`somememos ${name}: ${oneLine(message)}\n`);
+    printError(ctx, oneLine(message), `somememos ${name}`);
     if (ctx.env.SOMEMEMOS_DEBUG && error instanceof Error && error.stack) {
       ctx.stderr(`${error.stack}\n`);
     }

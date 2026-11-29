@@ -7,6 +7,7 @@ import {
   emit,
   parseCommandArgs,
   plural,
+  terminalField,
   unmatchedLines,
   warn,
   withSession,
@@ -262,9 +263,9 @@ function authLine(auth: AuthRecord | null): string {
     return "account: the server does not accept this token (expired or revoked); run somememos login again, and the brain's owner approves it";
   }
   const client = auth.client
-    ? `; this client: "${auth.client.name}"${auth.client.expiresAt === null ? '' : `, its token expires on ${localDate(auth.client.expiresAt)} (the owner renews it on the Clients page)`}`
+    ? `; this client: "${terminalField(auth.client.name)}"${auth.client.expiresAt === null ? '' : `, its token expires on ${localDate(auth.client.expiresAt)} (the owner renews it on the Clients page)`}`
     : '';
-  return `account: ${auth.account.email}${client}`;
+  return `account: ${terminalField(auth.account.email)}${client}`;
 }
 
 function formatLines(

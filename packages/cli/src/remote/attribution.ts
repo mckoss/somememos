@@ -16,6 +16,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { engine } from '@somememos/core';
+import { terminalField } from '../brain/output.js';
 import { SIDECAR_DIR } from '../store/open.js';
 import { writeJsonFile } from './config.js';
 import type { RemoteEngine } from './engine.js';
@@ -95,13 +96,13 @@ export function madeBy(
   return by.id === arg || (by.name !== null && by.name.toLowerCase() === arg.toLowerCase());
 }
 
-/** How a change's client is shown: its name, else its client id, else the copy id. */
+/** How a change's client is shown: its name, else its client id, else the copy id (one terminal-safe field). */
 export function clientLabel(record: {
   readonly client: string;
   readonly by?: ClientRef | null;
 }): string {
-  if (record.by) return record.by.name ?? record.by.id;
-  return record.client;
+  if (record.by) return terminalField(record.by.name ?? record.by.id);
+  return terminalField(record.client);
 }
 
 /**

@@ -15,7 +15,9 @@ import {
   GLOBAL_OPTIONS_HELP,
   locateBrain,
   parseCommandArgs,
+  printError,
   printLines,
+  terminalField,
   warn,
 } from '../brain/index.js';
 import { type Context, EXIT_FAILURE, EXIT_OK, UsageError, clockOf, sleepOf } from '../context.js';
@@ -380,9 +382,9 @@ export const loginCommand: Command = {
       printLines(ctx, [
         `Logging in to ${server} (${from}).`,
         `To give this machine access to your brains on ${host}, open this address in a browser where you are signed in:`,
-        `  ${start.verificationUriComplete}`,
-        `(or open ${start.verificationUri} and type the code ${start.userCode})`,
-        `Check that the page shows the code ${start.userCode} and this machine's name (${machine}), name the client, choose how long its token lasts, and approve.`,
+        `  ${terminalField(start.verificationUriComplete)}`,
+        `(or open ${terminalField(start.verificationUri)} and type the code ${terminalField(start.userCode)})`,
+        `Check that the page shows the code ${terminalField(start.userCode)} and this machine's name (${terminalField(machine)}), name the client, choose how long its token lasts, and approve.`,
         `Waiting for approval; the code expires in ${minutes} minutes. Ctrl-C stops waiting.`,
       ]);
     }
@@ -399,8 +401,10 @@ export const loginCommand: Command = {
     } catch (error) {
       if (controller.signal.aborted) {
         if (json) line({ status: 'cancelled', server });
-        ctx.stderr(
-          `somememos login: stopped waiting; nothing was stored (the code ${start.userCode} stops working within ${minutes} minutes)\n`,
+        printError(
+          ctx,
+          `stopped waiting; nothing was stored (the code ${start.userCode} stops working within ${minutes} minutes)`,
+          'somememos login',
         );
         return EXIT_INTERRUPTED;
       }
@@ -417,7 +421,7 @@ export const loginCommand: Command = {
         invalid: `${host} no longer knows this login (its token was already handed out, or the code is unknown); run somememos login again`,
       } as const;
       if (json) line({ status: outcome.status, server });
-      ctx.stderr(`somememos login: ${messages[outcome.status]}\n`);
+      printError(ctx, messages[outcome.status], 'somememos login');
       return EXIT_FAILURE;
     }
 
@@ -442,7 +446,7 @@ export const loginCommand: Command = {
     if (json) line(record);
     else {
       printLines(ctx, [
-        `approved: this machine is the client "${info.name}" of ${account.email} on ${host}`,
+        `approved: this machine is the client "${terminalField(info.name)}" of ${terminalField(account.email)} on ${host}`,
         `  token stored in ${path} (readable by this user only)${info.expiresAt === null ? '' : `; it expires on ${localDate(info.expiresAt)}, and the owner renews it on the Clients page`}`,
       ]);
     }

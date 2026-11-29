@@ -33,7 +33,7 @@ import { brainPaths } from '../store/open.js';
 import type { GlobalOptions } from './args.js';
 import { readCloneRemote, sidecarKind } from '../remote/config.js';
 import { type LinkFilesReport, reconcileLinkFiles } from './link-files.js';
-import { CommandError, plural, warn } from './output.js';
+import { CommandError, plural, printError, warn } from './output.js';
 
 type IndexSummary = indexing.IndexSummary;
 
@@ -239,7 +239,7 @@ export async function finishV1Conversion(
   }
   await storage.refreshNames(stores.events, stores.names);
   stores.clearV1Conversion();
-  for (const line of lines) ctx.stderr(`somememos: ${line}\n`);
+  for (const line of lines) printError(ctx, line);
 }
 
 /**
@@ -454,7 +454,7 @@ export async function withBrain<T>(
       for (const w of summary.warnings) warn(ctx, w);
       if (!options.json && options.reportUnmatched !== false) {
         for (const line of unmatchedLines(summary.missing, summary.unknown, brain.displayPath)) {
-          ctx.stderr(`somememos: ${line}\n`);
+          printError(ctx, line);
         }
       }
       index = summary;

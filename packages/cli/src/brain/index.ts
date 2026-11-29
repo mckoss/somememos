@@ -24,7 +24,18 @@ export {
   withBrain,
 } from './brain.js';
 export { META_LINK_FILES, type LinkFilesReport, reconcileLinkFiles } from './link-files.js';
-export { CommandError, emit, oneLine, plural, printJson, printLines, warn } from './output.js';
+export {
+  CommandError,
+  emit,
+  oneLine,
+  plural,
+  printError,
+  printJson,
+  printLines,
+  terminalField,
+  terminalSafe,
+  warn,
+} from './output.js';
 export {
   type BrainLocation,
   type RemoteSession,
