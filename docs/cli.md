@@ -298,8 +298,8 @@ Run `somememos help <command>` (or `somememos <command> --help`) for the full he
 | `rm <path>` | Delete a note, a link or an empty folder, recording a change. |
 | `mv <from> <to>` | Rename or move a note, a link or a whole folder; links to it are respelled. |
 | `ln <note> <new name>` | Give a note another name (a link); `--retarget` points a link elsewhere. |
-| `log [path]` | The change log, newest first. |
-| `history <path>` | A note's versions on the server (remote mode or a clone). |
+| `log [path]` | The change log, newest first; `--client` keeps one client's changes. |
+| `history <path>` | A note's versions on the server (remote mode or a clone); `--client` too. |
 | `restore <path> <commit>` | Make an earlier version current again (remote mode or a clone). |
 | `diary` | Print the path of today's dated entry, creating it if needed. |
 | `status` | Counts, uncommitted changes and the config in effect. |
@@ -307,6 +307,8 @@ Run `somememos help <command>` (or `somememos <command> --help`) for the full he
 | `connect <server> <brain> [dir]` | Make a folder a working folder for a brain on a server. |
 | `clone <server> <brain> [dir]` | Make a full offline copy of a brain on a server. |
 | `sync` | Send and receive changes between a clone and its server. |
+| `login [server]` | Ask a server's owner for this machine's token (servers with sign-in). |
+| `logout [server]` | Forget this machine's stored token for a server. |
 | `index [--rebuild]` | Bring the index and scores up to date (every command already does this). |
 | `import-git` | Once: write a folder's git history into the event log. |
 | `export` | Write the event log and change records as JSON lines. |
@@ -359,36 +361,60 @@ somememos export: refusing to write an event log export inside the somememos sou
 
 ## Choosing the brain
 
-A command uses, in order: `--brain <dir>`; the `SOMEMEMOS_BRAIN` environment variable; the nearest folder at or above the working directory that holds `.somememos/config.json`; and otherwise remote mode, if `SOMEMEMOS_SERVER`, `SOMEMEMOS_BRAIN_ID` and `SOMEMEMOS_TOKEN` are all set. A folder whose config says `"mode": "remote"` is a working folder for a brain on a server.
+A command uses, in order: `--brain <dir>`; the `SOMEMEMOS_BRAIN` environment variable; the nearest folder at or above the working directory that holds `.somememos/config.json`; and otherwise remote mode, if `SOMEMEMOS_SERVER` and `SOMEMEMOS_BRAIN_ID` are set and there is a token: `SOMEMEMOS_TOKEN`, or one `somememos login` stored for that server. A folder whose config says `"mode": "remote"` is a working folder for a brain on a server.
 
 ## Remote mode
 
 In remote mode the brain lives on a somememos server (see [server.md](server.md)), and each command is a request to it. The examples in this section were run against a local server holding a small brain named `garden`; its address is shown as `https://brain.example.com`. The server records the read, edit and mention events, so nothing is lost when a disposable session ends.
 
-### Three environment variables, no setup
+### The token: login, or the server's one token
+
+A server runs in one of two modes ([server.md](server.md#the-two-modes)), and that decides where the CLI's token comes from:
+
+- **A server with sign-in** (accounts mode, the hosted service): each machine gets a token of its own, which the brain's owner approves. Run `somememos login`:
+
+  ```
+  $ somememos login https://brain.example.com
+  To give this machine access to your brains on brain.example.com, open this address in a browser where you are signed in:
+    https://brain.example.com/auth/device?code=BCDF-GHJK
+  (or open https://brain.example.com/auth/device and type the code BCDF-GHJK)
+  Check that the page shows the code BCDF-GHJK and this machine's name (mac-mini.example), name the client, choose how long its token lasts, and approve.
+  Waiting for approval; the code expires in 10 minutes. Ctrl-C stops waiting.
+  approved: this machine is the client "Hermes on the Mac mini" of ada@example.com on brain.example.com
+    token stored in ~/.config/somememos/credentials.json (readable by this user only); it expires on 2027-02-27, and the owner renews it on the Clients page
+  ```
+
+  The machine names itself by its host name; the owner sees that name (marked unverified), gives the client a name of their own, and picks 30, 90 or 365 days. The token is kept in `credentials.json` in `$SOMEMEMOS_CONFIG_DIR`, else `$XDG_CONFIG_HOME/somememos`, else `~/.config/somememos` (mode 0600, in a folder of mode 0700), outside every brain and working folder, and is never printed. `--json` prints one JSON object per line: `{status: "waiting", userCode, verificationUri, …}`, then `{status: "approved", account, client, credentials}` (or `refused`, `expired`, `invalid`, `cancelled`). Every command that talks to that server then sends the token.
+
+  **Expiry.** In a token's last 14 days, every command prints one warning line on stderr (never on stdout, so `--json` output is unchanged) with the date; the owner renews the client on the Clients page. No client can extend itself. Once the token has expired or the owner revoked it, commands fail with one line saying so: run `somememos login` again, and the owner approves it again. `somememos status` shows the account, this client's name and when its token expires; `somememos logout` forgets the token here (only the owner can revoke it).
+- **A single-user server** (self-hosted, no sign-in) has one access token, the server's `SOMEMEMOS_TOKEN`: set `SOMEMEMOS_TOKEN` to it here too (in a secret store, never in a file in a repository), or use `--token-file`. `somememos login` against such a server says so.
+
+`SOMEMEMOS_TOKEN`, when set, is used first, then a token file a folder records, then the login.
+
+### Environment variables, no setup
 
 | Variable | Meaning |
 |---|---|
 | `SOMEMEMOS_SERVER` | The server's URL, for example `https://brain.example.com` |
-| `SOMEMEMOS_BRAIN_ID` | The brain's id on the server |
-| `SOMEMEMOS_TOKEN` | The access token. A secret: keep it in a secret store, never in a file in a repository |
+| `SOMEMEMOS_BRAIN_ID` | The brain's id on the server (`main` for your first brain on a server with sign-in) |
+| `SOMEMEMOS_TOKEN` | The access token of a single-user server (or a client token to copy). Not needed after `somememos login`. A secret: keep it in a secret store, never in a file in a repository |
 
-With all three set and no brain folder around, every command works against the server, and notes you read are placed in `~/somememos/<brain id>/` (or `SOMEMEMOS_WORKDIR`), never in the current directory, so they can't land in an unrelated repository.
+With these set and no brain folder around, every command works against the server, and notes you read are placed in `~/somememos/<brain id>/` (or `SOMEMEMOS_WORKDIR`), never in the current directory, so they can't land in an unrelated repository.
 
 ### A working folder: connect
 
 To work in a particular folder instead, connect it once:
 
 ```
-$ export SOMEMEMOS_TOKEN=…
+$ export SOMEMEMOS_TOKEN=…            # or: somememos login https://brain.example.com
 $ mkdir ~/garden-remote && cd ~/garden-remote
 $ somememos connect https://brain.example.com garden
 connected ~/garden-remote to brain garden on https://brain.example.com (server <version>)
-  config: ~/garden-remote/.somememos/config.json (no token stored; it comes from $SOMEMEMOS_TOKEN)
+  config: ~/garden-remote/.somememos/config.json (no token stored there; it comes from $SOMEMEMOS_TOKEN)
 next: cd ~/garden-remote; somememos hot; somememos search <words>; somememos read <path>; edit; somememos commit -m "<why>"
 ```
 
-`connect` checks that the server answers and accepts the token before writing anything. It refuses a folder that already holds markdown or is already a brain. The token is never written to the folder: it comes from `SOMEMEMOS_TOKEN`, or from `--token-file <path>`, a file outside the folder whose path (not its content) is recorded. Inside a git repository it adds a `.gitignore` that keeps the folder's notes out of git.
+`connect` checks that the server answers and accepts the token before writing anything. It refuses a folder that already holds markdown or is already a brain. The token is never written to the folder: it comes from `SOMEMEMOS_TOKEN`, from `--token-file <path>`, a file outside the folder whose path (not its content) is recorded, or from `somememos login`. Inside a git repository it adds a `.gitignore` that keeps the folder's notes out of git.
 
 The server must be `https://`. The CLI refuses to send the token over plain `http://`, where anyone on the network can read it, except to this machine (`localhost`, `127.0.0.1`, `[::1]`). On a network you trust, pass `--allow-insecure` to `connect`, `clone` or `sync`, or set `SOMEMEMOS_ALLOW_INSECURE=1` (which every command of a working folder or environment-only mode on such a server needs).
 
@@ -458,7 +484,13 @@ $ somememos restore memos/compost-tea.md 57b05b293f78 -m "update undo the lid no
 restored memos/compost-tea.md to 57b05b293f78
 ```
 
-The third column is the client that made the change: a random client id for a CLI or web app, or `server` for a change made through the API directly. Give `restore` the commit hash from `history` (a prefix is enough; names such as `HEAD` are refused).
+The third column is the client that made the change. On a server with sign-in it is the client's name on the Clients page ("Hermes on the Mac mini", "Firefox on Mac"); on a single-user server it is the copy id a CLI or web app chose (a random id unless `--name` or `SOMEMEMOS_CLIENT_ID` gave one), or `server` for a change made through the API directly. `--client <name or id>` keeps one client's versions.
+
+### Who made each change
+
+On a server with sign-in, every change is attributed to the client whose token (or browser) sent it. `somememos log` adds `(by <name>)` to each change, and `log --json` and `history --json` give `by: {id, name}` (`null` for changes from before sign-in). `--client <name or id>` on `log` and `history` keeps one client's changes: its name (any case), its client id (`c_…`) or the copy id a change record carries. An offline copy learns the names at each `somememos sync` and keeps the last known ones in `.somememos/clients.json`, so its `log` shows them offline.
+
+If a command fails because "the server refused this copy's client id", the folder's copy id belongs to another active client: another machine using the same `SOMEMEMOS_CLIENT_ID` or `--name`, an earlier login of this machine, or a client of another account. The owner can revoke the old client on the Clients page (its ids then pass to the next login), or give this copy an id of its own. Give `restore` the commit hash from `history` (a prefix is enough; names such as `HEAD` are refused).
 
 A deleted note has no path any more, but it keeps its id, and its history stays. Name it by id (from `history --json`, or the `notes` of `log --json`): `somememos history n_4k2m8q1z7c3x9v5b`, then `somememos restore n_4k2m8q1z7c3x9v5b <commit>` brings it back at its last path, with the same id.
 
@@ -487,6 +519,8 @@ synced with brain garden on https://brain.example.com: pushed 1 change (1 applie
 A note changed both here and on the server is a conflict: the server's version stays, and yours is kept beside it as a new note, `<name>.conflict-<client>-<date>.md`. Merge it by hand and delete the conflict file. A rename to a name already taken on the server, or a folder moved inside itself, is refused: the server's name stays, and `sync` says which. A new note whose file name another copy gave a folder (a note `willow.md` and a folder `willow.md`) cannot be both: the server keeps the folder and gives the note a conflict name, which every copy then uses.
 
 A note over 2 MB stays in this copy only: `sync` names it (`tooLarge` in `--json`, with its id and path). Its name still reaches the server, so other copies see a note with no text; split it, or delete it with `somememos rm`, to tidy that up.
+
+**A copy belongs to one account.** On a server with sign-in, the first sync records the account the token belongs to in `.somememos/remote.json`; from then on `sync` (and `config pull` or `push`) with another account's token is refused before anything is sent: "this copy belongs to the account ada@example.com …". Log in as that account, or make a fresh copy.
 
 A brain that began on this machine can be pushed to a server with `somememos sync --server <url> --brain-id <id>` once. The brain must already exist on the server and declare the same folder roles.
 
@@ -609,6 +643,7 @@ Put it outside the checkout. Then follow [An existing folder of notes](#an-exist
 - **A note too large to sync** (over 2 MB) is known to other copies by name only: they list it with no text until it is split or deleted.
 - **In environment-variable remote mode, `hot` and `search` print absolute paths** into `~/somememos/<brain id>/` instead of brain-relative paths. `read` accepts either form, so it works, but the output is long.
 - **The default `eval` compares two settings that are identical on orientation cases** (see above), so its first table never shows a difference.
-- **`history` names clients by their random id**, which says little about who made a change.
+- **On a single-user server, `history` names clients by their copy id**, which says little about who made a change; a server with sign-in names them.
+- **The CLI cannot list or name clients itself**: the Clients page (the session-only `/api/clients`) is the owner's, so `--client` by name finds only clients that have made a change.
 - **No release download** yet: install from a clone or build the bundle.
 - **Not tested on Windows or macOS** in this round; the CLI was run on Linux.

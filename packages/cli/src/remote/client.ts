@@ -290,7 +290,7 @@ function toError(
   }
   if (code === 'client-mismatch') {
     return new RemoteError(
-      `the server refused this copy's client id ${r.clientId}: another client of the account (another machine, or an earlier login of this one) still uses it, and each client id belongs to one client. If this machine was approved again, the owner can revoke the old client on the Clients page, and its ids pass to this one; otherwise give this copy an id of its own (a new working folder: somememos connect … --name <new name>; environment-only mode: set SOMEMEMOS_CLIENT_ID; an offline copy: clone it again)`,
+      `the server refused this copy's client id ${r.clientId}: it already belongs to another client that is still active (another machine or an earlier login of this one, or a client of another account), and each client id belongs to one client. If this machine was approved again for the same account, the owner can revoke the old client on the Clients page, and its ids pass to this one; if this copy was made for another account, log in as that account; otherwise give this copy an id of its own (a new working folder: somememos connect … --name <new name>; environment-only mode: set SOMEMEMOS_CLIENT_ID; an offline copy: clone it again)`,
       status,
       code,
     );
