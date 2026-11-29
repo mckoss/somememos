@@ -4,6 +4,7 @@
 
 import { engine } from '@somememos/core';
 import type {
+  ClientLabels,
   ConflictChoice,
   ConnectPlan,
   ConnectRequest,
@@ -85,6 +86,7 @@ export const READ_ONLY_METHODS: ReadonlySet<string> = new Set([
   'syncHint',
   'syncConflicts',
   'syncNoteState',
+  'syncClients',
   'exportArchive',
 ]);
 
@@ -137,7 +139,7 @@ export interface HostCalls {
   reset(): engine.Engine['config'];
   // Sync (./sync-controller.ts): run by the worker, which holds the token.
   syncProbe(): ServerAvailability;
-  syncListBrains(token: string): RemoteBrain[];
+  syncListBrains(token: string | null): RemoteBrain[];
   syncPlan(request: ConnectRequest): ConnectPlan;
   syncConnect(request: ConnectRequest, confirmed: boolean): SyncView;
   syncDisconnect(): SyncView;
@@ -149,7 +151,9 @@ export interface HostCalls {
   syncRestart(discard: boolean): SyncView;
   /** Forgets the sync notices the person has read. */
   syncDismissNotices(): SyncView;
-  syncHint(kind: 'online' | 'visible'): void;
+  syncHint(kind: 'online' | 'visible' | 'signed-in'): void;
+  /** The last known client names (accounts mode); `refresh` asks the server first. */
+  syncClients(refresh: boolean): ClientLabels;
   syncConflicts(): SyncConflictView[];
   syncResolve(id: string, choice: ConflictChoice): { kept: string | null };
   syncNoteState(id: string, hash: string): NoteSyncState;

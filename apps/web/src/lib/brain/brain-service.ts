@@ -487,6 +487,8 @@ export async function openBrainService(
         return sync.resolve(args[0], args[1]);
       case 'syncNoteState':
         return sync.noteState(args[0], args[1]);
+      case 'syncClients':
+        return sync.clients(args[0]);
       case 'syncBlogSettings':
         return sync.blogSettings();
       case 'syncSaveBlogSettings':

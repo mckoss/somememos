@@ -3,7 +3,9 @@
 //
 // The access token never appears in any of these except as the argument of
 // the calls that take one (`listBrains`, `plan`, `connect`, `setToken`); what
-// comes back only ever carries `tokenHint`, its last four characters.
+// comes back only ever carries `tokenHint`, its last four characters. On a
+// server in accounts mode the device holds no token at all: those calls take
+// `null` and sync goes with the browser's HttpOnly session cookie.
 
 /** The small status the header shows. */
 export type SyncIndicator =
@@ -44,6 +46,18 @@ export type SyncProblemKind =
   | 'upgrade'
   /** The server speaks another sync protocol (one side needs updating). Automatic sync stops. */
   | 'version'
+  /**
+   * Accounts mode: this device's copy is tied to another sign-in or client
+   * of the account that is still active (403 `client-mismatch`). Automatic
+   * sync stops until that client is revoked or this device disconnects.
+   */
+  | 'client-mismatch'
+  /**
+   * Accounts mode: the browser is signed in as another account than the one
+   * this device's second brain was connected with. Nothing is synced until
+   * the person signs in as that account or disconnects.
+   */
+  | 'account-mismatch'
   | 'other';
 
 export interface SyncProblem {
@@ -107,8 +121,16 @@ export interface SyncNotice {
 export interface SyncView {
   readonly connected: boolean;
   readonly brainId: string | null;
-  /** The token's last four characters, for a masked display. Null when not connected. */
+  /** The token's last four characters, for a masked display. Null when not connected, or signed in. */
   readonly tokenHint: string | null;
+  /**
+   * How this device proves itself to the server: an access token
+   * (single-user mode), or the browser's sign-in (accounts mode, the
+   * session cookie). Null when not connected.
+   */
+  readonly via: 'token' | 'session' | null;
+  /** Accounts mode: who this device was signed in as when it connected (null otherwise). */
+  readonly account: SignedInAccount | null;
   /** The brain this device last synced with (kept after Disconnect), or null. */
   readonly previousBrainId: string | null;
   readonly indicator: SyncIndicator;
@@ -166,7 +188,8 @@ export interface RemoteBrain {
 }
 
 export interface ConnectRequest {
-  readonly token: string;
+  /** The access token, or null to sync with the browser's sign-in (accounts mode). */
+  readonly token: string | null;
   readonly brainId: string;
   /** Create the brain on the server (with this device's folder roles). */
   readonly create?: boolean;
@@ -262,4 +285,71 @@ export interface BlogSlugCheck {
   readonly taken: boolean;
   /** Why it can't be used, in words; null when it can. */
   readonly problem: string | null;
+}
+
+/** The account a browser is signed in as (accounts mode). */
+export interface SignedInAccount {
+  readonly id: string;
+  readonly email: string;
+  readonly name: string | null;
+}
+
+/** `GET /api/auth/me`: the server's mode, and who this browser is signed in as. */
+export interface AuthMe {
+  readonly mode: 'single' | 'accounts';
+  readonly signedIn: boolean;
+  readonly via?: 'session' | 'token';
+  readonly account?: SignedInAccount;
+  readonly client?: {
+    readonly id: string;
+    readonly name: string;
+    readonly kind: 'browser' | 'token';
+    readonly expiresAt: number | null;
+  };
+}
+
+/** A client of the account, as the Clients page shows it (`GET /api/clients`, docs/server.md). */
+export interface ClientView {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: 'browser' | 'token';
+  /** Unix seconds; null for browsers. */
+  readonly expiresAt: number | null;
+  /** The browser making the request. */
+  readonly current: boolean;
+  readonly status: 'active' | 'expired' | 'signed-out' | 'revoked';
+  readonly createdAt: number;
+  readonly approvedAt: number;
+  readonly lastUsedAt: number | null;
+  readonly lastUsedFrom: string | null;
+  readonly lastChange: { readonly at: number; readonly brain: string | null } | null;
+  readonly renewedAt: number | null;
+  readonly revokedAt: number | null;
+  /** The copy ids bound to it (older servers leave this out). */
+  readonly copies?: readonly string[];
+}
+
+/** Who made a record, for the change log and a note's history. */
+export interface ClientLabel {
+  /** The client's id on the server (`c_…`), or null when only the copy id is known. */
+  readonly clientId: string | null;
+  readonly name: string;
+  readonly kind: 'browser' | 'token' | null;
+}
+
+/**
+ * The last known names of the account's clients, kept on the device so the
+ * change log can name them offline. `labels` maps every id a record may
+ * carry (a copy id or a client id) to its client.
+ */
+export interface ClientLabels {
+  /** True once this device has synced with a server in accounts mode. */
+  readonly accounts: boolean;
+  /** This device's own copy id: its records are "this browser". */
+  readonly self: string;
+  /** Its client on the server, when known. */
+  readonly selfClient: string | null;
+  readonly labels: Readonly<Record<string, ClientLabel>>;
+  /** Unix seconds of the last fetch; null if never. */
+  readonly fetchedAt: number | null;
 }

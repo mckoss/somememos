@@ -7,7 +7,8 @@
   import Icon from '#lib/components/Icon.svelte';
   import MarkdownView from '#lib/components/MarkdownView.svelte';
   import PublishControl from '#lib/components/PublishControl.svelte';
-  import type { NoteSyncState } from '#lib/brain/host.ts';
+  import type { ClientLabels, NoteSyncState } from '#lib/brain/host.ts';
+  import { clientsOf, madeBy } from '#lib/ui/clients.ts';
   import { brain, changed, formerName, host, skipNextRead } from '#lib/ui/brain.svelte.ts';
   import { clearDraft, draftKey } from '#lib/ui/storage.ts';
   import { syncState } from '#lib/ui/sync.svelte.ts';
@@ -24,6 +25,17 @@
 
   let note = $state<engine.NoteView | null>(null);
   let history = $state<ChangeRecord[]>([]);
+  /** Accounts mode: who made each change, by the client names kept on this device. */
+  let labels = $state<ClientLabels | null>(null);
+  /** The history filter: a client's key (`MadeBy.key`), or '' for every client. */
+  let historyBy = $state('');
+  const attributed = $derived(labels?.accounts === true);
+  const historyClients = $derived(
+    attributed ? clientsOf(labels, new Set(history.map((c) => c.client))) : [],
+  );
+  const shownHistory = $derived(
+    historyBy === '' ? history : history.filter((c) => madeBy(labels, c.client).key === historyBy),
+  );
   let error = $state<string | null>(null);
   let missing = $state(false);
   let actionError = $state<string | null>(null);
@@ -70,7 +82,10 @@
         const h = await host();
         const view = await h.engine.readNote(p, { record });
         const log = await h.engine.log({ note: view.id, all: true, limit: 50 });
+        const names = await h.sync.clients(false).catch(() => null);
         if (!current()) return;
+        labels = names;
+        if (fresh) historyBy = '';
         shown = id;
         note = view;
         history = log;
@@ -402,9 +417,21 @@
 
         <section>
           <h2>History</h2>
+          {#if history.length && historyClients.length > 1}
+            <div class="history-filter">
+              <label for="history-by">Made by</label>
+              <select id="history-by" bind:value={historyBy} data-testid="history-client">
+                <option value="">Every client</option>
+                {#each historyClients as c (c.key)}
+                  <option value={c.key}>{c.name}</option>
+                {/each}
+              </select>
+            </div>
+          {/if}
           {#if history.length}
-            <ol class="history">
-              {#each history as c (c.id)}
+            <ol class="history" data-testid="history">
+              {#each shownHistory as c (c.id)}
+                {@const by = madeBy(labels, c.client)}
                 <li>
                   <span class="when" title={new Date(c.time * 1000).toLocaleString()}>
                     {relativeTime(c.time)}
@@ -413,6 +440,11 @@
                   <span class="msg" class:none={!c.message}>
                     {c.message ?? 'Saved without a note of what changed'}
                   </span>
+                  {#if attributed}
+                    <span class="by" class:unknown={!by.known} data-testid="history-by-line">
+                      by {by.name}
+                    </span>
+                  {/if}
                 </li>
               {/each}
             </ol>
@@ -631,6 +663,20 @@
     font-size: 0.88rem;
     padding: var(--space-1) 0;
     border-bottom: 1px solid var(--border);
+  }
+
+  .history .by {
+    color: var(--text-muted);
+  }
+
+  .history .by.unknown {
+    font-style: italic;
+  }
+
+  .history-filter {
+    display: grid;
+    gap: var(--space-1);
+    margin: 0 0 var(--space-2);
   }
 
   .when {
