@@ -125,6 +125,51 @@ export async function recordConfigRevision(
   await writeSyncState(meta, { ...state, configRevision: revision, configKey: key });
 }
 
+/**
+ * Durable meta, beside the sync state but kept through `clearSyncState`: for
+ * each note this copy deleted, the hash of the stored form it removed, until
+ * a server has taken the delete. After a reset a delete goes by name only,
+ * and the server may still hold the note's text: this tells the text this
+ * copy deleted (deleted on the server too) from a version it never had (kept
+ * as a conflict copy). JSON, note id → hash.
+ */
+export const META_SYNC_REMOVED = 'sync.removed';
+
+/** The hashes of the texts this copy removed by deleting their notes (`META_SYNC_REMOVED`). */
+export async function readRemoved(meta: MetaStore): Promise<Record<NoteId, string>> {
+  const text = await meta.get(META_SYNC_REMOVED);
+  if (text === undefined) return {};
+  try {
+    return stringMap(JSON.parse(text));
+  } catch {
+    return {};
+  }
+}
+
+/** Records (hash) or forgets (null) the text removed by deleting each note. */
+export async function updateRemoved(
+  meta: MetaStore,
+  changes: Readonly<Record<NoteId, string | null>>,
+): Promise<void> {
+  const ids = Object.keys(changes);
+  if (ids.length === 0) return;
+  const removed = await readRemoved(meta);
+  let changed = false;
+  for (const id of ids) {
+    const hash = changes[id];
+    if (typeof hash === 'string') {
+      changed ||= removed[id] !== hash;
+      removed[id] = hash;
+    } else if (removed[id] !== undefined) {
+      delete removed[id];
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  if (Object.keys(removed).length === 0) await meta.delete(META_SYNC_REMOVED);
+  else await meta.set(META_SYNC_REMOVED, JSON.stringify(sorted(removed)));
+}
+
 /** Forgets the sync state (before syncing with a different server or brain). */
 export async function clearSyncState(meta: MetaStore): Promise<void> {
   await meta.delete(META_SYNC_STATE);

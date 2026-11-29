@@ -281,6 +281,47 @@ describePg('sync, protocol 2', () => {
   );
 
   it(
+    'keeps an edit to a note deleted by name only (after a reset) as a conflict copy',
+    { timeout: TIMEOUT },
+    async () => {
+      // Both copies move to a new, empty brain. The phone's delete goes by name
+      // only, and the laptop sends the note as new: the server takes the text
+      // for a note it holds deleted. The phone never had that version, so it
+      // keeps it as a conflict copy before its delete takes the text.
+      const server = await testServer();
+      await createBrain(server, 'first');
+      await createBrain(server, 'second');
+      const a = testClient(server, 'first', 'phone');
+      const b = testClient(server, 'first', 'laptop');
+      await a.engine.index();
+      await a.engine.saveNote('memos/basil.md', '# Basil\n\nsow in spring\n');
+      await a.sync();
+      await b.sync();
+      const toSecond = async (r: sync.SyncRequest) =>
+        (await server.request('POST', '/api/brains/second/sync', r)).body as sync.SyncResponse;
+      for (const c of [a, b]) await c.engine.resetSync();
+      server.now.tick();
+      await b.engine.saveNote('memos/basil.md', '# Basil\n\nsow in spring, water daily\n');
+      await a.engine.deleteNote('memos/basil.md');
+      for (let i = 0; i < 3; i++) {
+        for (const c of [a, b]) {
+          expect((await coreEngine.runSync(c.engine, toSecond)).conflicts).toEqual([]);
+        }
+      }
+      const paths = (await a.engine.noteTitles()).map((t) => t.path);
+      expect(paths).toHaveLength(1);
+      expect(paths[0]).toMatch(/^memos\/basil\.conflict-phone-/);
+      for (const c of [a, b]) {
+        expect((await c.engine.noteTitles()).map((t) => t.path)).toEqual(paths);
+        expect(await clientText(c, paths[0] as string)).toBe(
+          '# Basil\n\nsow in spring, water daily\n',
+        );
+      }
+      await expectConverged(server, 'second', [a, b]);
+    },
+  );
+
+  it(
     'applies the conflict table: clashing names, merged folders, cycles, dependants',
     { timeout: TIMEOUT },
     async () => {

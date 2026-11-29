@@ -49,7 +49,6 @@ import {
 } from '../storage/types.js';
 import {
   SYNC_CLOCK_SKEW,
-  SYNC_LIMITS,
   conflictCopyPath,
   isSyncablePath,
   truncateChangeMessage,
@@ -60,7 +59,14 @@ import {
   type SyncResponse,
 } from '../sync/protocol.js';
 import { SyncResponseSchema, issueMessage, parseWith } from '../sync/schema.js';
-import { clearSyncState, readSyncState, writeSyncState, type SyncState } from '../sync/state.js';
+import {
+  clearSyncState,
+  readRemoved,
+  readSyncState,
+  updateRemoved,
+  writeSyncState,
+  type SyncState,
+} from '../sync/state.js';
 import {
   ConfigChangedError,
   ConfigConflictError,
@@ -309,14 +315,26 @@ export function createSyncMethods(ctx: BrainContext) {
     }
     deletes.sort((a, b) => (a.id < b.id ? -1 : 1));
     const writes: { id: NoteId; path: string; baseHash: string | null; hash: string }[] = [];
+    let pending: Set<string> | null = null;
     for (const entry of await ctx.text.list()) {
       const path = table.path(entry.id);
-      if (!acceptsPath(path) || table.get(entry.id)?.id !== entry.id) continue;
+      const own = table.get(entry.id);
+      if (own?.id !== entry.id) continue;
+      if (!acceptsPath(path)) {
+        // Text this copy holds for a note another copy deleted by name (an
+        // accepted record; after a reset, before this copy had sent it): it
+        // goes too, so the copy that deleted it can tell the text it removed
+        // (deleted again) from a version it never had (kept as a conflict copy).
+        if (path !== null || ctx.working || own.object !== 'note') continue;
+        if (ctx.isExcludedObject(table, entry.id)) continue;
+        pending ??= new Set((await pendingNames()).map((e) => e.record.id));
+        if (pending.has(entry.id)) continue;
+      }
       const hash = await ctx.storedHash(entry.id);
       if (hash === null || hash === state.bases[entry.id]) continue;
       writes.push({
         id: entry.id,
-        path: path as string,
+        path: path ?? '',
         baseHash: state.bases[entry.id] ?? null,
         hash,
       });
@@ -365,11 +383,11 @@ export function createSyncMethods(ctx: BrainContext) {
   const oversize = async (id: NoteId): Promise<number | null> => {
     const entry = await ctx.text.stat(id);
     // Rendered and stored forms differ only in how links are spelled.
-    if (entry !== undefined && entry.size <= SYNC_LIMITS.maxNoteBytes / 2) return null;
+    if (entry !== undefined && entry.size <= ctx.maxSyncNoteBytes / 2) return null;
     const text = await ctx.loadStored(id, false);
     if (text === undefined) return null;
     const size = utf8Length(text);
-    return size > SYNC_LIMITS.maxNoteBytes ? size : null;
+    return size > ctx.maxSyncNoteBytes ? size : null;
   };
 
   const syncStatus = async (): Promise<SyncStatus> => {
@@ -495,7 +513,7 @@ export function createSyncMethods(ctx: BrainContext) {
       const text = await ctx.loadStored(w.id, false);
       if (text === undefined) continue;
       const size = utf8Length(text);
-      if (size > SYNC_LIMITS.maxNoteBytes) {
+      if (size > ctx.maxSyncNoteBytes) {
         tooLarge.push({ id: w.id, bytes: size });
         continue;
       }
@@ -705,12 +723,22 @@ export function createSyncMethods(ctx: BrainContext) {
     const waiting: NoteId[] = [];
     let skipped = 0;
     let took = 0;
+    const removed = await readRemoved(stores.meta);
+    const forget: Record<NoteId, null> = {};
+    for (const op of sentOps) {
+      const r = results.get(op.seq);
+      if (op.op === 'delete' && (r?.status === 'applied' || r?.status === 'duplicate')) {
+        forget[op.id] = null;
+      }
+    }
     for (const note of response.notes) {
       if (handled.has(note.id)) continue;
       const path = table.path(note.id);
       // Text the server still holds for a note deleted here (its delete went
       // by name only, as after a reset, with no base to delete the text by):
       // not taken back; its delete goes next round, against the server's hash.
+      // A version this copy never had (another copy's edit, sent before this
+      // delete arrived) is kept first, as a conflict copy.
       if (
         path === null &&
         'text' in note &&
@@ -718,10 +746,19 @@ export function createSyncMethods(ctx: BrainContext) {
         table.get(note.id)?.object === 'note' &&
         (await ctx.storedHash(note.id)) === null
       ) {
+        const mine = removed[note.id];
+        if (mine !== undefined && mine !== note.hash) {
+          if ((await contentHash(note.text)) !== note.hash) {
+            throw new EngineError('invalid-argument', 'a note from sync does not match its hash');
+          }
+          await keepCopy(note.id, note.text);
+        }
         bases[note.id] = note.hash;
+        forget[note.id] = null;
         waiting.push(note.id);
         continue;
       }
+      if (!('text' in note)) forget[note.id] = null;
       const ok =
         path === null ? !ctx.working && !ctx.isExcludedObject(table, note.id) : acceptsPath(path);
       if (!ok) {
@@ -772,6 +809,9 @@ export function createSyncMethods(ctx: BrainContext) {
     let respelledWrites = 0;
     for (const op of written) {
       if (handled.has(op.id)) continue;
+      // Only a note this copy can send again: one with no folder (deleted
+      // elsewhere) keeps the text the server holds, so its delete still applies.
+      if (!acceptsPath(table.path(op.id))) continue;
       const canonical = withoutAliases(op.text, table);
       const hash = await contentHash(canonical);
       const mine = await ctx.storedHash(op.id);
@@ -805,6 +845,7 @@ export function createSyncMethods(ctx: BrainContext) {
       if ((await ctx.text.stat(copy)) !== undefined) conflictCopies[copy] = original;
     }
 
+    await updateRemoved(stores.meta, forget);
     await writeSyncState(stores.meta, {
       ...(await readSyncState(stores.meta)),
       since: response.mutation,
