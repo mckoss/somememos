@@ -75,13 +75,13 @@ test('rename a folder: everything in it moves as one change', async ({ page }) =
   const before = await read(page, 'memos/kitchen/Sauce.md');
   await clientGo(page, '/note/memos/garden/Basil.md');
   await page.getByRole('link', { name: 'Rename folder' }).click();
-  const dialog = page.getByRole('dialog', { name: 'Rename or move a folder' });
-  await expect(dialog.getByLabel(/New path for/)).toHaveValue('memos/garden');
-  await dialog.getByLabel(/New path for/).fill('memos/vegetable patch');
+  const dialog = page.getByRole('dialog', { name: 'Rename this folder' });
+  await expect(dialog.getByLabel(/New name for/)).toHaveValue('garden');
+  await dialog.getByLabel(/New name for/).fill('vegetable patch');
   const preview = dialog.getByTestId('folder-preview');
   await expect(preview).toContainText('This renames memos/garden to memos/vegetable patch');
   await expect(preview).toContainText('2 notes inside it');
-  await dialog.getByRole('button', { name: 'Rename folder' }).click();
+  await dialog.getByRole('button', { name: 'Rename' }).click();
   await expect(page.getByText('Renamed memos/garden to memos/vegetable patch.')).toBeVisible();
   await expectNoHorizontalScroll(page);
 
@@ -94,12 +94,11 @@ test('rename a folder: everything in it moves as one change', async ({ page }) =
   expect(log[0]?.notes).toHaveLength(2);
 
   // A folder named by a role pattern takes the pattern along.
-  await clientGo(page, '/folders');
-  await page.getByRole('button', { name: 'Rename memos', exact: true }).click();
-  const top = page.getByRole('dialog', { name: 'Rename or move a folder' });
-  await top.getByLabel(/New path for/).fill('notes');
+  await clientGo(page, '/browse?folder=memos&do=rename');
+  const top = page.getByRole('dialog', { name: 'Rename this folder' });
+  await top.getByLabel(/New name for/).fill('notes');
   await expect(top.getByTestId('folder-preview')).toContainText('memos/ becomes notes/');
-  await top.getByRole('button', { name: 'Rename folder' }).click();
+  await top.getByRole('button', { name: 'Rename' }).click();
   await expect(page.getByText(/Folder roles now say notes\//)).toBeVisible();
   const config = await page.evaluate(
     () =>

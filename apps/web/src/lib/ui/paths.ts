@@ -161,3 +161,34 @@ export function titleFromPath(path: string): string {
   const name = splitPath(path).name.replace(/\.md$/i, '');
   return name.charAt(0).toUpperCase() + name.slice(1);
 }
+
+/**
+ * Where a new note titled `title` goes in `folder` (a folder path, '' for the
+ * top level), by what the folder is for (`role`, from the outline). The
+ * naming rules are the ones above: a blog post is named by date and title
+ * (`newBlogPath` in the blog folder itself, `<date>-<slug>.md` in a folder
+ * below it); a skill in the top-level `skills` guidance folder is a folder of
+ * its own holding a `SKILL.md`; anything else is named from its title. A
+ * dated folder has no title-named notes (its entry comes from
+ * `Engine.diaryPath`), so it gives null.
+ */
+export function newNoteIn(
+  folder: string,
+  role: string | null,
+  title: string,
+  date: string,
+  roles: RolePatterns,
+): string | null {
+  if (role === 'dated') return null;
+  const slug = slugify(title);
+  const prefix = folder === '' ? '' : `${folder}/`;
+  if (role === 'blog') {
+    const first = roles.blog?.[0];
+    if (first !== undefined && folderOfPattern(first) === prefix) {
+      return newBlogPath(title, date, roles);
+    }
+    return `${prefix}${date}-${slug}.md`;
+  }
+  if (role === 'guide' && folder === 'skills') return `skills/${slug}/SKILL.md`;
+  return `${prefix}${slug}.md`;
+}
