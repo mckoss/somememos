@@ -85,8 +85,8 @@ test('screenshots of the main screens', async ({ page }, info) => {
   await expect(page.getByText('Saved.')).toBeVisible();
   await page.getByRole('button', { name: 'Done' }).click();
 
-  await nav(page, 'New');
-  await page.getByLabel(/Blog post/).check();
+  await clientGo(page, '/new?folder=blog');
+  await expect(page.getByTestId('folder-gives')).toContainText('A blog post');
   await page.getByLabel('Title').fill('Why memos beat folders');
   await shot('13-new');
   await page.getByRole('button', { name: 'Start writing' }).click();

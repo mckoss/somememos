@@ -219,8 +219,8 @@ test('a conflicting save shows both versions and keeps typed text', async ({ pag
 
 test('publishing a blog post only toggles its front matter', async ({ page }) => {
   await importBrain(page, { blog: true });
-  await nav(page, 'New');
-  await page.getByLabel(/Blog post/).check();
+  await clientGo(page, '/new?folder=blog');
+  await expect(page.getByTestId('folder-gives')).toContainText('A blog post');
   await page.getByLabel('Title').fill('Why Memos');
   await page.getByRole('button', { name: 'Start writing' }).click();
   await expect(page.getByRole('heading', { name: /New note/ })).toContainText(

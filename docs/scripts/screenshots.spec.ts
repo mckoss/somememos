@@ -64,8 +64,8 @@ test('documentation screenshots', async ({ page }, info) => {
   await page.getByRole('button', { name: 'Done' }).click();
 
   // A blog post, at the publish confirmation.
-  await nav(page, 'New');
-  await page.getByLabel(/Blog post/).check();
+  await clientGo(page, '/new?folder=blog');
+  await expect(page.getByTestId('folder-gives')).toContainText('A blog post');
   await page.getByLabel('Title').fill('What the bees taught me');
   await page.getByRole('button', { name: 'Start writing' }).click();
   await typeAtEnd(page, 'A short post about the first season with the hive.');
