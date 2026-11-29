@@ -4,8 +4,8 @@ The server is the SvelteKit app in `apps/web`, built with `adapter-node`. One pr
 
 ## What the server stores, and where
 
-- **Postgres** holds the event log, change records, the keyword index and scores (`@somememos/pg-store`), and the server's own tables: `server_brains` (each brain's owner, config, and the git commit the database has recorded) and `note_versions` (every note version by mutation number and commit). Migrations run at start-up, safely from several processes at once.
-- **The data directory** (`SOMEMEMOS_DATA_DIR`) holds one git repository per brain, at `brains/<brain id>/`. Its working tree is the brain's notes; git is the only copy of note text. Every accepted change set is one commit, authored by the client that sent it.
+- **Postgres** holds the event log, change records, the keyword index and scores (`@somememos/pg-store`), and the server's own tables: `server_brains` (each brain's owner, name, config, and the git commit the database has recorded), `note_versions` (every note version by mutation number and commit) and, in accounts mode, `accounts`, `sessions`, `clients`, `device_codes`, `sign_ins` and `client_copies`. Secrets (session ids, client tokens, device codes) are stored only as SHA-256 digests. Migrations run at start-up, safely from several processes at once.
+- **The data directory** (`SOMEMEMOS_DATA_DIR`) holds one git repository per brain, at `brains/<key>/`. A brain made by a single-user server has its name as its key; a brain made for an account has a generated key (`b_…`), so no directory can be derived from a name. Its working tree is the brain's notes; git is the only copy of note text. Every accepted change set is one commit, authored by the client that sent it (in accounts mode, the authenticated client's id).
 - The database transaction is the single commit point of every write. If the process dies after a git commit but before the database commit, the next request for that brain resets the repository to the commit the database recorded, and keeps the unrecorded commit under `refs/somememos/unrecorded/` (nothing is deleted). The client never got a response, so it retries.
 
 ## Railway setup
@@ -13,10 +13,10 @@ The server is the SvelteKit app in `apps/web`, built with `adapter-node`. One pr
 1. **Service.** Create a service from this repository. `railway.json` selects the `Dockerfile` build (Node 26 with `git`, the whole workspace built, `node apps/web/build`) and sets the health check. The container starts as root only long enough to give the volume to the unprivileged `node` user, then runs the server as that user (`scripts/docker-start.sh`); no `RAILWAY_RUN_UID` setting is needed.
 2. **Postgres.** Add Railway's managed Postgres to the project. In the service's variables, set `DATABASE_URL` to a reference to it: `${{Postgres.DATABASE_URL}}`. Railway backs the database up.
 3. **Volume.** Attach a volume to the service, mounted at `/data` (the Dockerfile sets `SOMEMEMOS_DATA_DIR=/data`). This is where the brains' repositories live; without a volume they are lost on every deploy.
-4. **Token.** Set `SOMEMEMOS_TOKEN` (below). Every API request needs it as `Authorization: Bearer <token>`.
+4. **Access.** For a single-user server, set `SOMEMEMOS_TOKEN` (below); every API request needs it as `Authorization: Bearer <token>`. For accounts mode (people sign in with Google), set the Google variables instead: see [Accounts mode](#accounts-mode-sign-in-with-google).
 5. **Proxy headers.** Set `ADDRESS_HEADER=X-Forwarded-For` and `XFF_DEPTH=1` so the server sees each client's address (failed sign-in attempts are limited per address), and `ORIGIN=https://<your domain>` so request URLs carry the public origin.
 6. **Health check.** `GET /api/health` (no token). It answers 200 with `{ version, status: "ok", database: { configured, connected, migration: { current, expected } } }` (or `database: { configured: false }` when `DATABASE_URL` is unset, since the web app still works), and 503 when the database is unreachable, migrations are pending, or the configuration is invalid (with the problems listed). A deploy whose configuration is wrong therefore fails its health check instead of going live.
-7. **Create a brain.** `curl -X POST https://<domain>/api/brains -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"id":"main"}'`. Pass `"config": { "roles": { ... } }` to use folder roles other than the default layout; clients must use the same roles.
+7. **Create a brain** (single-user mode; in accounts mode each account gets `main` at its first sign-in). `curl -X POST https://<domain>/api/brains -H "Authorization: Bearer $TOKEN" -H 'X-Somememos-Protocol: 2' -H 'Content-Type: application/json' -d '{"id":"main"}'`. Pass `"config": { "roles": { ... } }` to use folder roles other than the default layout; clients must use the same roles.
 
 8. **Domain port.** Railway sets `PORT` itself (8080 on the first deploy), overriding the Dockerfile's 3000. A generated domain must target the port the start log reports (`Listening on http://0.0.0.0:<port>`), or it answers 502 while the health check passes.
 9. **Deploy after CI.** In the service's settings, connect the repository's `main` branch and turn on **Wait for CI**. A push to `main` then deploys only once its GitHub Actions run has passed; a failed run deploys nothing.
@@ -31,7 +31,17 @@ The Postgres service runs the Postgres 16 image (`ghcr.io/railwayapp-templates/p
 |---|---|---|
 | `DATABASE_URL` | for the API | `postgres://…` URL of the server's database. Unset: the app serves the offline web app and the API answers 503. |
 | `SOMEMEMOS_DATA_DIR` | with `DATABASE_URL` | Absolute path of the directory holding the brains' repositories; on a persistent volume. |
-| `SOMEMEMOS_TOKEN` | with `DATABASE_URL` | Bearer token(s), comma-separated. Each is a raw token of at least 24 characters, or `sha256:<64 hex digits>`, the SHA-256 of one, so the raw token need not be stored in the environment. |
+| `SOMEMEMOS_TOKEN` | single-user mode, with `DATABASE_URL` | Bearer token(s), comma-separated. Each is a raw token of at least 24 characters, or `sha256:<64 hex digits>`, the SHA-256 of one, so the raw token need not be stored in the environment. Ignored in accounts mode (the start-up log says so). |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | for accounts mode | The Google OAuth client ([below](#accounts-mode-sign-in-with-google)). Both set: accounts mode. Neither: single-user mode. One alone: the configuration is invalid. |
+| `SOMEMEMOS_ALLOWED_EMAILS` | no | Accounts mode: comma-separated addresses; only they can sign in. Unset: anyone with a Google account. |
+| `SOMEMEMOS_OWNER_EMAIL` | no | Accounts mode: the account with this verified address adopts the brains a single-user server left. |
+| `SOMEMEMOS_LIMIT_BRAINS` | no | Accounts mode: second brains per account (default 100). |
+| `SOMEMEMOS_LIMIT_NOTES` | no | Accounts mode: notes with text per account, over all its brains (default 100000). |
+| `SOMEMEMOS_LIMIT_NAME_RECORDS` | no | Accounts mode: accepted name records (creates, renames, moves, deletes) per account (default 1000000). |
+| `SOMEMEMOS_LIMIT_BYTES` | no | Accounts mode: bytes of note text per account (default 5368709120, 5 GiB). |
+| `SOMEMEMOS_LIMIT_REQUESTS` | no | Accounts mode: API requests per minute per account (default 600). |
+| `SOMEMEMOS_LIMIT_AUTH_REQUESTS` | no | Accounts mode: requests per minute per address to the sign-in and device endpoints, which need no credential (default 30). |
+| `SOMEMEMOS_OIDC_ISSUER` | **tests only** | Replaces Google's issuer with another OpenID Connect issuer (a local stub). Never set it in production. |
 | `PORT` | no | The HTTP port; Railway sets it. The Dockerfile defaults to 3000. |
 | `BODY_SIZE_LIMIT` | no | adapter-node's request size limit. The Dockerfile sets `34M`, since a sync request may carry up to 32 MiB. |
 | `ADDRESS_HEADER`, `XFF_DEPTH`, `ORIGIN` | recommended | adapter-node's proxy settings (above). |
@@ -45,6 +55,34 @@ printf 'sha256:%s\n' "$(printf %s "$TOKEN" | sha256sum | cut -d' ' -f1)"
 ```
 
 Give clients `$TOKEN`; put the `sha256:…` line in `SOMEMEMOS_TOKEN`. The configuration is checked at start-up and every problem is logged; the API answers 503 until it is fixed.
+
+## Accounts mode: sign in with Google
+
+In accounts mode people sign in with Google, each account has its own second brains, and agents use client tokens their owner approves ([server.md](server.md#accounts-mode) is the contract). It needs a Google OAuth client.
+
+**Create the OAuth client** in the Google Cloud console, in a project of your own:
+
+1. **Google Auth Platform → Branding** (the OAuth consent screen): an app name, a support address, and your site under authorized domains. The server asks only for `openid`, `email` and `profile`, which need no Google review.
+2. **Audience:** *External*. While the app is in *Testing*, only the test users you list can sign in; publish it when other people should.
+3. **Clients → Create client:** type *Web application*. Under **Authorized redirect URIs** add exactly `https://<site>/auth/google/callback` (your public domain; add `http://localhost:3000/auth/google/callback` too if you run it locally). No JavaScript origins are needed: the sign-in runs on the server.
+4. Copy the client ID and secret into the service's variables as `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, and set `ORIGIN=https://<site>`: the server builds the redirect address from the request's origin, and it must match what Google has.
+
+Optionally set `SOMEMEMOS_ALLOWED_EMAILS` for a private server, and `SOMEMEMOS_OWNER_EMAIL` (below). After the deploy, `/api/health` reports `"auth": { "mode": "accounts" }` and the start-up log says that `SOMEMEMOS_TOKEN` is not accepted.
+
+**Switching a server from single-user to accounts mode.**
+
+1. Back up the database and the volume as a pair (below), after every device has synced.
+2. Set the Google variables (and `SOMEMEMOS_OWNER_EMAIL` to your Google address). You may leave `SOMEMEMOS_TOKEN` in place for now; it is ignored.
+3. Deploy. Migration 7 (`accounts`) runs at start-up: it gives every existing brain a name (its id) and leaves it without an account. `/api/health` reports `migration: { current: 7, expected: 7 }`.
+4. Sign in at `https://<site>/auth/google`. If your verified address equals `SOMEMEMOS_OWNER_EMAIL`, your account adopts every brain without an account (unless it already has one of that name), keeping its history and repository. Without `SOMEMEMOS_OWNER_EMAIL`, those brains are unreachable in accounts mode: nobody can see or change them, but nothing is deleted. Adoption happens at each sign-in of that account, so the variable can also be set later.
+5. Reconnect each device: the web app signs in instead of using the token, and each CLI runs `somememos login`. A copy keeps its notes and its own id.
+6. Remove `SOMEMEMOS_TOKEN` from the variables.
+
+**Back to single-user mode:** unset the Google variables and set `SOMEMEMOS_TOKEN`. The server then reaches only brains without an account; brains an account owns (including adopted ones) are unreachable until accounts mode is on again. Nothing is deleted.
+
+**Limits.** Each account is limited to 100 second brains, 100,000 notes, 1,000,000 name records and 5 GiB of note text over all its brains, and 600 API requests a minute; the sign-in endpoints allow 30 requests a minute per address. A request over a limit is refused whole and changes nothing. Change them with the `SOMEMEMOS_LIMIT_*` variables. Request rates are counted per server process, so with several processes the effective rate is that many times higher.
+
+**Testing.** `SOMEMEMOS_OIDC_ISSUER` points the server at another issuer, such as the stub in `packages/server/src/oidc-stub.testing.ts` that the tests and the Playwright sync suite use. It is for tests only: never set it on a real server.
 
 ## Backups
 

@@ -23,6 +23,12 @@ export interface PgStoresOptions extends storage.StoresOptions {
    * be migrated. Any write through these stores then fails in Postgres.
    */
   readonly readOnly?: boolean;
+  /**
+   * The server's attribution filter: the change log (`events.changes`) lists
+   * only change records attributed to this authenticated client
+   * (`changes.auth_client`). Everything else is unaffected.
+   */
+  readonly changesBy?: string;
 }
 
 /** The Postgres stores of one brain. */
@@ -103,7 +109,7 @@ export async function createPgStores(options: PgStoresOptions): Promise<PgStores
 
   return {
     brainId,
-    events: new PgEventLog(db, clock),
+    events: new PgEventLog(db, clock, options.changesBy),
     names: new PgNameStore(db),
     meta: new PgMeta(db, 'brain_meta'),
     scores: new PgScoreStore(db),

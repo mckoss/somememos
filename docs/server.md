@@ -8,14 +8,14 @@ It is one Node process: the SvelteKit app in `apps/web`, which serves the web ap
 
 It is:
 
-- **A single-user server.** Access is one or more bearer tokens set in the server's environment. Anyone holding a token can read and change every brain on that server. There are no accounts, sign-in pages or per-brain permissions yet.
+- **Single-user or accounts, by configuration.** Without a Google OAuth client configured, the server is single-user: access is one or more bearer tokens set in its environment, and anyone holding one can read and change every brain on it. With `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` set it runs in **accounts mode**: people sign in with Google, every second brain belongs to one account and is reachable only by it, and agents use client tokens their owner approved ([Accounts mode](#accounts-mode)).
 - **The version store.** Every accepted change is a git commit in that brain's repository, with the change's message and the client that sent it. Notes can be listed by version and restored. A rename or move is a commit that changes only `names.json`.
 - **An engine over HTTP.** Search, the activity lists, reading, saving, moving, links and the change log run on the server with the same code as the CLI and the web app, so results are identical everywhere.
 
 It isn't:
 
 - **A git server.** Clients never speak git to it; they send notes with content hashes over its own JSON protocol. A raw copy of a brain's repository is not a readable set of notes (files are named by id, and links inside them are by id); an export is.
-- **Multi-user or hosted.** That, real sign-in, and an MCP endpoint are later milestones (PLAN.md section 10). One deployment exists, for the project itself ([deploy.md](deploy.md)).
+- **A finished hosted service.** Accounts mode is new; account deletion, a data policy and an MCP endpoint are later milestones (PLAN.md section 10). One deployment exists, for the project itself ([deploy.md](deploy.md)).
 
 Without `DATABASE_URL`, the same process still serves the offline web app, and the API answers 503.
 
@@ -51,16 +51,16 @@ Every route is under `/api` and takes and returns JSON. The code is [packages/se
 
 | Header | Direction | Meaning |
 |---|---|---|
-| `Authorization: Bearer <token>` | request | Required on every route but `GET /api/health`. |
+| `Authorization: Bearer <token>` | request | Required on every route but `GET /api/health`: the environment token (single-user mode), or a client token (accounts mode, where a session cookie may be sent instead; see [Accounts mode](#accounts-mode)). |
 | `X-Somememos-Protocol: 2` | request | Required on every `/api/brains…` request. Without it, or with another value, the server answers **426** `protocol-mismatch` (message: update somememos) before it reads the body or the token. |
-| `X-Somememos-Client: <client id>` | request | Optional. The client the server's engine records events, name entries and change records under, and authors git commits with. Letters, digits, `.`, `_`, `:` and `-`. Default `server`. |
+| `X-Somememos-Client: <client id>` | request | Optional. The client the server's engine records events, name entries and change records under, and (single-user mode) authors git commits with. Letters, digits, `.`, `_`, `:` and `-`. Default `server` (accounts mode: the authenticated client's id). In accounts mode it must be a copy id of the authenticated client ([Clients and copies](#clients-and-copies)). |
 | `Content-Type: application/json` | request | Required on every request with a body, and on `DELETE` (see below). |
 | `X-Somememos-Protocol: 2` | response | On every API response. |
 | `X-Somememos-Mutation: <n>` | response | On every response of the sync, names, changes, config and engine routes (everything under `/api/brains/{brain}/` but `blog…`): the brain's mutation number the response reflects (for a pure read, the snapshot it read; for a write, the counter after it). Not on errors. |
 
 ### Common rules
 
-- **Errors** are `{"error": {"code", "message", "path"?}}` with a fitting status: 400 `invalid-request` (a body that is not a JSON object, or has a field the route does not know), 400 `invalid-argument` (a bad value), 400 `invalid-path`, 400 `invalid-json`, 401 `unauthorized`, 403 `excluded` (never naming the path), 403 `cross-origin`, 404 `not-found` / `brain-not-found`, 405 `method-not-allowed` (with an `allow` header), 409 `exists`, `cycle`, `not-empty`, `source-immutable`, `since-ahead`, `config-changed`, `config-conflict`, 413 `too-large`, 415 `unsupported-media-type`, 422 `future-event` / `no-dated-pattern`, 426 `protocol-mismatch`, 429 `too-many-attempts` (with `retry-after`), 503 `no-database` / `server-misconfigured`. A `path` is given only where the engine names one, never for an excluded path.
+- **Errors** are `{"error": {"code", "message", "path"?}}` with a fitting status: 400 `invalid-request` (a body that is not a JSON object, or has a field the route does not know), 400 `invalid-argument` (a bad value), 400 `invalid-path`, 400 `invalid-json`, 401 `unauthorized`, 403 `excluded` (never naming the path), 403 `cross-origin`, 404 `not-found` / `brain-not-found`, 405 `method-not-allowed` (with an `allow` header), 409 `exists`, `cycle`, `not-empty`, `source-immutable`, `since-ahead`, `config-changed`, `config-conflict`, 413 `too-large`, 415 `unsupported-media-type`, 422 `future-event` / `no-dated-pattern`, 426 `protocol-mismatch`, 429 `too-many-attempts` (with `retry-after`), 500 `repository` (the brain's stored history could not be read; the message never names a server path, the log has the detail), 503 `no-database` / `server-misconfigured`. Accounts mode adds the codes in [Errors in accounts mode](#errors-in-accounts-mode). A `path` is given only where the engine names one, never for an excluded path.
 - **Inputs are checked strictly** before anything runs: every body, query string and path parameter has a schema. Only the first problem is reported, naming the field (`op 2, to: …`) but never repeating the refused value. Unknown query parameters are ignored; an empty one counts as not given; numbers are plain decimal integers.
 - **Same origin only.** There are no CORS headers, and a request whose `Origin` names another host gets 403.
 - **Failed tokens are throttled, never the right one:** after 20 failures from one address within 10 minutes (or once 200 have failed in all, for any address that has failed in that window), that address's requests are answered one per second and its failures get 429 with `Retry-After`.
@@ -76,10 +76,11 @@ Every route is under `/api` and takes and returns JSON. The code is [packages/se
 
 ```
 { version: string, protocol: 2, status: 'ok' | 'migrations-pending' | 'database-unreachable' | 'misconfigured',
-  database: { configured: boolean, connected?: boolean, migration?: { current, expected } }, problems?: string[] }
+  database: { configured: boolean, connected?: boolean, migration?: { current, expected } }, problems?: string[],
+  auth?: { mode: 'single' | 'accounts' } }
 ```
 
-200 when the database is reachable and migrated (or there is no database: `database.configured: false`), 503 otherwise.
+200 when the database is reachable and migrated (or there is no database: `database.configured: false`), 503 otherwise. `auth` is there whenever the database answered: `single` (the environment token) or `accounts` (sign-in and client tokens). It names no secret.
 
 ### Brains
 
@@ -91,7 +92,7 @@ Every route is under `/api` and takes and returns JSON. The code is [packages/se
 | `GET /api/brains/{brain}/config` | | `{ revision, config }` (`sync.ConfigView`) |
 | `PUT /api/brains/{brain}/config` | `{ baseRevision, config }` | `{ status: 'saved' \| 'unchanged', revision, config }`; 409 `config-conflict` with `error.config` and `error.revision` when `baseRevision` is stale |
 
-A brain id is 1 to 63 lower-case letters, digits and dashes.
+A brain id is 1 to 63 lower-case letters, digits and dashes. It is the brain's **name**, unique per owner: in accounts mode every route resolves it within the authenticated account, so another account's brain of the same name answers exactly as a brain that does not exist (`404 brain-not-found`), and `POST /api/brains` answers `409 brain-exists` only for the account's own brains. Internally a brain has a key that rows and its repository directory use: a single-user brain's key is its name; a brain created for an account gets a generated key (`b_` and 26 characters), never derivable from a name.
 
 ### Sync (offline copies: the web app, `somememos clone`)
 
@@ -198,7 +199,7 @@ These routes map onto core's engine (`engine.Engine`); results are its types, wi
 | `POST …/links/delete` | `{ link: ref, message? }` | `LinkResult` (`unlinked`) |
 | `GET …/folders` | | `{ folders: FolderView[] }` (`id`, `path`, `notes`, `folders`; empty folders included, excluded ones left out and not counted) |
 | `POST …/folders/delete` | `{ folder: ref, message? }` | `{ id, path }`; 409 `not-empty` |
-| `GET …/log?note=&op=&q=&since=&until=&limit=&all=` | `note`: a ref; `since`/`until`: Unix seconds; `q`: words of the message | `{ changes: ChangeView[] }` (`notes` by id with `paths`, `conflictOf`, newest first) |
+| `GET …/log?note=&op=&q=&since=&until=&limit=&all=&client=` | `note`: a ref; `since`/`until`: Unix seconds; `q`: words of the message; `client` (accounts mode): a client id, only that client's changes | `{ changes: ChangeView[] }` (`notes` by id with `paths`, `conflictOf`, newest first). In accounts mode each change also has `by: { id, name } \| null`: the authenticated client that sent it, by its current name (`name` null if it is not the account's), null for changes made before accounts mode or by the server itself |
 | `GET …/status` | | `EngineStatus`, with `names.revision` = the mutation number |
 | `GET …/titles` | | `{ notes: NoteTitle[] }` (`id`, `path`, `title`, `role`, `date`, `published`) |
 | `GET …/dangling` | | `{ dangling: DanglingView[] }` (`id`, `name`, `count`) |
@@ -239,7 +240,7 @@ BatchConflict = { index, id: string | null, path: string | null, status: 'stale'
 
 | Route | Response |
 |---|---|
-| `GET …/notes/{ref}/history?limit=` (1 to 1000, default 200) | `{ id, path, versions: NoteVersion[], names: NoteNameChange[] }`, newest first. `NoteVersion = { mutation, commit, hash, path, format: 1 \| 2, time, client, message }` (`path` as of that version; `hash` null for the version that deleted the text); `NoteNameChange = { mutation, op, path, time, client }` |
+| `GET …/notes/{ref}/history?limit=&client=` (1 to 1000, default 200) | `{ id, path, versions: NoteVersion[], names: NoteNameChange[] }`, newest first. `NoteVersion = { mutation, commit, hash, path, format: 1 \| 2, time, client, message }` (`path` as of that version; `hash` null for the version that deleted the text; `client` the commit's author); `NoteNameChange = { mutation, op, path, time, client }`. In accounts mode both carry `by: { id, name } \| null` as in the change log, and `client=<client id>` keeps only that client's entries |
 | `GET …/notes/{ref}/versions/{commit}` | `PastVersion = { id, commit, hash, format, stored, text, textAtCommit, path }`: `stored` is the stored form (null for a `format: 1` version, from before the brain's conversion); `text` is visible text at the current names (`X-Somememos-Mutation`); `textAtCommit` as it read at that commit (its `names.json`); `path` at that commit |
 | `GET …/notes/{ref}/versions?hash=` | The latest `PastVersion` with that hash |
 | `POST …/notes/{ref}/restore` `{ commit, baseHash?, message? }` | `SaveResult`: the version's stored form saved as a new version (a `format: 1` version is read back at the current names) |
@@ -256,6 +257,153 @@ BatchConflict = { index, id: string | null, path: string | null, status: 'stale'
 | `GET …/blog/address?path=` | `{ url }`: the post's public address, null unless the blog is on and the path is a post |
 
 A blog needs a slug and a title to be turned on. The slug is 2 to 40 lower-case letters, digits and single hyphens, unique on the server, and not a reserved word such as `blog`, `api` or `admin`.
+
+## Accounts mode
+
+PLAN.md section 8, "Sign-in and client tokens". The code is [packages/server/src/auth-routes.ts](../packages/server/src/auth-routes.ts) (routes), [accounts.ts](../packages/server/src/accounts.ts) (records) and [oidc.ts](../packages/server/src/oidc.ts) (the OpenID Connect client). Setting it up: [deploy.md](deploy.md#accounts-mode-sign-in-with-google).
+
+### The two modes
+
+| | Single-user mode | Accounts mode |
+|---|---|---|
+| On when | `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are both unset | both are set |
+| A request is authorized by | `Authorization: Bearer <SOMEMEMOS_TOKEN>` | a client token (`Authorization: Bearer smm_…`), or the session cookie `somememos_session` |
+| `SOMEMEMOS_TOKEN` | required | not accepted (the start-up log says so) |
+| Brains reached | every brain without an account | the authenticated account's brains only |
+| `GET /api/health` → `auth.mode` | `single` | `accounts` |
+
+A request with an `Authorization` header is judged by it alone: a bad token never falls back to a cookie. Failed credentials (a bad token, an ended session) count towards the per-address throttle of [Common rules](#common-rules), in both modes.
+
+**How the web app learns the mode and whether it is signed in:** `GET /api/auth/me` (below), with the browser's cookies, answers `{ mode, signedIn, … }` in both modes and never answers 401 for a missing credential. `GET /api/health` also gives `auth.mode` without any credential.
+
+### Cookies
+
+| Cookie | Set by | Attributes | Value |
+|---|---|---|---|
+| `somememos_session` | the sign-in callback | `Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=34560000` | 32 random bytes, base64url (43 characters); stored only as its SHA-256 |
+| `somememos_signin` | `GET /auth/google` | `Path=/auth/google; HttpOnly; SameSite=Lax; Secure; Max-Age=600` | the sign-in's `state` |
+
+`Secure` is left out only when the request is to plain-http `localhost`, `127.0.0.1` or `[::1]` (tests). A session ends after **30 days without use** (any authorized request uses it) and at sign-out; the browser may keep the cookie longer, but the server no longer accepts it. Sign-out clears the cookie (`Max-Age=0`).
+
+**Same origin.** A request authorized by the session cookie whose method is not `GET` or `HEAD` must carry an `Origin` header naming this site, or `Sec-Fetch-Site: same-origin`; otherwise it is refused with 403 `cross-origin`. (Every `/api/brains…` request also needs `X-Somememos-Protocol: 2`, which a cross-site page cannot send without a preflight the server never grants.) Requests with a client token are not checked this way: a bearer header is never sent by a browser on its own.
+
+### Accounts and second brains
+
+- An account is its Google subject id. Its address (verified, required) and display name are updated at each sign-in and never identify it. Nothing else from Google is kept, and no Google token is stored.
+- `SOMEMEMOS_ALLOWED_EMAILS`, when set, lets only those addresses sign in (compared case-insensitively); anyone else gets a plain page saying the server is private.
+- The first sign-in of an account creates its first second brain, named `main`, with the default folder layout.
+- Brains that a single-user server left (with no account) are unreachable in accounts mode, except that the account whose verified address equals `SOMEMEMOS_OWNER_EMAIL` adopts them at each of its sign-ins (keeping their keys, repositories and history). A left brain whose name that account already uses stays where it is.
+- The public blog is unchanged: blog slugs are unique on the whole server (they are public addresses), and the slug check (`GET …/blog/slug`) says only whether a slug is taken, never by which brain or account.
+
+### Clients and copies
+
+- Every browser that signs in is a client of kind `browser`, named from its user agent ("Firefox on Mac"). Every token is a client of kind `token`, named by the owner. Client ids are `c_` and 26 lower-case base-32 characters.
+- **Client tokens** are `smm_` and 43 base64url characters (256 random bits), shown once, stored only as their SHA-256, and accepted only in the `Authorization` header. Each expires 30, 90 (default) or 365 days after it was handed out or last renewed. A token reaches every second brain of its account.
+- **Everything a request writes is attributed to its authenticated client**: every event, name entry, change record and note version the server numbers records it, git commits are authored by its client id, and the client's last change (time and brain) is kept. A request can never produce a record attributed to another client.
+- **Copy ids.** An offline copy (the web app, `somememos clone`) and the remote CLI keep their own client id: the `client` of their records and sync requests, and `X-Somememos-Client`. It drives their local sequence and conflict names, so it stays as they chose it. The server binds each copy id to one client of the account: the first client that uses it claims it, and any other client naming it gets 403 `client-mismatch`. A copy id whose client was revoked, expired or signed out passes to the next client that uses it (a re-approved CLI or a browser signed in again keeps its copy); records already stored keep their attribution. A request may not name another client's id (`c_…`) or `server`. A request without `X-Somememos-Client`, or a sync request without `client`, uses the authenticated client's id.
+- **In a sync request**, the request's `client` and the header are bound first; the `client` of each event and change record is bound only for records the brain does not hold yet (a record it holds under the same client is a duplicate, whoever sends it again, as when an export is imported on another device). An event or change record whose id the brain holds **under another client** refuses the whole request: 409 `id-taken`. A `name` op whose entry id the brain holds under another client is `rejected`, `invalid`, never `duplicate`. Core's model server follows the same rules with `bindClients: true`.
+
+### Limits
+
+Per account, over all its brains, each configurable ([deploy.md](deploy.md#variables)): second brains (default 100), notes with text (100,000), accepted name records (1,000,000), bytes of note text (5 GiB) and API requests per minute (600). A request that would take the account over a limit it grows is refused whole with 403 `limit-exceeded` and changes nothing; changes that do not grow a quantity still work at the limit. Over the request rate: 429 `rate-limited` with `Retry-After`. The sign-in endpoints that need no credential (`/auth/google`, its callback, `/auth/device`, `POST /api/auth/device`; and, counted apart, `POST /api/auth/device/token`) are limited per address (default 30 a minute each): 429 `too-many-requests` with `Retry-After`. Codes typed on the approval page that name nothing are limited to 10 per 10 minutes per account and per address (then a 429 page). Rates are counted per server process. Single-user mode has none of these limits.
+
+### Sign-in pages
+
+Browser navigations, answered with redirects or plain HTML pages (no script, `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`, never cached). In single-user mode every `/auth/…` address is a 404 page.
+
+| Route | Does |
+|---|---|
+| `GET /auth/google?return=<path>` | Starts a sign-in: 302 to Google's authorization address (scope `openid email profile`, PKCE `S256`, `state`, `nonce`, `prompt=select_account`) and sets `somememos_signin`. `return` is a path on this site (starting with one `/`); anything else becomes `/`. 503 page when Google cannot be reached |
+| `GET /auth/google/callback?code=&state=` | Google's redirect back. The `state` must equal the sign-in cookie and name a sign-in started here less than 10 minutes ago and not used yet; the code is exchanged with the PKCE verifier, and the ID token's issuer, audience, expiry, nonce and signature are checked. Then: 303 to the `return` path with `somememos_session` set. Otherwise a page: 400 (cancelled, a used, forged or expired sign-in, a refused ID token), 403 ("Email address not verified", or "This server is private" for an address not on the allowed list) |
+| `POST /auth/sign-out` | A form for pages without script: ends the session (from this site only) and 303 to `/` |
+| `GET /auth/device?code=XXXX-XXXX` | The device approval page. Signed out: 303 to `/auth/google?return=…` and back. Without `code`: a form to type it. With a code that names no waiting request: 404 page (and counts as a guess). Otherwise the request: its code, the name the machine gave itself (marked unverified), the address it asked from and when, and a form to name the client (default: the machine's name), pick the expiry (30, 90, 365 days; 90 checked) and approve or refuse |
+| `POST /auth/device` | The owner's decision, `application/x-www-form-urlencoded`: `code`, `decision` (`approve` \| `refuse`), `name`, `days`. Signed in, from this site only (403 page otherwise). 200 page "Approved" or "Refused"; 404 page when the code no longer waits |
+
+The redirect address registered with Google is `https://<site>/auth/google/callback`; the server builds it from the request's origin, so set `ORIGIN` behind a proxy ([deploy.md](deploy.md)).
+
+### JSON routes
+
+Under `/api`, JSON as every route; **no `X-Somememos-Protocol` header needed.** In single-user mode only `GET /api/auth/me` exists; the others answer 404 `single-user`.
+
+| Route | Credential | Request | Response |
+|---|---|---|---|
+| `GET /api/auth/me` | any, or none | | `Me` (below), always 200 |
+| `POST /api/auth/sign-out` | session cookie (same origin) | | `{ signedOut: boolean }`; clears the cookie. 200 even when there was no session |
+| `POST /api/auth/device` | none | `{ machine?: string }` (at most 100 characters: what the CLI says it is) | `DeviceStart` (below) |
+| `POST /api/auth/device/token` | none | `{ deviceCode: string }` | 200 `{ token, client: ClientInfo, account: Account }` once approved; otherwise 400 with `error.code` as below |
+| `GET /api/clients` | session cookie | | `{ clients: ClientView[] }`, newest first |
+| `POST /api/clients` | session cookie (same origin) | `{ name: string, expiresInDays?: 30 \| 90 \| 365 }` | 201 `{ token, client: ClientInfo }`: a token to copy, shown once |
+| `POST /api/clients/{id}/rename` | session cookie (same origin) | `{ name: string }` | `ClientView` |
+| `POST /api/clients/{id}/renew` | session cookie (same origin) | `{ expiresInDays?: 30 \| 90 \| 365 }` (default 90) | `ClientView`: its token now expires that many days from now |
+| `POST /api/clients/{id}/revoke` | session cookie (same origin) | (no body needed) | `ClientView` with `status: 'revoked'`; its token or sessions stop working at once |
+
+```
+Me = { mode: 'single' | 'accounts', signedIn: boolean,
+       via?: 'session' | 'token',                      // accounts mode, signed in
+       account?: Account, client?: ClientInfo }
+       // single-user mode with the environment token: { mode: 'single', signedIn: true }
+Account    = { id: string, email: string, name: string | null }
+ClientInfo = { id: string, name: string, kind: 'browser' | 'token',
+               expiresAt: number | null }              // Unix seconds; null for browsers
+ClientView = ClientInfo & {
+  current: boolean,                                    // the client making this request
+  status: 'active' | 'expired' | 'signed-out' | 'revoked',
+  createdAt: number, approvedAt: number,
+  lastUsedAt: number | null, lastUsedFrom: string | null,   // when and from which address
+  lastChange: { at: number, brain: string | null } | null,  // its last change: when, and the brain's name
+  renewedAt: number | null, revokedAt: number | null }
+DeviceStart = { deviceCode: string,                    // secret: only the CLI ever holds it
+                userCode: string,                      // 'XXXX-XXXX', letters from BCDFGHJKLMNPQRSTVWXZ
+                verificationUri: string,               // https://<site>/auth/device
+                verificationUriComplete: string,       // …/auth/device?code=XXXX-XXXX
+                expiresIn: 600, interval: 5 }          // seconds
+```
+
+Only a signed-in browser (the session cookie) manages clients and makes tokens: a request with a client token gets 403 `session-required`, so **no client can renew or otherwise manage itself**. A session cannot renew its own browser client either (403 `self-renewal`); a browser has no expiry to renew (409 `not-renewable`), and a revoked client cannot be renewed (409 `revoked`; approve a new one). A client id of another account, or one that does not exist, is 404 `client-not-found`.
+
+### The device flow, for `somememos login`
+
+In the spirit of RFC 8628 (device authorization grant), with the codes in camelCase JSON:
+
+1. `POST /api/auth/device` with `{ "machine": "<host name>" }`. Keep `deviceCode` secret (memory only); show the owner `userCode` and `verificationUri` (or `verificationUriComplete`, which fills the code in).
+2. Every `interval` seconds, `POST /api/auth/device/token` with `{ "deviceCode": … }`:
+   - 400 `authorization-pending`: keep waiting.
+   - 400 `slow-down` (`error.interval`: the new interval, 5 seconds longer): you polled too soon; wait that long from now on.
+   - 400 `access-denied`: the owner refused. Stop.
+   - 400 `expired-token`: the 10 minutes ran out. Start again at step 1.
+   - 400 `invalid-grant`: the code is unknown or its token was already handed out. Stop.
+   - 200 `{ token, client, account }`: done. The token is never shown again; store it (the CLI's credential file) and send it as `Authorization: Bearer <token>`. `client.expiresAt` says when it stops working; warn in its last 14 days, and when it has expired, run the flow again (the owner can also renew it on the Clients page).
+3. Meanwhile the owner, signed in, opens the address, checks that the code and machine match, names the client, picks the expiry and approves.
+
+A device code is good for 10 minutes and one token. Polls are limited per address (30 a minute by default; a poll every 5 seconds fits).
+
+### Errors in accounts mode
+
+| Status | Code | When |
+|---|---|---|
+| 400 | `authorization-pending`, `slow-down`, `access-denied`, `expired-token`, `invalid-grant` | device token polls (above) |
+| 401 | `unauthorized` | no valid client token or session ("sign in, or send a valid client token") |
+| 403 | `client-mismatch` | the request names a copy id or client id of another client of the account |
+| 403 | `cross-origin` | a cookie-authorized request that changes state, from another site or without `Origin` |
+| 403 | `session-required` | the clients API with a client token |
+| 403 | `self-renewal` | renewing the client making the request |
+| 403 | `limit-exceeded` | over a limit per account; nothing was changed |
+| 404 | `client-not-found` | a client id that is not the account's |
+| 404 | `single-user` | an accounts route on a single-user server |
+| 409 | `id-taken` | a sync event or change record whose id another client's record has |
+| 409 | `not-renewable`, `revoked` | renewing a browser, or a revoked client |
+| 429 | `rate-limited` | over the account's requests per minute (`Retry-After`) |
+| 429 | `too-many-requests` | over the per-address limit of the sign-in endpoints (`Retry-After`) |
+
+### Environment
+
+| Variable | Meaning |
+|---|---|
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | The Google OAuth client. Both set: accounts mode; neither: single-user mode; one alone: misconfigured (503). |
+| `SOMEMEMOS_ALLOWED_EMAILS` | Optional, comma-separated addresses: only they can sign in. |
+| `SOMEMEMOS_OWNER_EMAIL` | Optional, one address: the account with this verified address adopts the brains a single-user server left. |
+| `SOMEMEMOS_LIMIT_BRAINS`, `SOMEMEMOS_LIMIT_NOTES`, `SOMEMEMOS_LIMIT_NAME_RECORDS`, `SOMEMEMOS_LIMIT_BYTES`, `SOMEMEMOS_LIMIT_REQUESTS`, `SOMEMEMOS_LIMIT_AUTH_REQUESTS` | The limits above (positive integers): 100, 100000, 1000000, 5368709120, 600 (per minute per account), 30 (per minute per address). |
+| `SOMEMEMOS_OIDC_ISSUER` | **Test only.** An OpenID Connect issuer in place of Google's (`https://accounts.google.com`), such as the stub in [packages/server/src/oidc-stub.testing.ts](../packages/server/src/oidc-stub.testing.ts); `http` is allowed only for `localhost`. The start-up log warns while it is set. Never set it in production. |
 
 ## Blogs
 
@@ -298,7 +446,7 @@ An address depends only on the post's current path, so editing a post never move
 ## Known limitations
 
 - **A new deployment.** It has not held a real brain for long; expect small fixes (QUESTIONS.md).
-- **Single user.** One shared token set; no accounts, no per-brain access.
+- **Single-user mode** has one shared token set and no per-brain access. Accounts mode has no account deletion or export of an account's clients yet, and its rate limits are counted per process.
 - **`DELETE` needs a JSON content type** to get past the web server's cross-site check.
 - **A folder accepted again after being excluded** does not resend its name entries; copies that synced meanwhile get them by syncing from 0.
 - **A config sent with sync ops** is applied, but the response does not carry the new config revision.

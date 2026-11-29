@@ -454,6 +454,112 @@ CREATE INDEX postings_section ON postings (brain_id, section);
 -- scores and burst_last keep their shape: item is now a note id.
 `;
 
+// Accounts, sessions and clients (PLAN.md section 8, "Sign-in and client
+// tokens"; packages/server/src/accounts.ts). Used only when the server runs
+// in accounts mode; a single-user server leaves these tables empty.
+//
+// - Brains gain a name, unique per owner. `brain_id` stays the internal key
+//   every row and the repository directory use. Brains that exist when this
+//   runs keep their key, which is also their name, and their owner
+//   ('owner', the single-user server's one owner: "no account"). A brain
+//   created in accounts mode gets a server-generated key (`b_…`, which no
+//   name can be) and its account as owner, so two accounts can each have a
+//   brain of the same name and no directory is derivable from a name.
+// - Secrets (session ids, client tokens, device codes, sign-in states) are
+//   stored only as SHA-256 digests.
+// - Every event, name entry, change record and note version the server
+//   numbers records the authenticated client that sent it (`auth_client`;
+//   NULL in single-user mode and for everything stored before).
+// - `client_copies` binds an offline copy's own id (the `client` its
+//   records name, used for its local sequence and conflict names) to the
+//   one client that first used it in the account.
+const ACCOUNTS = `
+CREATE TABLE accounts (
+  account_id   text COLLATE "C" PRIMARY KEY,      -- a_<26 base32>
+  google_sub   text COLLATE "C" NOT NULL UNIQUE,  -- the OpenID Connect subject: the account's identity
+  email        text NOT NULL,                     -- verified; as the issuer gave it at the last sign-in
+  display_name text,
+  created_at   bigint NOT NULL,                   -- Unix seconds
+  signed_in_at bigint NOT NULL
+);
+
+CREATE TABLE clients (
+  client_id      text COLLATE "C" PRIMARY KEY,    -- c_<26 base32>
+  account_id     text COLLATE "C" NOT NULL REFERENCES accounts ON DELETE CASCADE,
+  name           text NOT NULL,
+  kind           text NOT NULL CHECK (kind IN ('browser', 'token')),
+  token_hash     bytea UNIQUE,                    -- SHA-256 of a token client's token; NULL before it is handed out
+  created_at     bigint NOT NULL,
+  approved_at    bigint NOT NULL,
+  expires_at     bigint,                          -- token clients; NULL for browsers (their sessions end instead)
+  last_used_at   bigint,
+  last_used_from text,
+  last_change_at bigint,
+  last_change_brain text COLLATE "C",             -- brain key of the client's last change
+  renamed_at     bigint,
+  renewed_at     bigint,
+  revoked_at     bigint
+);
+CREATE INDEX clients_account ON clients (account_id, created_at);
+
+CREATE TABLE sessions (
+  session_hash bytea PRIMARY KEY,                 -- SHA-256 of the cookie's value
+  account_id   text COLLATE "C" NOT NULL REFERENCES accounts ON DELETE CASCADE,
+  client_id    text COLLATE "C" NOT NULL REFERENCES clients ON DELETE CASCADE,
+  created_at   bigint NOT NULL,
+  last_used_at bigint NOT NULL
+);
+CREATE INDEX sessions_client ON sessions (client_id);
+
+-- A sign-in in progress (state, nonce, PKCE verifier): single use, short-lived.
+CREATE TABLE sign_ins (
+  state_hash bytea PRIMARY KEY,
+  nonce      text NOT NULL,
+  verifier   text NOT NULL,
+  return_to  text NOT NULL,
+  created_at bigint NOT NULL
+);
+
+-- Device approval for \`somememos login\`.
+CREATE TABLE device_codes (
+  device_hash    bytea PRIMARY KEY,               -- SHA-256 of the device code the CLI polls with
+  user_code      text COLLATE "C" NOT NULL UNIQUE, -- the short code the owner types
+  machine        text NOT NULL,                   -- what the CLI says it is (unverified)
+  requested_from text NOT NULL,                   -- the address the request came from
+  created_at     bigint NOT NULL,
+  expires_at     bigint NOT NULL,
+  interval_s     integer NOT NULL,
+  last_poll_at   bigint,
+  status         text NOT NULL CHECK (status IN ('pending', 'approved', 'refused', 'delivered')),
+  account_id     text COLLATE "C" REFERENCES accounts ON DELETE CASCADE, -- set when approved
+  client_name    text,                            -- set when approved
+  expires_days   integer,                         -- set when approved
+  client_id      text COLLATE "C" REFERENCES clients ON DELETE CASCADE  -- set when the token is handed out
+);
+
+CREATE TABLE client_copies (
+  owner_id   text COLLATE "C" NOT NULL,
+  copy_id    text COLLATE "C" NOT NULL,
+  client_id  text COLLATE "C" NOT NULL REFERENCES clients ON DELETE CASCADE,
+  claimed_at bigint NOT NULL,
+  PRIMARY KEY (owner_id, copy_id)
+);
+
+ALTER TABLE server_brains ADD COLUMN name text COLLATE "C";
+UPDATE server_brains SET name = brain_id;
+ALTER TABLE server_brains ALTER COLUMN name SET NOT NULL;
+CREATE UNIQUE INDEX server_brains_owner_name ON server_brains (owner_id, name);
+-- What the brain holds, measured after each write in accounts mode (NULL: not yet).
+ALTER TABLE server_brains ADD COLUMN usage_notes bigint;
+ALTER TABLE server_brains ADD COLUMN usage_names bigint;
+ALTER TABLE server_brains ADD COLUMN usage_bytes bigint;
+
+ALTER TABLE events ADD COLUMN auth_client text COLLATE "C";
+ALTER TABLE changes ADD COLUMN auth_client text COLLATE "C";
+ALTER TABLE note_versions ADD COLUMN auth_client text COLLATE "C";
+CREATE INDEX changes_auth_client ON changes (brain_id, auth_client) WHERE auth_client IS NOT NULL;
+`;
+
 /** Every migration, in order. Append only. */
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: 'initial', sql: INITIAL },
@@ -462,6 +568,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 4, name: 'blog', sql: BLOG },
   { version: 5, name: 'config-revision', sql: CONFIG_REVISION },
   { version: 6, name: 'identity', sql: IDENTITY },
+  { version: 7, name: 'accounts', sql: ACCOUNTS },
 ];
 
 /** The derived tables of a brain, in an order safe to delete from. */
