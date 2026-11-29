@@ -352,17 +352,26 @@ class Run {
   }
 }
 
-/**
- * Runs a validated sync request against a held brain and builds the
- * response page (see the top of this file).
- */
 export interface SyncOptions {
   /** Accounts mode: refuse record ids another client used (see the top of this file). */
   readonly bindClients?: boolean;
   /** The client of the request's name ops when it names none (default `unknown-client`). */
   readonly defaultClient?: string;
+  /**
+   * Accounts mode: binds the client ids the request writes under to the
+   * authenticated client (`Accounts.bindCopies`; throws 403 otherwise):
+   * the request's own client and those of the events and change records the
+   * brain does not hold yet. A record it already holds under the same client
+   * is a duplicate and writes nothing (an export imported on another device
+   * pushes such records back).
+   */
+  readonly bind?: (clientIds: readonly string[]) => Promise<void>;
 }
 
+/**
+ * Runs a validated sync request against a held brain and builds the
+ * response page (see the top of this file).
+ */
 export async function runSync(
   ctx: BrainContext,
   request: sync.SyncRequest,
@@ -383,7 +392,14 @@ export async function runSync(
   const classifier = markdown.createRoleClassifier(ctx.config.roles);
   const client = request.client ?? options.defaultClient ?? 'unknown-client';
   const bindClients = options.bindClients ?? false;
-  if (bindClients) await refuseTakenIds(ctx, request);
+  if (bindClients) {
+    const held = await refuseTakenIds(ctx, request);
+    await options.bind?.([
+      client,
+      ...request.events.filter((e) => !held.has(`events:${e.id}`)).map((e) => e.client),
+      ...request.changes.filter((c) => !held.has(`changes:${c.id}`)).map((c) => c.client),
+    ]);
+  }
 
   // --- The ops, in seq order.
   const server = await ctx.names();
@@ -467,8 +483,10 @@ export async function runSync(
 /**
  * Refuses (409 `id-taken`) a request with an event or change record whose id
  * the brain already holds under another client: never a duplicate of it.
+ * Returns the records the brain holds (`events:<id>`, `changes:<id>`).
  */
-async function refuseTakenIds(ctx: BrainContext, request: sync.SyncRequest): Promise<void> {
+async function refuseTakenIds(ctx: BrainContext, request: sync.SyncRequest): Promise<Set<string>> {
+  const all = new Set<string>();
   for (const [table, records] of [
     ['events', request.events],
     ['changes', request.changes],
@@ -482,6 +500,7 @@ async function refuseTakenIds(ctx: BrainContext, request: sync.SyncRequest): Pro
         )
       ).map((r) => [r.id, r.client]),
     );
+    for (const id of held.keys()) all.add(`${table}:${id}`);
     const i = records.findIndex((r) => held.has(r.id) && held.get(r.id) !== r.client);
     if (i >= 0) {
       throw new HttpError(
@@ -491,6 +510,7 @@ async function refuseTakenIds(ctx: BrainContext, request: sync.SyncRequest): Pro
       );
     }
   }
+  return all;
 }
 
 export interface Page {

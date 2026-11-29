@@ -66,6 +66,16 @@ describePg('a client writing as another client', () => {
       const r = await sync(two, { since: 0, client: other });
       expect(r.status, other).toBe(403);
     }
+    // A record the brain already holds under its own client is a duplicate, whoever sends it
+    // again (an export imported on another device): accepted, and still box-one's.
+    const again = await sync(two, {
+      since: 0,
+      client: 'copy-b',
+      events: [{ id: 'ev-1', kind: 'read', item: id, time: t, client: 'copy-a' }],
+    });
+    expect(again.status).toBe(200);
+    const ev1 = await s.pool.query("SELECT auth_client FROM events WHERE id = 'ev-1'");
+    expect(ev1.rows).toEqual([{ auth_client: oneId }]);
     // Its own copy id works; so does its own client id.
     expect((await sync(two, { since: 0, client: 'copy-b' })).status).toBe(200);
 

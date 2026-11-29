@@ -418,13 +418,13 @@ export function createApp(options: AppOptions): App {
         await readJson(request, sync.SYNC_LIMITS.maxRequestBytes),
         clock(),
       );
-      // Every client the request's records name must be the authenticated one's.
+      // Every client the request writes under must be the authenticated one's:
+      // the header's and the request's at once, the records' in the brain's
+      // transaction (only those it does not hold yet; ./sync.ts).
       bound = true;
       await bind([
         ...(clientId !== undefined ? [clientId] : []),
         ...(parsed.client !== undefined ? [parsed.client] : []),
-        ...parsed.events.map((e) => e.client),
-        ...parsed.changes.map((c) => c.client),
       ]);
       return answer(
         await withBrain(async (ctx) => {
@@ -433,7 +433,7 @@ export function createApp(options: AppOptions): App {
             ctx,
             parsed,
             pageSize,
-            authClient ? { bindClients: true, defaultClient: authClient.id } : {},
+            authClient ? { bindClients: true, defaultClient: authClient.id, bind } : {},
           );
         }),
       );
