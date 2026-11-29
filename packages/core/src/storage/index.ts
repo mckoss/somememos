@@ -130,6 +130,7 @@ export {
   type MemoryTextStore,
   type NoteTextStore,
   type RespellJournal,
+  type RespellPlanEntry,
   type RespellReport,
   type TextEntry,
   type TextWriteOptions,

@@ -31,6 +31,7 @@ import {
   type FileEntry,
   type FileStore,
   type RespellJournal,
+  type RespellPlanEntry,
   type RespellReport,
   type TextEntry,
   type WorkingFolder,
@@ -216,8 +217,7 @@ export function createWorkingFolder(options: WorkingFolderOptions): WorkingFolde
 
     async respell(to) {
       const from = await revision();
-      const report = await respellBetween(from, to, null);
-      return report;
+      return respellBetween(from, to, null, null);
     },
 
     async resume() {
@@ -230,18 +230,24 @@ export function createWorkingFolder(options: WorkingFolderOptions): WorkingFolde
         await meta.delete(META_RESPELL_JOURNAL);
         return null;
       }
-      return respellBetween(journal.from, journal.to, new Set(journal.remaining));
+      return journal.plan
+        ? respellBetween(journal.from, journal.to, { ...journal.plan }, null)
+        : respellBetween(journal.from, journal.to, null, new Set(journal.remaining));
     },
   };
 
   /**
-   * Brings the files rendered at `from` to `to`. With `only`, just those
-   * notes (resuming a journal: a file already respelled reads back at `to`
-   * to its cached hash, and is left alone).
+   * Brings the files rendered at `from` to `to`, following `planned` (a
+   * journal's plan, when resuming) or a new plan. Every step can be
+   * repeated: where a file is, and whether its text was rewritten, is told
+   * from the plan and the files themselves (see `RespellPlanEntry`), so an
+   * interruption at any point, a swap of two names or a rotation included,
+   * resumes to the same result.
    */
   async function respellBetween(
     from: number,
     to: number,
+    planned: Record<NoteId, RespellPlanEntry> | null,
     only: Set<NoteId> | null,
   ): Promise<RespellReport> {
     const report = {
@@ -252,96 +258,139 @@ export function createWorkingFolder(options: WorkingFolderOptions): WorkingFolde
       kept: [] as { id: NoteId; path: string }[],
       blocked: [] as { id: NoteId; from: string; to: string }[],
     };
-    if (from === to && only === null) return report;
+    if (from === to && planned === null && only === null) return report;
     const before = await tableAt(from);
     const after = await tableAt(to);
-    // A merge since `from`: a link to the merged id reads back as its
-    // survivor now, so an untouched file's stored form (what it reads back
-    // to) may have changed with it.
-    const merged = after.aliases().some((a) => !before.isAlias(a.id));
-    const ids = new Set<NoteId>();
-    for (const e of before.notes()) ids.add(e.id);
-    for (const e of after.notes()) ids.add(e.id);
-    const todo = [...ids].filter((id) => only === null || only.has(id)).sort();
-    const journal: RespellJournal = { from, to, remaining: todo };
-    await meta.set(META_RESPELL_JOURNAL, JSON.stringify(journal));
     const hashes = await readHashes();
+    const merged = after.aliases().some((a) => !before.isAlias(a.id));
 
-    interface Step {
-      id: NoteId;
-      path: string;
-      newPath: string;
-      text: string;
-      mtime: number;
-      unmodified: boolean;
-      atNew: boolean;
-    }
-    const steps: Step[] = [];
-    for (const id of todo) {
-      const oldPath = notePath(before, id);
-      const newPath = notePath(after, id);
-      // When resuming, the file may already be at its new path.
-      let path = oldPath;
-      let atNew = false;
-      if (only !== null && newPath !== null && (await files.stat(newPath))) {
-        path = newPath;
-        atNew = oldPath !== newPath;
+    // --- The plan: for every note, where its file was and is to go, and its
+    // text before and after (by hash), written before the first file moves.
+    let plan: Record<NoteId, RespellPlanEntry>;
+    if (planned) {
+      plan = planned;
+    } else {
+      plan = {};
+      const ids = new Set<NoteId>();
+      for (const e of before.notes()) ids.add(e.id);
+      for (const e of after.notes()) ids.add(e.id);
+      for (const id of [...ids].sort()) {
+        if (only !== null && !only.has(id)) continue;
+        const oldPath = notePath(before, id);
+        if (oldPath === null) continue;
+        const stat = await files.stat(oldPath);
+        if (!stat) continue;
+        const text = (await files.read(oldPath)) as string;
+        const newPath = notePath(after, id);
+        const cached = hashes[id];
+        const unmodified = cached !== undefined && cached.fp === contentFingerprint(stat);
+        const r =
+          newPath === null ? { text, changed: false } : respellText(text, before, after, id);
+        plan[id] = {
+          from: oldPath,
+          to: newPath,
+          temp: `${oldPath}.respell-${id}`,
+          was: await contentHash(text),
+          now: await contentHash(r.text),
+          unmodified,
+        };
       }
-      if (path === null) continue;
-      const stat = await files.stat(path);
-      if (!stat) continue;
-      const text = (await files.read(path)) as string;
-      const cached = hashes[id];
-      const unmodified = cached !== undefined && cached.fp === contentFingerprint(stat);
-      if (newPath === null) {
-        if (unmodified) {
-          await files.remove(path);
-          delete hashes[id];
-        } else {
-          report.kept.push({ id, path });
-        }
-        continue;
-      }
-      steps.push({ id, path, newPath, text, mtime: stat.mtime, unmodified, atNew });
     }
+    await meta.set(
+      META_RESPELL_JOURNAL,
+      JSON.stringify({ from, to, remaining: Object.keys(plan), plan } satisfies RespellJournal),
+    );
+    const saveDests = () =>
+      meta.set(
+        META_RESPELL_JOURNAL,
+        JSON.stringify({ from, to, remaining: Object.keys(plan), plan } satisfies RespellJournal),
+      );
+
+    // --- Where each file is now: its temporary name wins (unique to the
+    // note), then the destination already chosen, else where it was.
+    const where = async (p: RespellPlanEntry): Promise<string | null> => {
+      if (p.to !== null && p.to !== p.from && (await files.stat(p.temp))) return p.temp;
+      if (p.dest === 'new' && p.to !== null) return (await files.stat(p.to)) ? p.to : null;
+      if (p.dest === 'old') return (await files.stat(p.from)) ? p.from : null;
+      return (await files.stat(p.from)) ? p.from : null;
+    };
+
+    const entries = Object.entries(plan).sort(([a], [b]) => (a < b ? -1 : 1));
+    // Deleted or unplaced notes: an untouched file goes, an edited one stays.
+    for (const [id, p] of entries) {
+      if (p.to !== null) continue;
+      const at = await where(p);
+      if (at === null) continue;
+      if (p.unmodified && (await contentHash((await files.read(at)) as string)) === p.was) {
+        await files.remove(at);
+        delete hashes[id];
+      } else {
+        report.kept.push({ id, path: at });
+      }
+    }
+    const placed = entries.filter(([, p]) => p.to !== null) as [
+      NoteId,
+      RespellPlanEntry & { to: string },
+    ][];
+
     // Moves go through a temporary name first, so that two files trading
     // names (or a chain of renames) never block each other.
-    const moving = steps.filter((st) => st.path !== st.newPath);
-    const temp = (st: Step) => `${st.path}.respell-${st.id}`;
-    for (const st of moving) await files.rename(st.path, temp(st));
-    for (const st of steps) {
-      let finalPath = st.path;
-      if (st.path !== st.newPath) {
-        if (await files.stat(st.newPath)) {
-          report.blocked.push({ id: st.id, from: st.path, to: st.newPath });
-          await files.rename(temp(st), st.path);
-        } else {
-          await files.rename(temp(st), st.newPath);
-          report.moved.push({ id: st.id, from: st.path, to: st.newPath });
-          finalPath = st.newPath;
+    for (const [, p] of placed) {
+      if (p.to === p.from || p.dest !== undefined) continue;
+      if ((await where(p)) === p.from) await files.rename(p.from, p.temp);
+    }
+    // Every moving file is out of the way: a destination still taken is
+    // taken by a file somewhere else (blocked). Decided once, and journaled.
+    let decided = false;
+    for (const [, p] of placed) {
+      if (p.to === p.from || p.dest !== undefined) continue;
+      p.dest = (await files.stat(p.to)) ? 'old' : 'new';
+      decided = true;
+    }
+    if (decided) await saveDests();
+
+    for (const [id, p] of placed) {
+      let at = await where(p);
+      if (at === null) continue;
+      // The text: rewritten unless it already is (or was edited since).
+      let text = (await files.read(at)) as string;
+      const hash = await contentHash(text);
+      let unmodified = p.unmodified;
+      if (hash === p.was && p.now !== p.was) {
+        const r = respellText(text, before, after, id);
+        const stat = (await files.stat(at)) as FileEntry;
+        await files.write(at, r.text, { mtime: stat.mtime });
+        text = r.text;
+        report.rewritten.push(id);
+      } else if (hash === p.now && p.now !== p.was) {
+        report.rewritten.push(id);
+      } else if (hash !== p.was && hash !== p.now) {
+        unmodified = false; // edited during the respell: left as it is
+      }
+      if (p.to !== p.from) {
+        const dest = p.dest === 'old' ? p.from : p.to;
+        // Blocked, and its old name taken meanwhile: it stays at its temporary name.
+        if (at !== dest && p.dest === 'old' && (await files.stat(dest))) {
+          report.blocked.push({ id, from: p.from, to: p.to });
+          delete hashes[id];
+          continue;
         }
+        if (at !== dest) {
+          await files.rename(at, dest);
+          at = dest;
+        }
+        if (p.dest === 'old') report.blocked.push({ id, from: p.from, to: p.to });
+        else report.moved.push({ id, from: p.from, to: p.to });
       }
-      // A file at its new path was already respelled: it reads back the same at `to`.
-      const r = st.atNew
-        ? { text: st.text, changed: false }
-        : respellText(st.text, before, after, st.id);
-      let fp = contentFingerprint((await files.stat(finalPath)) as FileEntry);
-      if (r.changed) {
-        const entry = await files.write(finalPath, r.text, { mtime: st.mtime });
-        fp = contentFingerprint(entry);
-        report.rewritten.push(st.id);
-      }
-      const cached = hashes[st.id];
-      if (st.unmodified && cached) {
-        let hash = cached.hash;
+      const cached = hashes[id];
+      const fp = contentFingerprint((await files.stat(at)) as FileEntry);
+      if (unmodified && cached) {
+        let stored = cached.hash;
         if (merged) {
-          const text = r.changed ? r.text : st.text;
-          hash = await contentHash(
-            readBack(text, after, st.id, { danglingId: placeholderId }).text,
-          );
+          stored = await contentHash(readBack(text, after, id, { danglingId: placeholderId }).text);
         }
-        hashes[st.id] = { fp, hash };
-      } else delete hashes[st.id];
+        hashes[id] = { fp, hash: stored };
+      } else delete hashes[id];
     }
     await writeHashes(hashes);
     await meta.set(META_WORKING_REVISION, String(to));

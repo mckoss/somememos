@@ -271,6 +271,34 @@ export interface RespellJournal {
   readonly to: number;
   /** Notes whose files are still to be rewritten or moved. */
   readonly remaining: readonly NoteId[];
+  /**
+   * What happens to each note's file, written before the first file is
+   * touched (and once more when the destinations are chosen). A journal
+   * without one (an older version) resumes by reading files where they are.
+   */
+  readonly plan?: Readonly<Record<NoteId, RespellPlanEntry>>;
+}
+
+/**
+ * One note's file in a respell. Every step can be told from the files: a
+ * file at `temp` (unique to the note) is between its moves; one whose text
+ * hashes to `was` is not rewritten yet, to `now` rewritten already, to
+ * anything else edited meanwhile (then left as it is).
+ */
+export interface RespellPlanEntry {
+  /** Its path at the old revision. */
+  readonly from: string;
+  /** Its path at the new one; null when the note is no longer placed. */
+  readonly to: string | null;
+  /** Where it waits between the two moves. */
+  readonly temp: string;
+  /** `contentHash` of its text before the respell, and after it. */
+  readonly was: string;
+  readonly now: string;
+  /** True when it was untouched since its stored hash was recorded. */
+  readonly unmodified: boolean;
+  /** Where it goes: its new path, or back to the old one when the new is taken (blocked). Set once every moving file is at its temporary name. */
+  dest?: 'new' | 'old';
 }
 
 /** Files and notes that do not match, reported and never guessed at. */
