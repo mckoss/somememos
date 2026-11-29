@@ -525,6 +525,69 @@ test('the change log and a note’s history name the client, and filter by it', 
   }
 });
 
+test('a change is credited to the client that made it, after its copy id passed on', async ({
+  browser,
+}, info) => {
+  // Client security review, finding 5: the change log named a change by
+  // whoever holds its copy id now, so a revoked agent's edit showed under
+  // the client that took the id over.
+  const hal = person('hal');
+  const { context, page } = await device(browser, info);
+  try {
+    await open(page, '/');
+    await signInViaUi(page, hal);
+    await connectMain(page, 'empty');
+    const copy = `shared-copy-${tag}`;
+    const agent = async (name: string) =>
+      (await (
+        await page.request.post('/api/clients', {
+          headers: { origin: server.url },
+          data: { name, expiresInDays: 30 },
+        })
+      ).json()) as { token: string; client: { id: string } };
+    const put = (token: string, path: string, text: string, message: string) =>
+      fetch(`${server.url}/api/brains/main/notes/${path}`, {
+        method: 'PUT',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+          'x-somememos-client': copy,
+          ...PROTOCOL,
+        },
+        body: JSON.stringify({ text, message }),
+      });
+    const old = await agent('Old agent');
+    expect((await put(old.token, 'memos/Jam.md', '# Jam\n', 'jam from the old agent')).status).toBe(
+      200,
+    );
+    const revoked = await page.request.post(`/api/clients/${old.client.id}/revoke`, {
+      headers: { origin: server.url },
+    });
+    expect(revoked.status()).toBe(200);
+    // The copy id passes to the next client that uses it.
+    const next = await agent('New agent');
+    expect(
+      (await put(next.token, 'memos/Toast.md', '# Toast\n', 'toast from the new agent')).status,
+    ).toBe(200);
+
+    await page.locator('#sync').getByTestId('sync-now').click();
+    await expectSynced(page);
+    await clientGo(page, '/changes');
+    const changes = page.getByTestId('change');
+    await expect(
+      changes.filter({ hasText: 'jam from the old agent' }).getByTestId('change-by'),
+    ).toHaveText('by Old agent');
+    await expect(
+      changes.filter({ hasText: 'toast from the new agent' }).getByTestId('change-by'),
+    ).toHaveText('by New agent');
+    await page.getByTestId('changes-client').selectOption({ label: 'New agent' });
+    await expect(changes).toHaveCount(1);
+    await shot(page, 'changes-copy-passed-on', info);
+  } finally {
+    await context.close();
+  }
+});
+
 test('signed out and offline, the app works as before', async ({ browser }, info) => {
   const { context, page } = await device(browser, info);
   try {

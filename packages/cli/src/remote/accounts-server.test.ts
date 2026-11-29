@@ -161,7 +161,7 @@ describePg(
         name: 'Hermes on the Mac mini',
       });
       expect(byName['ingest the teapot']?.name).not.toBe('Hermes on the Mac mini');
-      for (const pick of ['hermes on the mac mini', approved.client.id, 'hermes-agent']) {
+      for (const pick of ['hermes on the mac mini', approved.client.id, 'copy:hermes-agent']) {
         const only = JSON.parse(
           (await ok(tmp.dir, ['log', '--client', pick, '--json'], a)).stdout,
         ) as { changes: { message: string }[] };

@@ -30,11 +30,9 @@
   /** The history filter: a client's key (`MadeBy.key`), or '' for every client. */
   let historyBy = $state('');
   const attributed = $derived(labels?.accounts === true);
-  const historyClients = $derived(
-    attributed ? clientsOf(labels, new Set(history.map((c) => c.client))) : [],
-  );
+  const historyClients = $derived(attributed ? clientsOf(labels, history) : []);
   const shownHistory = $derived(
-    historyBy === '' ? history : history.filter((c) => madeBy(labels, c.client).key === historyBy),
+    historyBy === '' ? history : history.filter((c) => madeBy(labels, c).key === historyBy),
   );
   let error = $state<string | null>(null);
   let missing = $state(false);
@@ -431,7 +429,7 @@
           {#if history.length}
             <ol class="history" data-testid="history">
               {#each shownHistory as c (c.id)}
-                {@const by = madeBy(labels, c.client)}
+                {@const by = madeBy(labels, c)}
                 <li>
                   <span class="when" title={new Date(c.time * 1000).toLocaleString()}>
                     {relativeTime(c.time)}

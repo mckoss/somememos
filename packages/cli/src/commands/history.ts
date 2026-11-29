@@ -43,7 +43,8 @@ working folder (see 'somememos help setup') or in an offline copy made with
 Options:
   -n, --limit <N>  At most N versions (default 50)
   --client <name or id>  Only versions made by this client: its name on the
-                   Clients page (any case), its client id (c_…), or a copy id
+                   Clients page (any case) or its client id (c_…); copy:<id>
+                   for the copy id a version carries
 
 ${GLOBAL_OPTIONS_HELP}
 
