@@ -9,9 +9,22 @@ export const SECURITY_HEADERS: Readonly<Record<string, string>> = Object.freeze(
   'x-frame-options': 'DENY',
 });
 
+/**
+ * The app's own pages (HTML the server renders, not the blog's, which set
+ * their own) are never stored by the browser or a proxy: a page that showed
+ * a token to copy must not come back from a cache (client security review,
+ * unconfirmed finding b). The offline shell is a static file the service
+ * worker keeps; this does not touch it.
+ */
+export const APP_PAGE_HEADERS: Readonly<Record<string, string>> = Object.freeze({
+  'cache-control': 'no-store',
+});
+
 /** `response` with every `SECURITY_HEADERS` entry it does not already have. */
 export function withSecurityHeaders(response: Response): Response {
-  const missing = Object.entries(SECURITY_HEADERS).filter(([name]) => !response.headers.has(name));
+  const html = (response.headers.get('content-type') ?? '').startsWith('text/html');
+  const wanted = { ...SECURITY_HEADERS, ...(html ? APP_PAGE_HEADERS : {}) };
+  const missing = Object.entries(wanted).filter(([name]) => !response.headers.has(name));
   if (missing.length === 0) return response;
   try {
     for (const [name, value] of missing) response.headers.set(name, value);

@@ -372,6 +372,46 @@ test('the approval page approves and refuses a device', async ({ browser }, info
   }
 });
 
+test('a token to copy is gone from the page once the person leaves it', async ({
+  browser,
+}, info) => {
+  // Client security review, unconfirmed finding b: the token sat in an input
+  // that the back/forward cache could keep, and app pages were cacheable.
+  const ada = person('ada');
+  const { context, page } = await device(browser, info);
+  try {
+    await open(page, '/');
+    await signInViaUi(page, ada);
+    const shell = await page.request.get('/more');
+    expect(shell.headers()['cache-control']).toBe('no-store');
+    await page.goto('/more#access');
+    await page.waitForFunction(() => 'somememos' in globalThis);
+    const access = page.locator('#access');
+    await access.getByTestId('token-name').fill('Back button box');
+    await access.getByTestId('token-create').click();
+    const token = await access.getByTestId('token-value').inputValue();
+    expect(token).toMatch(/^smm_/);
+    // Leave the page (pagehide), then come back with the back button.
+    await page.goto('/api/health');
+    await page.goBack();
+    await page.waitForFunction(() => 'somememos' in globalThis);
+    await expect(page.locator('#access').getByTestId('token-create')).toBeVisible();
+    await expect(page.getByTestId('token-value')).toHaveCount(0);
+    expect(await page.content()).not.toContain(token);
+    // The pagehide handler also empties the field itself, in case a page is kept.
+    await page.goto('/more#access');
+    await page.waitForFunction(() => 'somememos' in globalThis);
+    await access.getByTestId('token-name').fill('Pagehide box');
+    await access.getByTestId('token-create').click();
+    const second = await access.getByTestId('token-value').inputValue();
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide')));
+    await expect(page.getByTestId('token-value')).toHaveCount(0);
+    expect(await page.content()).not.toContain(second);
+  } finally {
+    await context.close();
+  }
+});
+
 test('a token to copy is shown once; Clients renames, renews and revokes', async ({
   browser,
 }, info) => {
