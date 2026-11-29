@@ -78,6 +78,13 @@ describePg('a client writing as another client', () => {
     expect(ev1.rows).toEqual([{ auth_client: oneId }]);
     // Its own copy id works; so does its own client id.
     expect((await sync(two, { since: 0, client: 'copy-b' })).status).toBe(200);
+    // The clients list names the copy ids bound to each client, so a copy can label its records.
+    const listed = (await s.fetch('GET', '/api/clients', { as: { session: ada } })).body
+      .clients as { name: string; copies: string[] }[];
+    expect(Object.fromEntries(listed.map((c) => [c.name, c.copies]))).toMatchObject({
+      'box-one': ['copy-a'],
+      'box-two': ['copy-b'],
+    });
 
     // Once box-one is revoked, its copy may be taken by the client that replaces it.
     const list = (await s.fetch('GET', '/api/clients', { as: { session: ada } })).body.clients;
