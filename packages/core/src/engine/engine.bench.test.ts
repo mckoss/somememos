@@ -4,7 +4,13 @@
 import { describe, it } from 'vitest';
 import { createMemoryTextStore } from '../storage/content.js';
 import { createMemoryStores } from '../storage/memory.js';
-import { benchSizes, benchTable, runEngineBench, type BenchRow } from './bench.testing.js';
+import {
+  benchSizes,
+  benchTable,
+  runAdoptionBench,
+  runEngineBench,
+  type BenchRow,
+} from './bench.testing.js';
 
 // Core is isomorphic and has no Node types; the test runner has a `process`.
 const env =
@@ -25,6 +31,7 @@ describe.skipIf(!env.SOMEMEMOS_BENCH)('engine benchmarks: memory', () => {
           n,
         )),
       );
+      rows.push(await runAdoptionBench(n));
     }
     console.log(`\nengine benchmarks, memory stores\n${benchTable(rows)}\n`);
   });

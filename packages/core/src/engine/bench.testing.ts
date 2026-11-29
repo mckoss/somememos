@@ -16,7 +16,9 @@ import { createRng } from '../testing/prng.js';
 import { idGenerator, seededRandom, ROOT_FOLDER_ID } from '../names/ids.js';
 import { createFolderRecord, createNoteRecord, type NameRecord } from '../names/records.js';
 import { parseBrainConfig, type BrainConfig } from '../storage/config.js';
-import type { NoteTextStore } from '../storage/content.js';
+import { createMemoryFileStore, type NoteTextStore } from '../storage/content.js';
+import { createMemoryStores } from '../storage/memory.js';
+import { createWorkingFolder } from '../storage/working.js';
 import { refreshNames } from '../storage/names.js';
 import type { Awaitable, NameInput, NoteId, Stores } from '../storage/types.js';
 import { createEngine } from './engine.js';
@@ -277,6 +279,44 @@ export async function runEngineBench(
 
   await factory.dispose?.(host);
   return rows;
+}
+
+/**
+ * Adopting new files in a working folder (the CLI's local mode): a brain of
+ * `n` notes as files, then `files` new files written beside them, then one
+ * index pass, which adopts them all. Memory stores and files.
+ */
+export async function runAdoptionBench(n: number, files = 400): Promise<BenchRow> {
+  const clock = T0;
+  const now = () => clock;
+  const stores = createMemoryStores({ now });
+  const fileStore = createMemoryFileStore({ now });
+  const text = createWorkingFolder({ files: fileStore, names: stores.names, meta: stores.meta });
+  const engine = createEngine({
+    stores,
+    text,
+    config: benchConfig(),
+    now,
+    newId: idGenerator(seededRandom(7)),
+  });
+  await engine.index();
+  for (let i = 0; i < n; i++) {
+    await fileStore.write(
+      `memos/area-${i % 16}/old ${i}.md`,
+      `# Old ${i}\n\n[[old ${(i * 7) % n}]]\n`,
+    );
+  }
+  await engine.index();
+  for (let i = 0; i < files; i++) {
+    await fileStore.write(`memos/new/fresh ${i}.md`, `# Fresh ${i}\n\n[[old ${i % n}]]\n`);
+  }
+  const ms = await time(() => engine.index());
+  return {
+    name: `adopt ${files} new files (one pass)`,
+    notes: n,
+    ms: Math.round(ms * 10) / 10,
+    runs: 1,
+  };
 }
 
 /** The benchmark sizes from SOMEMEMOS_BENCH_SIZES, default 1000 and 5000. */

@@ -545,7 +545,7 @@ export function createEngine(options: EngineOptions): Engine {
     const shown = status === 'unlinked' ? linkView(before, linkId) : null;
     const names = await ctx.appendNames(records, path);
     await ctx.pass({ renamed: [linkId], only: true });
-    const change = await ctx.recordChange([target], message);
+    const change = await ctx.recordChange([target], message, null, true);
     return {
       status,
       link: shown ?? linkView(names.table, linkId),
@@ -778,7 +778,7 @@ export function createEngine(options: EngineOptions): Engine {
         }
         return stores.indexTransaction(async () => {
           const index = await ctx.pass({ renamed: [id], only: true });
-          const change = await ctx.recordChange(moved, opts.message);
+          const change = await ctx.recordChange(moved, opts.message, null, true);
           return {
             status: 'moved' as const,
             id,

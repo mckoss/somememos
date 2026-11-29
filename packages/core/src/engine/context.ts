@@ -446,18 +446,27 @@ export class BrainContext {
     const forced = (p: string) => force.some((f) => pathCovers(f, p));
     const adopt = missing.length === 0 ? candidates : candidates.filter(forced);
     const adopted: { id: NoteId; path: string }[] = [];
-    for (const path of adopt) {
-      const { table } = await this.names();
-      if (table.lookup(path) !== undefined) continue;
-      try {
-        const { id, records } = this.createRecords(table, path);
-        await this.appendNames(records, path);
-        adopted.push({ id, path });
-      } catch (error) {
-        if (!(error instanceof EngineError)) throw error;
-        // A file whose name the table cannot hold (taken under case folding,
-        // say) stays unknown.
+    // Every adoption is planned on one copy of the names, then appended at
+    // once: one names refresh and one respell for the whole scan.
+    if (adopt.length > 0) {
+      const plan = (await this.names()).table.clone();
+      const records: NameRecord[] = [];
+      for (const path of adopt) {
+        if (plan.lookup(path) !== undefined) continue;
+        try {
+          const c = this.createRecords(plan, path);
+          const trial = plan.tryApply(c.records, plan.revision + 1);
+          // A file whose name the table cannot hold (taken under case
+          // folding, say) stays unknown.
+          if (!trial.ok) continue;
+          for (const r of c.records) plan.apply(r, plan.revision + 1);
+          records.push(...c.records);
+          adopted.push({ id: c.id, path });
+        } catch (error) {
+          if (!(error instanceof EngineError)) throw error;
+        }
       }
+      await this.appendNames(records);
     }
     const unknown = candidates.filter((p) => !adopted.some((a) => a.path === p));
     // Read back changed files once, creating the dangling targets they name.
@@ -513,11 +522,17 @@ export class BrainContext {
     return { ...summary, unknown: step.unknown, missing: step.missing, adopted: step.adopted };
   }
 
-  /** Appends one change record for `notes` and drops them from the uncommitted list. */
+  /**
+   * Appends one change record for `notes` and drops them from the
+   * uncommitted list, unless `keepUncommitted`: a move or a link changes
+   * names, not text, so an edit still waiting for its own commit stays
+   * waiting (it is not recorded under the move's message).
+   */
   async recordChange(
     notes: readonly NoteId[],
     message: string | null | undefined,
     conflictOf: NoteId | null = null,
+    keepUncommitted = false,
   ): Promise<ChangeRecord> {
     const msg = message?.trim() ? message.trim() : null;
     const input: ChangeInput = {
@@ -530,11 +545,12 @@ export class BrainContext {
       conflictOf,
     };
     await this.stores.events.appendChanges([input]);
-    const covered = new Set(input.notes);
-    await writeUncommitted(
-      this.stores.meta,
-      (await readUncommitted(this.stores.meta)).filter((p) => !covered.has(p)),
-    );
+    const covered = new Set(keepUncommitted ? [] : input.notes);
+    if (covered.size > 0)
+      await writeUncommitted(
+        this.stores.meta,
+        (await readUncommitted(this.stores.meta)).filter((p) => !covered.has(p)),
+      );
     const stored = (await this.stores.events.changes({ since: input.time, limit: 50 })).find(
       (c) => c.id === input.id,
     );
