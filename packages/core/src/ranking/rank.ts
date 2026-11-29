@@ -118,6 +118,9 @@ export function classifyItem(
   return /\.md$/i.test(item) ? 'excluded' : 'dangling';
 }
 
+/** No scores at all: what a guide note ranks with in search. */
+const NO_SCORES: ScoreMap = new Map();
+
 function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -218,7 +221,10 @@ export function rankKeywordHits(
   const candidates = groupHitsByNote(hits, ctx.notes, p);
   const graph = ctx.links ?? NO_LINKS;
   const rows = candidates.map((c) => {
-    const activation = itemActivation(c.item, ctx.scores, p, graph);
+    // A guide note is searchable but its activity is not counted (PLAN.md
+    // section 4, "Guidance for agents"): it ranks as a note with no events.
+    const guide = c.note?.role === 'guide';
+    const activation = itemActivation(c.item, guide ? NO_SCORES : ctx.scores, p, graph);
     const signal = mode === 'all' ? EMPTY : modeSignal(activation, mode, p);
     return { c, activation, signal, lnR: Math.log(c.hit.score) };
   });
@@ -250,7 +256,15 @@ export function rankKeywordHits(
     snippet: null,
     rankKey: terms.relevance + terms.activation,
     components: {
-      ...components(mode, row.c.hit.score, row.c.item, ctx.scores, row.activation, row.signal, p),
+      ...components(
+        mode,
+        row.c.hit.score,
+        row.c.item,
+        row.c.note?.role === 'guide' ? NO_SCORES : ctx.scores,
+        row.activation,
+        row.signal,
+        p,
+      ),
       signalUsed,
       floored: signalUsed !== null && !Number.isFinite(row.signal),
       reranked,

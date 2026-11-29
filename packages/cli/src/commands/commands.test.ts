@@ -140,17 +140,34 @@ describe('init', () => {
     expect(r.code).toBe(EXIT_OK);
     expect(r.stderr).toBe('');
     expect(r.stdout).toContain(`initialized a brain in ${dir}`);
-    expect(r.stdout).toContain('created folders: memos/, diary/, sources/, blog/');
-    for (const f of ['memos', 'diary', 'sources', 'blog'])
+    expect(r.stdout).toContain(
+      'created folders: memos/, diary/, sources/, blog/, preferences/, skills/',
+    );
+    expect(r.stdout).toContain('created: AGENTS.md');
+    for (const f of ['memos', 'diary', 'sources', 'blog', 'preferences', 'skills'])
       expect(existsSync(join(dir, f))).toBe(true);
+    expect(readFileSync(join(dir, 'AGENTS.md'), 'utf8')).toMatch(/^# Instructions for agents\n/);
     const config = JSON.parse(readFileSync(join(dir, '.somememos/config.json'), 'utf8'));
     expect(config.roles).toEqual({
       source: ['sources/'],
       dated: ['diary/{YYYY}/{MM}/{YYYY}-{MM}-{DD}.md'],
       blog: ['blog/{YYYY}/{YYYY}-{MM}-{DD}-*.md', 'blog/'],
       memo: ['memos/'],
+      guide: ['AGENTS.md', 'preferences/', 'skills/'],
     });
     expect(config.clientId).toMatch(/^[0-9a-f-]{36}$/);
+    // AGENTS.md is part of the layout: in the baseline, no event, no change, nothing missing.
+    const fresh = await json<{ events: { edit: number }; changes: number; notes: object }>([
+      'status',
+    ]);
+    expect(fresh).toMatchObject({ events: { edit: 0 }, changes: 0, notes: { guide: 1 } });
+    const check = await json<{ status: { complete: boolean } }>([
+      'init',
+      '--guidance',
+      '--dry-run',
+    ]);
+    expect(check.status.complete).toBe(true);
+    expect((await cli(['tree', '--empty'])).stdout).toContain('  preferences/  guide  0 notes');
     // The baseline was taken, so the first memo written is logged.
     writeNote(dir, 'memos/first.md', '# First\n', NOW - 5);
     const status = await json<{ events: { edit: number } }>(['status']);
@@ -177,6 +194,7 @@ describe('init', () => {
       [
         'clientId',
         'config',
+        'createdFiles',
         'createdFolders',
         'gitignore',
         'hint',
@@ -216,6 +234,39 @@ describe('init', () => {
 
   it('rejects two directories with exit 2', async () => {
     expect((await cli(['init', 'a', 'b'])).code).toBe(EXIT_USAGE);
+    expect((await cli(['init', '--dry-run'])).code).toBe(EXIT_USAGE);
+  });
+
+  it('--guidance adds what an existing brain lacks, only when asked', async () => {
+    await seededBrain();
+    writeNote(dir, 'AGENTS.md', '# House rules\n', NOW - 400);
+    const dry = await cli(['init', '--guidance', '--dry-run']);
+    expect(dry.code, dry.stderr).toBe(EXIT_OK);
+    expect(dry.stdout).toBe(
+      'would add guide patterns: AGENTS.md preferences/ skills/\nwould create: preferences/, skills/\nwould take in what is already there: AGENTS.md\n',
+    );
+    const before = readFileSync(join(dir, '.somememos/config.json'), 'utf8');
+    expect(JSON.parse(before).roles.guide).toBeUndefined();
+    const made = await cli(['init', '--guidance', '-m', 'add guidance for agents']);
+    expect(made.code, made.stderr).toBe(EXIT_OK);
+    expect(made.stdout).toBe(
+      'added guide patterns to .somememos/config.json: AGENTS.md preferences/ skills/\n' +
+        'created: preferences/, skills/\n',
+    );
+    const config = JSON.parse(readFileSync(join(dir, '.somememos/config.json'), 'utf8'));
+    expect(config.roles).toMatchObject({
+      ...ROLES,
+      guide: ['AGENTS.md', 'preferences/', 'skills/'],
+    });
+    expect(existsSync(join(dir, 'preferences'))).toBe(true);
+    expect(existsSync(join(dir, 'skills'))).toBe(true);
+    // The existing AGENTS.md is now guidance; its text is untouched.
+    expect(readFileSync(join(dir, 'AGENTS.md'), 'utf8')).toBe('# House rules\n');
+    const status = await json<{ notes: Record<string, number> }>(['status']);
+    expect(status.notes).toMatchObject({ guide: 1, memo: 2 });
+    expect((await cli(['init', '--guidance'])).stdout).toBe(
+      'nothing missing: the guidance for agents is in place\n',
+    );
   });
 });
 
@@ -454,7 +505,7 @@ describe('status', () => {
         'brokenLinks',
       ].sort(),
     );
-    expect(record.notes).toEqual({ total: 3, memo: 2, dated: 0, source: 1, blog: 0 });
+    expect(record.notes).toEqual({ total: 3, memo: 2, dated: 0, source: 1, blog: 0, guide: 0 });
     expect(record.events).toMatchObject({ read: 0, edit: 0, mention: 0 });
     expect(record.activity).toEqual({ read: 0, edit: 0, mention: 0, total: 0 });
     expect(record.firstIndexedAt).toBe(NOW);

@@ -57,6 +57,7 @@ export {
 } from './resolve.js';
 export {
   DEFAULT_FOLDER_ROLES,
+  DEFAULT_GUIDE_PATTERNS,
   PathPatternError,
   ROLE_PRECEDENCE,
   SCORED_ROLES,
@@ -69,6 +70,7 @@ export {
   matchDatedPath,
   parseCalendarDate,
   patternRoleFolder,
+  recordsReads,
   renderDatedPath,
   type FolderRole,
   type FolderRolesConfig,

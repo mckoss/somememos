@@ -47,15 +47,18 @@ mkdir ~/garden && cd ~/garden
 somememos init
 ```
 
-In an empty folder, `init` creates `memos/`, `diary/`, `sources/` and `blog/`, declares them as the memo, dated, source and blog roles, and takes the first index, so every note you write from then on is recorded:
+In an empty folder, `init` creates `memos/`, `diary/`, `sources/` and `blog/`, and the guidance for agents: `AGENTS.md` (a short starter text to replace with your standing instructions), `preferences/` and `skills/`. It declares them as the memo, dated, source, blog and guide roles, and takes the first index, so every note you write from then on is recorded:
 
 ```
 initialized a brain in ~/garden
   config: ~/garden/.somememos/config.json
-  created folders: memos/, diary/, sources/, blog/
-  roles: source sources/; dated diary/{YYYY}/{MM}/{YYYY}-{MM}-{DD}.md; blog blog/{YYYY}/{YYYY}-{MM}-{DD}-*.md blog/; memo memos/
-  baseline: indexed 0 notes; the first index of a brain logs no events (3.8 ms)
+  created folders: memos/, diary/, sources/, blog/, preferences/, skills/
+  created: AGENTS.md
+  roles: source sources/; dated diary/{YYYY}/{MM}/{YYYY}-{MM}-{DD}.md; blog blog/{YYYY}/{YYYY}-{MM}-{DD}-*.md blog/; guide AGENTS.md preferences/ skills/; memo memos/
+  baseline: indexed 1 note; the first index of a brain logs no events (14.5 ms)
 ```
+
+An existing second brain is never given the guidance places unasked. `somememos init --guidance --dry-run` says what it lacks, and `somememos init --guidance` adds it: the guide patterns in `.somememos/config.json` (the brain is re-indexed under them, logging nothing), the folders `preferences/` and `skills/`, and `AGENTS.md` if there is none (an `AGENTS.md` already at the root becomes guidance, its text untouched). A place that is excluded, or claimed by a source, dated or blog pattern, is left alone and reported. In a brain that declares no roles, `**` is declared as the memo pattern too, so every other note stays a memo.
 
 Then write notes as ordinary `.md` files with any editor, and commit when you have changed something:
 
@@ -304,7 +307,7 @@ Run `somememos help <command>` (or `somememos <command> --help`) for the full he
 | `restore <path> <commit>` | Make an earlier version current again (remote mode or a clone). |
 | `diary` | Print the path of today's dated entry, creating it if needed. |
 | `status` | Counts, uncommitted changes and the config in effect. |
-| `init [dir]` | Make a folder a brain. |
+| `init [dir]` | Make a folder a brain; `--guidance` adds `AGENTS.md`, `preferences/` and `skills/` to an existing one. |
 | `connect <server> <brain> [dir]` | Make a folder a working folder for a brain on a server. |
 | `clone <server> <brain> [dir]` | Make a full offline copy of a brain on a server. |
 | `sync` | Send and receive changes between a clone and its server. |

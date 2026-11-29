@@ -11,9 +11,15 @@ import { isMarkdownPath } from './paths.js';
  * - `blog`: a post the owner may publish (PLAN.md section 8). Scored exactly
  *   like a memo, and, when its pattern has date placeholders, dated from its
  *   path like a `dated` entry (the date is optional: null otherwise).
+ * - `guide`: guidance for agents (PLAN.md section 4, "Guidance for agents"):
+ *   the owner's standing instructions (`AGENTS.md`), preferences and skills.
+ *   Searchable and indexed like any note, but not a scored item: never in
+ *   the activation lists, and no edit or mention events. Its reads are still
+ *   logged (`recordsReads`), so an experiment can revisit this; search ranks
+ *   a guide note by relevance alone.
  * - `excluded`: never indexed, logged or shown.
  */
-export type FolderRole = 'memo' | 'dated' | 'source' | 'blog' | 'excluded';
+export type FolderRole = 'memo' | 'dated' | 'source' | 'blog' | 'guide' | 'excluded';
 
 /** Roles in precedence order: the first role with a matching pattern wins. */
 export const ROLE_PRECEDENCE: readonly FolderRole[] = [
@@ -21,6 +27,7 @@ export const ROLE_PRECEDENCE: readonly FolderRole[] = [
   'source',
   'dated',
   'blog',
+  'guide',
   'memo',
 ];
 
@@ -32,19 +39,41 @@ export function isScoredRole(role: FolderRole | null | undefined): boolean {
   return role === 'memo' || role === 'blog';
 }
 
+/**
+ * True for the roles whose reads are logged: the scored roles, and `guide`
+ * (PLAN.md section 4: guide notes stay out of the activation lists, but
+ * their reads are still logged so an experiment can revisit that).
+ */
+export function recordsReads(role: FolderRole | null | undefined): boolean {
+  return isScoredRole(role) || role === 'guide';
+}
+
 /** A brain's role config: each role maps to a list of path patterns. */
 export type FolderRolesConfig = Partial<Record<FolderRole, readonly string[]>>;
 
 /**
+ * The guide role's default patterns: `AGENTS.md` at the root, and the
+ * `preferences/` and `skills/` folders (PLAN.md section 4, "Guidance for
+ * agents").
+ */
+export const DEFAULT_GUIDE_PATTERNS: readonly string[] = Object.freeze([
+  'AGENTS.md',
+  'preferences/',
+  'skills/',
+]);
+
+/**
  * The layout new brains start with. Blog posts have two patterns, tried in
  * order: a dated post (`blog/2026/2026-11-27-why-memos.md`) gets its date
- * from the path; anything else in `blog/` is a post with no date.
+ * from the path; anything else in `blog/` is a post with no date. Guidance
+ * for agents is `AGENTS.md`, `preferences/` and `skills/`.
  */
 export const DEFAULT_FOLDER_ROLES: FolderRolesConfig = {
   memo: ['memos/'],
   dated: ['diary/{YYYY}/{MM}/{YYYY}-{MM}-{DD}.md'],
   source: ['sources/'],
   blog: ['blog/{YYYY}/{YYYY}-{MM}-{DD}-*.md', 'blog/'],
+  guide: [...DEFAULT_GUIDE_PATTERNS],
 };
 
 export class PathPatternError extends Error {
@@ -225,7 +254,7 @@ export interface RoleClassifier {
 
 /**
  * Builds a classifier from a role config, validating every pattern. `excluded`
- * wins over `source`, then `dated`, then `blog`, then `memo`; within a role,
+ * wins over `source`, then `dated`, then `blog`, then `guide`, then `memo`; within a role,
  * patterns are tried in config order. A dated pattern (in `dated` or `blog`)
  * whose path holds an impossible date does not match, so the path falls
  * through to the next pattern or role. A `blog` pattern may have no date

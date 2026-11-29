@@ -478,6 +478,55 @@ export interface TreeView {
 }
 
 // ---------------------------------------------------------------------------
+// Guidance for agents (PLAN.md section 4; `Engine.guidance`, `Engine.createGuidance`)
+
+/** One of the places guidance lives by default: `AGENTS.md`, `preferences/`, `skills/`. */
+export interface GuidancePlace {
+  /** `AGENTS.md`, `preferences` or `skills`. */
+  readonly path: string;
+  readonly object: 'note' | 'folder';
+  /**
+   * - `present`: there is a note (or a second name) or a folder there;
+   * - `missing`: nothing is there, and `createGuidance` would make it;
+   * - `blocked`: it cannot be guidance: the path is excluded, or a role that
+   *   comes before `guide` (source, dated, blog) claims it.
+   */
+  readonly state: 'present' | 'missing' | 'blocked';
+  /** The object's id when present. */
+  readonly id: ObjectId | null;
+  /** The role a note there has under the config now (for a folder, a note inside it); null for none. */
+  readonly role: FolderRole | null;
+}
+
+export interface GuidanceStatus {
+  /** The guide role's patterns in the config now. */
+  readonly patterns: readonly string[];
+  /** The default guide patterns (`markdown.DEFAULT_GUIDE_PATTERNS`) the config lacks, for places not blocked. */
+  readonly missingPatterns: readonly string[];
+  readonly places: readonly GuidancePlace[];
+  /** True when nothing is missing: no pattern to add and no place to create. */
+  readonly complete: boolean;
+}
+
+export interface GuidanceResult {
+  /** The status after the call. */
+  readonly status: GuidanceStatus;
+  /** The guide patterns added to the config (it was re-indexed under them, logging nothing). */
+  readonly addedPatterns: readonly string[];
+  /**
+   * The memo pattern added with them (`['**']`) when the config declared no
+   * roles at all: declaring one would otherwise leave every other note with
+   * no role. Null when none was added.
+   */
+  readonly addedMemoPattern: string | null;
+  /** The places made, by path (`AGENTS.md`, `preferences`, `skills`). */
+  readonly created: readonly string[];
+  /** The change record for a new `AGENTS.md`; null when no note was made. */
+  readonly change: ChangeRecord | null;
+  readonly namesRevision: number;
+}
+
+// ---------------------------------------------------------------------------
 // Links: a second name for a note (PLAN.md section 4, "Links")
 
 /** A link object: its own id, folder and name, and a target note. */
@@ -919,6 +968,20 @@ export interface Engine {
    * Empty folders are included (a host may hide them). Logs nothing.
    */
   tree(options?: TreeOptions): Promise<TreeView>;
+
+  /**
+   * Which guidance places (`AGENTS.md`, `preferences/`, `skills/`) and
+   * guide patterns this second brain lacks. Changes nothing; an existing
+   * second brain is never given them unasked.
+   */
+  guidance(): Promise<GuidanceStatus>;
+  /**
+   * Adds what `guidance()` reports missing: the guide patterns (re-indexing
+   * under the new roles without logging, as any config change), the folders
+   * `preferences/` and `skills/`, and an `AGENTS.md` with a short starter
+   * text (one change record, with `message`). Blocked places are left alone.
+   */
+  createGuidance(options?: ChangeOptions): Promise<GuidanceResult>;
 
   /** Gives `note` another name: a link at `path` (`a/CLAUDE.md`). */
   createLink(note: NoteRef, path: string, options?: ChangeOptions): Promise<LinkResult>;

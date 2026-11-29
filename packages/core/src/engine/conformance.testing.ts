@@ -1209,6 +1209,127 @@ export function describeEngineConformance(
     );
 
     it(
+      'reports the guidance places, and adds them only when asked: searchable, never active',
+      { timeout },
+      async () => {
+        const b = await brain();
+        await b.engine.index();
+        await b.engine.saveNote('memos/kiln.md', '# Kiln\n\nGlaze firing notes.\n');
+        const before = await b.engine.guidance();
+        expectJsonSafe(before);
+        expect(before).toEqual({
+          patterns: [],
+          missingPatterns: ['AGENTS.md', 'preferences/', 'skills/'],
+          places: [
+            { path: 'AGENTS.md', object: 'note', state: 'missing', id: null, role: null },
+            { path: 'preferences', object: 'folder', state: 'missing', id: null, role: null },
+            { path: 'skills', object: 'folder', state: 'missing', id: null, role: null },
+          ],
+          complete: false,
+        });
+        // Asking changes nothing.
+        expect((await b.engine.tree()).root.entries?.map((e) => e.path)).toEqual(['memos']);
+
+        b.tick();
+        const events = await b.entries();
+        const made = await b.engine.createGuidance({ message: 'add guidance for agents' });
+        expectJsonSafe(made);
+        expect(made).toMatchObject({
+          addedPatterns: ['AGENTS.md', 'preferences/', 'skills/'],
+          addedMemoPattern: null,
+          created: ['AGENTS.md', 'preferences', 'skills'],
+          change: { message: 'add guidance for agents' },
+          status: { complete: true, patterns: ['AGENTS.md', 'preferences/', 'skills/'] },
+        });
+        expect(b.engine.config.roles.guide).toEqual(['AGENTS.md', 'preferences/', 'skills/']);
+        expect(b.engine.config.roles.memo).toEqual(['memos/']);
+        // Making them logged no event: guide notes are not scored items.
+        expect(await b.entries()).toEqual(events);
+        const tree = await b.engine.tree();
+        expect(
+          tree.root.entries?.map((e) => [e.path, e.role, e.kind === 'folder' ? e.total : '-']),
+        ).toEqual([
+          ['memos', 'memo', 1],
+          ['preferences', 'guide', 0],
+          ['skills', 'guide', 0],
+          ['AGENTS.md', 'guide', '-'],
+        ]);
+
+        // Guide notes: edits log nothing, reads are logged, never in the lists,
+        // and search ranks them by relevance alone.
+        await b.engine.saveNote('preferences/glazes.md', '# Glazes\n\nCeladon glaze firing.\n');
+        await b.engine.saveNote('skills/firing/SKILL.md', '# Firing\n\nKiln firing steps.\n');
+        expect((await b.entries()).length).toBe(events.length);
+        const read = await b.engine.readNote('AGENTS.md');
+        expect(read).toMatchObject({ role: 'guide', recorded: true });
+        expect((await b.entries()).filter((e) => e.kind === 'read').map((e) => e.item)).toEqual([
+          read.id,
+        ]);
+        await b.engine.readNote('memos/kiln.md');
+        for (const mode of ['hot', 'trending', 'neglected'] as const) {
+          const list = await b.engine.list(mode);
+          expect(
+            list.results.every((r) => r.role !== 'guide'),
+            mode,
+          ).toBe(true);
+        }
+        const found = await b.engine.search('firing', { mode: 'hot' });
+        expect(found.results.map((r) => r.path).sort()).toEqual([
+          'memos/kiln.md',
+          'preferences/glazes.md',
+          'skills/firing/SKILL.md',
+        ]);
+        const agents = await b.engine.search('agent instructions', { mode: 'hot' });
+        const hit = agents.results.find((r) => r.path === 'AGENTS.md');
+        expect(hit?.components.kinds).toEqual({});
+        expect((await b.engine.status()).notes).toMatchObject({ guide: 3, memo: 1 });
+
+        // A second call has nothing to do.
+        const again = await b.engine.createGuidance();
+        expect(again).toMatchObject({ addedPatterns: [], created: [], change: null });
+      },
+    );
+
+    it(
+      'adds guidance to a second brain with no roles, or around an excluded place',
+      { timeout },
+      async () => {
+        const none = await brain(configWith({}));
+        await none.engine.index();
+        await none.engine.saveNote('AGENTS.md', '# Rules\n');
+        await none.engine.saveNote('notes/pot.md', '# Pot\n');
+        await none.engine.readNote('AGENTS.md');
+        expect((await none.engine.list('hot')).results.map((r) => r.path)).toContain('AGENTS.md');
+        const status = await none.engine.guidance();
+        expect(status.places[0]).toMatchObject({
+          path: 'AGENTS.md',
+          state: 'present',
+          role: 'memo',
+        });
+        const made = await none.engine.createGuidance();
+        expect(made).toMatchObject({ addedMemoPattern: '**', created: ['preferences', 'skills'] });
+        expect(none.engine.config.roles).toMatchObject({
+          memo: ['**'],
+          guide: ['AGENTS.md', 'preferences/', 'skills/'],
+        });
+        expect((await none.engine.readNote('notes/pot.md', { record: false })).role).toBe('memo');
+        expect((await none.engine.readNote('AGENTS.md', { record: false })).role).toBe('guide');
+        expect((await none.engine.list('hot')).results.map((r) => r.path)).not.toContain(
+          'AGENTS.md',
+        );
+
+        const fenced = await brain(configWith({ ...ROLES, excluded: ['private/', 'skills/'] }));
+        await fenced.engine.index();
+        const s = await fenced.engine.guidance();
+        expect(s.missingPatterns).toEqual(['AGENTS.md', 'preferences/']);
+        expect(s.places[2]).toMatchObject({ path: 'skills', state: 'blocked', role: 'excluded' });
+        const r = await fenced.engine.createGuidance();
+        expect(r.created).toEqual(['AGENTS.md', 'preferences']);
+        expect(r.status.complete).toBe(true);
+      },
+    );
+
+    it(
       'round-trips visible text: what is saved reads back, and respelling a link is no change',
       { timeout },
       async () => {

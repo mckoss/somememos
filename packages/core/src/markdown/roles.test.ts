@@ -12,6 +12,7 @@ import {
   isValidCalendarDate,
   matchDatedPath,
   patternRoleFolder,
+  recordsReads,
   renderDatedPath,
 } from './index.js';
 
@@ -182,6 +183,17 @@ describe('role classification', () => {
       ['memo', 'dated', 'source', 'blog', 'excluded'].filter((r) => isScoredRole(r as never)),
     ).toEqual(['memo', 'blog']);
     expect(isScoredRole(null)).toBe(false);
+    // Guidance: not scored (never in the activation lists), but its reads are logged.
+    expect(isScoredRole('guide')).toBe(false);
+    expect(
+      ['memo', 'dated', 'source', 'blog', 'guide'].filter((r) => recordsReads(r as never)),
+    ).toEqual(['memo', 'blog', 'guide']);
+    expect(DEFAULT_FOLDER_ROLES.guide).toEqual(['AGENTS.md', 'preferences/', 'skills/']);
+    const c = createRoleClassifier({ ...DEFAULT_FOLDER_ROLES, memo: ['**'] });
+    expect(c.classify('AGENTS.md')?.role).toBe('guide');
+    expect(c.classify('skills/firing/SKILL.md')?.role).toBe('guide');
+    expect(c.classify('memos/AGENTS.md')?.role).toBe('memo');
+    expect(c.classify('blog/x.md')?.role).toBe('blog');
   });
 });
 
