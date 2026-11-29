@@ -115,17 +115,32 @@ test('add another name for a note and open the note by it', async ({ page }) => 
   await clientGo(page, '/note/memos/garden/Basil.md');
   await page.getByRole('button', { name: 'Add another name' }).click();
   const dialog = page.getByRole('dialog', { name: 'Add another name' });
-  await dialog.getByLabel('Another path for this note').fill('memos/kitchen/Sweet basil');
+  // The name follows the rule as it is typed, in the note's folder to start with.
+  const name = dialog.getByLabel('Another name');
+  await name.fill('Sweet Basil');
+  await expect(name).toHaveValue('sweet-basil');
+  await expect(dialog.getByTestId('name-path')).toHaveText('memos/garden/sweet-basil.md');
+  await name.fill('basil');
+  await expect(dialog.getByRole('alert')).toContainText('already has that name');
+  await expect(dialog.getByRole('button', { name: 'Add name' })).toBeDisabled();
+  await name.fill('sweet basil');
+  // The folder comes from the folder picker.
+  await dialog.getByRole('button', { name: /^Choose another folder/ }).click();
+  await dialog
+    .getByTestId('folder-picker')
+    .getByRole('radio', { name: /^kitchen/ })
+    .check();
+  await expect(dialog.getByTestId('name-path')).toHaveText('memos/kitchen/sweet-basil.md');
   await dialog.getByRole('button', { name: 'Add name' }).click();
   await expect(
-    page.getByText('This note can now also be opened as memos/kitchen/Sweet basil.md.'),
+    page.getByText('This note can now also be opened as memos/kitchen/sweet-basil.md.'),
   ).toBeVisible();
-  await expect(page.getByTestId('other-names')).toContainText('memos/kitchen/Sweet basil.md');
+  await expect(page.getByTestId('other-names')).toContainText('memos/kitchen/sweet-basil.md');
 
   await page.getByTestId('other-names').getByRole('link').click();
-  await expect(page.getByTestId('via-name')).toContainText('memos/kitchen/Sweet basil.md');
+  await expect(page.getByTestId('via-name')).toContainText('memos/kitchen/sweet-basil.md');
   await expect(page.locator('h1.page-title')).toHaveText('Basil');
-  const via = await read(page, 'memos/kitchen/Sweet basil.md');
+  const via = await read(page, 'memos/kitchen/sweet-basil.md');
   const own = await read(page, 'memos/garden/Basil.md');
   expect(via.id).toBe(own.id);
 
@@ -134,13 +149,13 @@ test('add another name for a note and open the note by it', async ({ page }) => 
     page,
     'saveNote',
     'memos/kitchen/Pesto.md',
-    '# Pesto\n\nMostly [[Sweet basil]].\n',
+    '# Pesto\n\nMostly [[sweet-basil]].\n',
   );
   expect((await read(page, 'memos/kitchen/Pesto.md')).text).toContain('[[Basil]]');
 
   // Removing the name leaves the note.
   await clientGo(page, '/note/memos/garden/Basil.md');
-  await page.getByRole('button', { name: 'Remove the name memos/kitchen/Sweet basil.md' }).click();
+  await page.getByRole('button', { name: 'Remove the name memos/kitchen/sweet-basil.md' }).click();
   await expect(page.getByText(/is no longer a name for this note/)).toBeVisible();
   expect((await read(page, 'memos/garden/Basil.md')).aliases).toEqual([]);
   await expectNoHorizontalScroll(page);

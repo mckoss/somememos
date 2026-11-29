@@ -81,7 +81,7 @@ Opening a note shows it rendered, with its role, **Linked from** (backlinks), it
 
 A note can be reached by more than one name, in any folder, and stays one note: one text, one history, one score. (A typical use: `AGENTS.md` and `CLAUDE.md` as one note.)
 
-- **Add another name** on the note's page takes a path such as `memos/kitchen/Sweet basil.md`. Opening, editing or linking by that name reaches the same note, and the page says when you opened it by its other name.
+- **Add another name** on the note's page takes a name by the same rule as a rename (lower-case words joined by hyphens, turned so as you type), in the note's own folder or one you choose with **Choose another folder** (where you can also make a new one). Opening, editing or linking by that name reaches the same note, and the page says when you opened it by its other name.
 - A link typed with the other name, `[[Sweet basil]]`, is the same note, and shows the note's own name once saved.
 - **Remove** beside a name takes the name away and leaves the note.
 - Deleting the note leaves its other names leading nowhere. **Not written yet** lists them under "Names that lead nowhere", each with **Remove**.
@@ -217,6 +217,7 @@ A small indicator in the header shows the state. When the device isn't connected
 | Synced | The device and the server have the same notes, names and activity. |
 | Syncing… | A sync is running. |
 | Changes waiting | Notes, renames or activity recorded here haven't been sent yet. |
+| Too large to sync | Synced, but a note here is over 2 MB, so its text stays on this device; More → Sync names it with its size. Everything else keeps syncing. Split it into smaller notes to sync it. |
 | Offline | The device has no connection; changes will be sent when it does. |
 | Needs attention | Something needs you: a conflict to resolve, a refused token (automatic sync stops until you enter a new one under "New access token"), an upgrade waiting for you, or repeated failures. More → Sync gives the detail. |
 | Sign in again | Accounts mode: this browser's sign-in has ended (it was revoked, or unused for 30 days). Automatic sync stops; choose **Sign in again** in More → Sync, and it carries on where it left off. |
@@ -234,6 +235,7 @@ Nothing is lost. The server takes changes in the order they arrive, and More →
 - **Two new notes with the same name in one folder** are both kept: the later one gets a conflict name, and appears under Review with the other beside it. The device whose note was renamed is told so: "Another device gave a note the name “Soup.md” first, so the note made on this device is kept under a different name, …".
 - A change to a **source** (which can't change once it exists), or into an **excluded** folder, is refused; this device's version is kept as a note of its own where one was made.
 - A note or folder **the server can't keep where it is** (a name too long or with characters a synced path can't carry, or a folder with no role) is refused with a message saying so; rename or move it and it syncs at the next try.
+- **A note over 2 MB** doesn't sync: it stays on the device that has it, and More → Sync lists it there with its size. Other devices get its name only. Opening it there says "This note's text isn't on this device", with why; it can't be edited or deleted there, since that device has never had its text (renaming or moving it works). Browse marks it "Not on this device". The same happens for a moment when a sync stopped part way, until the next sync brings the text.
 - **A server behind this device** (restored from a backup, or recreated) stops automatic sync with a message and **Compare again**, which sends this device's notes afresh; nothing is deleted.
 
 ## Signing in (accounts mode)

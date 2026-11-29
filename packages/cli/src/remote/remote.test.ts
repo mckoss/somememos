@@ -314,6 +314,22 @@ describePg(
       expect((await ok(other, ['read', 'memos/fresh/idea.md'])).stdout).toContain('Planted');
       const log = await ok(work, ['log', '--limit', '2']);
       expect(log.stdout).toContain('update  add a line and an idea');
+
+      // A new note or folder whose name is not a slug is committed, with a warning, as in local mode.
+      mkdirSync(join(work, 'memos', 'Seed Trays', 'Early'), { recursive: true });
+      writeFileSync(join(work, 'memos/Seed Trays/Early/first-sowing.md'), '# First sowing\n');
+      writeFileSync(join(work, 'memos/fresh/Late Idea.md'), '# Late idea\n');
+      const named = await ok(work, ['commit', '-m', 'ingest trays']);
+      expect(named.stdout).toContain('committed 2 notes');
+      const warnings = named.stderr.trim().split('\n');
+      expect(warnings).toEqual([
+        'somememos: warning: memos/Seed Trays: the name of this new folder is not lower-case words joined by hyphens; committed as it is (to rename it: somememos mv "memos/Seed Trays" memos/seed-trays)',
+        'somememos: warning: memos/Seed Trays/Early: the name of this new folder is not lower-case words joined by hyphens; committed as it is (to rename it: somememos mv "memos/Seed Trays/Early" memos/Seed Trays/early)',
+        'somememos: warning: memos/fresh/Late Idea.md: the name of this new note is not lower-case words joined by hyphens; committed as it is (to rename it: somememos mv "memos/fresh/Late Idea.md" memos/fresh/late-idea.md)',
+      ]);
+      // Folders that existed are never warned about, even when a new note goes in them.
+      writeFileSync(join(work, 'memos/Seed Trays/second-sowing.md'), '# Second sowing\n');
+      expect((await ok(work, ['commit', '-m', 'ingest more trays'])).stderr).toBe('');
     });
 
     it('one commit is one change set; a stale base refuses it all and keeps both versions', async () => {
@@ -761,14 +777,105 @@ describePg(
         await ok(copy, ['commit', '-m', 'ingest a huge note']);
         const r = await ok(copy, ['sync']);
         expect(r.stderr).toMatch(
-          /warning: 1 note too large to sync \(over 2 MB\) stays in this copy only: memos\/huge\.md; split it to sync/,
+          /warning: 1 note too large to sync \(over 2 MB\) stays in this copy only: memos\/huge\.md \(2\.1 MB\); other copies see its name but not its text; split it to sync/,
         );
-        const record = await json<{ tooLarge: { id: string; path: string }[] }>(copy, ['sync']);
-        expect(record.tooLarge.map((t) => t.path)).toEqual(['memos/huge.md']);
+        const record = await json<{ tooLarge: { id: string; path: string; bytes: number }[] }>(
+          copy,
+          ['sync'],
+        );
+        expect(record.tooLarge.map((t) => [t.path, t.bytes])).toEqual([
+          ['memos/huge.md', '# Huge\n\n\n'.length + 2 * 1024 * 1024],
+        ]);
+        // Status says so too, and does not count it as waiting to be pushed.
+        const status = await ok(copy, ['status']);
+        expect(status.stdout).toMatch(/to push: 0 notes/);
+        expect(status.stdout).toMatch(/1 note too large to sync .*memos\/huge\.md \(2\.1 MB\)/);
         expect(existsSync(join(copy, 'memos/huge.md'))).toBe(true);
         // Its name went to the server (only the text stays here): delete it the explicit way.
         await ok(copy, ['rm', 'memos/huge.md', '-m', 'remove the huge note']);
         await ok(copy, ['sync']);
+      });
+
+      it('another copy and remote mode know the note by name only, and never write over it', async () => {
+        const owner = newDir('clone-boulder-owner');
+        const other = newDir('clone-boulder-other');
+        await ok(tmp.dir, ['clone', server.url, 'garden', owner]);
+        await ok(tmp.dir, ['clone', server.url, 'garden', other]);
+        // Generated filler over the limit.
+        const big = `# Boulder\n\ngranite ${'z '.repeat(1024 * 1024 + 8)}\n`;
+        writeFileSync(join(owner, 'memos/boulder.md'), big);
+        await ok(owner, ['commit', '-m', 'ingest a boulder']);
+        await ok(owner, ['sync']);
+        await ok(other, ['sync']);
+        expect(existsSync(join(other, 'memos/boulder.md'))).toBe(false);
+        // Read says so plainly and fails; nothing calls it missing.
+        const read = await cli(other, ['read', 'memos/boulder.md']);
+        expect(read.code).toBe(EXIT_FAILURE);
+        expect(read.stderr).toMatch(/the text of memos\/boulder\.md is not on this device/);
+        expect(read.stderr).toMatch(/over 2 MB/);
+        expect(read.stderr).not.toMatch(/missing/);
+        const status = await ok(other, ['status']);
+        expect(status.stdout).toMatch(/not here: 1 note whose text is not on this device/);
+        expect(status.stdout).toMatch(/^ {2}memos\/boulder\.md$/m);
+        expect(status.stdout).not.toMatch(/missing/);
+        expect((await ok(other, ['tree', 'memos'])).stdout).toMatch(
+          /boulder\.md .*\(text not on this device\)/,
+        );
+        expect((await ok(other, ['search', 'granite'])).stdout).toBe('');
+        const rm = await cli(other, ['rm', 'memos/boulder.md']);
+        expect(rm.code).toBe(EXIT_FAILURE);
+        expect(rm.stderr).toMatch(/cannot be deleted here/);
+        // A file written at its path is not taken for it: commit warns, sync sends nothing.
+        writeFileSync(join(other, 'memos/boulder.md'), '# Boulder\n\nwritten here\n');
+        const commit = await cli(other, ['commit', '-m', 'update boulder']);
+        expect(commit.stderr).toMatch(
+          /not committed: memos\/boulder\.md is a note whose text is not on this device/,
+        );
+        const only = await cli(other, ['commit', 'memos/boulder.md', '-m', 'update boulder']);
+        expect(only.code).toBe(EXIT_FAILURE);
+        expect(only.stderr).toMatch(/cannot be saved here/);
+        await ok(other, ['sync']);
+        const served = await server.request(
+          'GET',
+          '/api/brains/garden/notes/memos/boulder.md?record=false',
+        );
+        expect(served.status).toBe(409);
+        expect((served.body as { error: { code: string } }).error.code).toBe('text-absent');
+        // Remote mode: the server has the name only, and refuses a version over it.
+        const read2 = await cli(work, ['read', 'memos/boulder.md']);
+        expect(read2.code).toBe(EXIT_FAILURE);
+        expect(read2.stderr).toMatch(/not on this device/);
+        mkdirSync(join(work, 'memos'), { recursive: true });
+        writeFileSync(join(work, 'memos/boulder.md'), '# Boulder\n\nfrom the working folder\n');
+        const sent = await cli(work, ['commit', 'memos/boulder.md', '-m', 'update boulder']);
+        expect(sent.code).toBe(EXIT_FAILURE);
+        expect(sent.stderr).toMatch(/cannot be saved here/);
+        rmSync(join(work, 'memos/boulder.md'));
+        // The owner's copy is as it was, and the owner is told.
+        await ok(owner, ['sync']);
+        expect(readFileSync(join(owner, 'memos/boulder.md'), 'utf8')).toBe(big);
+        expect((await ok(owner, ['status'])).stdout).toMatch(/memos\/boulder\.md \(2\.1 MB\)/);
+        // Split to size, it arrives, and the file written there is kept as a conflict copy.
+        writeFileSync(join(owner, 'memos/boulder.md'), '# Boulder\n\ngranite, short now\n');
+        await ok(owner, ['commit', '-m', 'update split the boulder']);
+        await ok(owner, ['sync']);
+        await ok(other, ['sync']);
+        expect(readFileSync(join(other, 'memos/boulder.md'), 'utf8')).toBe(
+          '# Boulder\n\ngranite, short now\n',
+        );
+        const kept = readdirSync(join(other, 'memos')).filter((f) =>
+          f.startsWith('boulder.conflict-'),
+        );
+        expect(kept).toHaveLength(1);
+        expect(readFileSync(join(other, 'memos', kept[0] as string), 'utf8')).toBe(
+          '# Boulder\n\nwritten here\n',
+        );
+        expect((await ok(other, ['status'])).stdout).not.toMatch(/not here/);
+        // Tidy up for the tests after this one.
+        await ok(other, ['rm', 'memos/boulder.md', '-m', 'remove boulder']);
+        await ok(other, ['rm', `memos/${kept[0] as string}`, '-m', 'remove boulder copy']);
+        await ok(other, ['sync']);
+        await ok(owner, ['sync']);
       });
 
       it('a note named like a folder elsewhere gets a conflict name everywhere, and does not loop', async () => {

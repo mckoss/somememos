@@ -42,6 +42,12 @@ missing at the same time (it may have been renamed with another tool): then
 both are only reported, and naming the new file here commits it as a new
 note. Renames go through 'somememos mv'; deletes through 'somememos rm'.
 
+A file at the path of a note whose text never reached this copy (its name
+came through sync; a note over 2 MB stays on the device that has it) is
+never committed: this copy never had the text it would replace. Commit warns
+and leaves the file alone, and naming only such a file fails. When the
+note's text arrives, the file is kept beside it as a conflict copy.
+
 Names of notes and folders are lower-case words joined by hyphens
 (sweet-basil.md). A new note or folder with another kind of name is still
 committed, with a warning that says the name 'somememos mv' would accept.
@@ -65,7 +71,8 @@ ${GLOBAL_OPTIONS_HELP}
 
 Output: the change and its notes, one per line. With --json: {committed,
 change: {id, time, client, message, op, notes, conflictOf, paths} | null,
-remaining: [{id, path}], created: [{id, path}], index}. notes are permanent
+remaining: [{id, path}], created: [{id, path}], refused: [{id, path}],
+index}. notes are permanent
 note ids; paths are their paths now.
 In remote mode: {committed, saved: [{path, hash, created, change}],
 unchanged, conflicts: [{path, serverCopy, instruction}], failed: [{path,
@@ -209,6 +216,12 @@ export const commitCommand: Command = {
         for (const line of unmatchedLines(missing, unknown, brain.displayPath)) {
           printError(ctx, line);
         }
+        for (const n of result.refused) {
+          warn(
+            ctx,
+            `not committed: ${n.path === null ? n.id : brain.displayPath(n.path)} is a note whose text is not on this device (its name came through sync); this device never had the text your file would replace. The file stays as it is, and becomes a conflict copy when the note's text arrives; move it to another name to keep it as a note of its own`,
+          );
+        }
       }
       let change: CommitRecord['change'] = null;
       if (result.change) {
@@ -267,6 +280,17 @@ function formatRemoteCommit(session: Session, r: CommitOutcome, message: string 
   return lines;
 }
 
+/** The folders the working folder's copy of the names holds, folded as the brain compares names. */
+function remoteFolders(remote: RemoteSession): Set<string> {
+  const table = remote.folder.names().table;
+  const out = new Set<string>();
+  for (const f of table.folders()) {
+    const path = table.path(f.id);
+    if (path !== null && path !== '') out.add(markdown.foldName(path));
+  }
+  return out;
+}
+
 async function commitRemote(
   ctx: Context,
   session: Session,
@@ -275,11 +299,29 @@ async function commitRemote(
   filters: string[],
   json: boolean,
 ): Promise<number> {
+  const before = remoteFolders(remote);
   const outcome = await commitFolder(remote, { message, filters, display: session.displayPath });
-  const made = outcome.saved
+  const notes = outcome.saved
     .filter((s) => s.created)
     .map((s) => ({ kind: 'note' as const, path: s.path }));
-  for (const w of nameWarnings(made, session.displayPath)) warn(ctx, w);
+  // The folders the server made for the new notes: those not in the names before.
+  const folders: { kind: 'folder'; path: string }[] = [];
+  const seen = new Set<string>();
+  for (const n of notes) {
+    let at = '';
+    for (const part of markdown
+      .dirName(n.path)
+      .split('/')
+      .filter((p) => p !== '')) {
+      at = at === '' ? part : `${at}/${part}`;
+      const key = markdown.foldName(at);
+      if (before.has(key) || seen.has(key)) continue;
+      seen.add(key);
+      folders.push({ kind: 'folder', path: at });
+    }
+  }
+  folders.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  for (const w of nameWarnings([...folders, ...notes], session.displayPath)) warn(ctx, w);
   emit(ctx, json, outcome, (r) => formatRemoteCommit(session, r, message));
   if (!json) {
     const { missing, unknown } = outcome.undecided;

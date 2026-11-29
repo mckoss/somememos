@@ -15,6 +15,7 @@
     synced: 'cloud-check',
     syncing: 'sync',
     waiting: 'cloud-up',
+    notice: 'alert',
     offline: 'cloud-off',
     attention: 'alert',
   };
@@ -26,6 +27,10 @@
         return `${view.conflicts} ${view.conflicts === 1 ? 'conflict' : 'conflicts'} to resolve`;
       if (signIn) return 'Your sign-in has ended. Sign in again to sync.';
       return view.problem?.message ?? 'Sync needs attention';
+    }
+    if (indicator === 'notice') {
+      const n = view.tooLarge.length;
+      return `Synced. ${n === 1 ? 'One note is' : `${n} notes are`} too large to sync and ${n === 1 ? 'stays' : 'stay'} on this device`;
     }
     if (indicator === 'waiting') {
       const n = view.pending.notes;
@@ -100,6 +105,11 @@
 
   .offline {
     color: var(--text-muted);
+  }
+
+  .notice {
+    color: var(--warn-text);
+    background: var(--warn-soft);
   }
 
   .attention {

@@ -78,6 +78,7 @@ import type {
   SyncProgress,
   SyncRunSummary,
   SyncView,
+  TooLargeView,
   ClientLabel,
   ClientLabels,
   ClientView,
@@ -234,6 +235,8 @@ export class SyncController {
   private problem: SyncProblem | null = null;
   private progress: SyncProgress | null = null;
   private pending = { names: 0, notes: 0, events: 0, changes: 0 };
+  /** Notes too large to sync, which stay on this device (`Engine.syncStatus().tooLarge`). */
+  private tooLarge: TooLargeView[] = [];
   private upgrade: UpgradeRecord['sync'] | null = null;
   private conflictCount = 0;
   private lastSyncAt: number | null = null;
@@ -343,6 +346,7 @@ export class SyncController {
         conflicts: this.conflictCount,
         pendingNotes: this.pending.notes + this.pending.names,
         pendingChanges: this.pending.changes,
+        tooLarge: this.tooLarge.length,
       }),
       running: s.running,
       autoSync: connected && s.paused === null,
@@ -354,6 +358,7 @@ export class SyncController {
       problem: connected ? this.problem : null,
       pending: { ...this.pending },
       progress: this.progress,
+      tooLarge: [...this.tooLarge],
       conflicts: this.conflictCount,
       lastRun: this.lastRun,
       upgrade: connected && this.upgrade !== 'none' ? this.upgrade : null,
@@ -379,12 +384,13 @@ export class SyncController {
 
   /** Re-reads what is pending and the conflict copies; emits the status. */
   private async refresh(emit = true): Promise<void> {
-    const { pending, conflicts, upgrade } = await this.deps.queue(async () => ({
-      pending: (await this.deps.engine().syncStatus()).pending,
+    const { status, conflicts, upgrade } = await this.deps.queue(async () => ({
+      status: await this.deps.engine().syncStatus(),
       conflicts: (await this.conflictCopies()).length,
       upgrade: (await this.deps.upgrade?.())?.sync ?? null,
     }));
-    this.pending = { ...pending };
+    this.pending = { ...status.pending };
+    this.tooLarge = status.tooLarge.map((t) => ({ path: t.path, bytes: t.bytes }));
     this.conflictCount = conflicts;
     this.upgrade = upgrade;
     if (emit) this.emitStatus();
@@ -938,7 +944,7 @@ export class SyncController {
       pushed: { edits: 0, events: 0, changes: 0 },
       conflicts: 0,
     };
-    const tooLarge = new Set<string>();
+    const tooLarge = new Map<string, number>();
     const conflicts: core.SyncConflict[] = [];
     const renamedByServer: ServerRenamed[] = [];
     let dataChanged = false;
@@ -963,6 +969,7 @@ export class SyncController {
       let adopted = 0;
       const start = await this.deps.queue(() => this.deps.engine().syncStatus());
       this.pending = { ...start.pending };
+      this.tooLarge = start.tooLarge.map((t) => ({ path: t.path, bytes: t.bytes }));
       let progress: SyncProgress = {
         sent: 0,
         toSend: start.pending.notes + start.pending.names,
@@ -974,7 +981,7 @@ export class SyncController {
       for (;;) {
         const prepared = await this.deps.queue(() => this.deps.engine().prepareSync());
         if (generation !== this.generation) return { ok: true };
-        for (const p of prepared.tooLarge) tooLarge.add(p);
+        for (const p of prepared.tooLarge) tooLarge.set(p.id, p.bytes);
         let response: coreSync.SyncResponse;
         try {
           response = (await this.api(
@@ -1054,9 +1061,12 @@ export class SyncController {
             ...conflicts.map((c) => noticeFor(c, pathNow)),
             ...renamedByServer.map((r) => renamedNotice(r, pathNow)),
           ],
-          tooLargePaths: [...tooLarge].map((id) => table.path(id) ?? id).sort(),
+          tooLargePaths: [...tooLarge]
+            .map(([id, bytes]) => ({ path: table.path(id) ?? id, bytes }))
+            .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
         };
       });
+      this.tooLarge = tooLargePaths;
       if (this.restarted) notices.unshift(restartedNotice());
       this.restarted = false;
       if (notices.length > 0) await this.addNotices(notices);

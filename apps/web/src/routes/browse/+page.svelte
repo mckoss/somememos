@@ -800,6 +800,10 @@
                   <span class="target">{e.targetPath}</span>
                 {/if}
               </span>
+            {:else if e.kind === 'note' && e.absent}
+              <span class="sub" data-testid="absent-tag">
+                <span class="tag">Not on this device</span> Its text is on another device
+              </span>
             {:else if sub}
               <span class="sub">{sub}</span>
             {/if}

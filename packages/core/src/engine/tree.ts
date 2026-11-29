@@ -24,6 +24,8 @@ export interface TreeInput {
   readonly config: markdown.FolderRolesConfig;
   /** True when the object is in excluded territory (`BrainContext.isExcludedObject`). */
   readonly isExcluded: (id: string) => boolean;
+  /** Notes whose text is not on this device (`NoteAbsence`): marked `absent`. */
+  readonly absent?: ReadonlySet<string>;
 }
 
 const KIND_ORDER = { folder: 0, note: 1, link: 1 } as const;
@@ -80,6 +82,7 @@ export function buildTree(input: TreeInput, start: string, depth: number): TreeF
       path,
       role: indexed?.role ?? roleOf(path),
       title: indexed?.title ?? (e.name as string),
+      ...(input.absent?.has(e.id) ? { absent: true as const } : {}),
     };
   };
 

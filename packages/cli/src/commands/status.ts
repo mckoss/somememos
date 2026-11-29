@@ -21,6 +21,7 @@ import { cloneOrigin, readCloneRemote } from '../remote/config.js';
 import { UntrustedFolderError } from '../remote/trust.js';
 import type { FileState } from '../remote/workfolder.js';
 import { syncNames } from '../remote/flow.js';
+import { tooLargeLine } from './clone.js';
 import { formatLocalTime } from './log.js';
 import type { IndexSummary } from '../indexer/index.js';
 import type { Command } from './types.js';
@@ -37,6 +38,11 @@ missing (renamed or deleted with another tool) and new files, with the
 command that settles each (somememos mv, rm or commit; nothing is guessed),
 and links (other names for a note) whose note was deleted.
 
+A note whose name came through sync but whose text is not in this folder
+(a note over 2 MB stays on the device that has it) is listed as not here,
+never as missing; a file you make at its path is not taken as its text.
+In a clone, notes too large to sync are listed with their sizes.
+
 ${GLOBAL_OPTIONS_HELP}
 
 In remote mode (a working folder) the counts and config are the server's,
@@ -48,11 +54,12 @@ clone it adds what the next 'somememos sync' would push.
 Output: a few labelled lines. With --json: {root, clientId, notes: {total,
 memo, dated, source, blog}, sections, dangling, events: {read, edit, mention,
 name}, changes, uncommitted: [{id, path}], unknown, missing: [{id, path}],
-brokenLinks: [{id, path, target}], names: {revision, working, pending},
+absent: [{id, path, file}], brokenLinks: [{id, path, target}], names: {revision, working, pending},
 fold: {cursor, lastSeq}, firstIndexedAt, config: {weights, alpha, halfLives,
 burstWindow, roles, analyzer, changeOps}, index}.
 Remote mode replaces root with {mode, server, brainId, workFolder} and adds
-workingFolder: {edited, new, behind, missing}; a clone adds sync.
+workingFolder: {edited, new, behind, missing}; a clone adds sync, with
+tooLarge: [{id, path, bytes}].
 
 Remote mode and a clone also say who the token is (GET /api/auth/me): on a
 server with sign-in, the account's address, this client's name and when its
@@ -82,6 +89,8 @@ export interface StatusRecord {
   unknown: readonly string[];
   /** Notes whose file is missing: renamed or deleted with another tool. */
   missing: readonly { readonly id: string; readonly path: string }[];
+  /** Notes whose text is not on this device (`engine.NoteAbsence`). */
+  absent: readonly engine.NoteAbsence[];
   /** Links (other names for notes) whose note is gone. */
   brokenLinks: { id: string; path: string; target: string }[];
   names: { revision: number; working: number | null; pending: number };
@@ -129,6 +138,8 @@ function formatStatus(r: StatusRecord, show: (path: string) => string = (p) => p
     lines.push(`new files: ${plural(r.unknown.length, 'file')} not yet notes`);
     for (const p of r.unknown) lines.push(`  ${show(p)}`);
   }
+  // An older server reports no `absent`.
+  if ((r.absent ?? []).length > 0) lines.push(...absentLines(r.absent, show));
   if (r.brokenLinks.length > 0) {
     lines.push(
       `broken links: ${plural(r.brokenLinks.length, 'link')} whose note is gone (somememos ln --retarget <link> <note>, or somememos rm <link>)`,
@@ -151,6 +162,26 @@ function formatStatus(r: StatusRecord, show: (path: string) => string = (p) => p
       ? 'roles: none declared (every note is a memo)'
       : `roles: ${roles.map(([role, patterns]) => `${role} ${(patterns ?? []).join(' ')}`).join('; ')}`,
   );
+  return lines;
+}
+
+/**
+ * Notes whose name came through sync and whose text did not: what they are,
+ * and what a file made at one's path means.
+ */
+export function absentLines(
+  absent: readonly engine.NoteAbsence[],
+  show: (path: string) => string,
+): string[] {
+  const one = absent.length === 1;
+  const lines = [
+    `not here: ${plural(absent.length, 'note')} whose text is not on this device; ${one ? 'its' : 'their'} name${one ? '' : 's'} came through sync, ${one ? 'its' : 'their'} text did not (a note over 2 MB stays on the device that has it; otherwise sync again)`,
+  ];
+  for (const a of absent) {
+    lines.push(
+      `  ${show(a.path)}${a.file ? '  (a file is there; it is not taken as the note, and is kept as a conflict copy when the text arrives; move it to keep it as a note of its own)' : ''}`,
+    );
+  }
   return lines;
 }
 
@@ -216,6 +247,7 @@ export const statusCommand: Command = {
                 ? 'never synced'
                 : `last synced ${formatLocalTime(sync.lastSyncAt)}`
             }; to push: ${plural(sync.pending.notes, 'note')}, ${plural(sync.pending.names, 'name record')}, ${plural(sync.pending.events, 'event')}, ${plural(sync.pending.changes, 'change record')} (somememos sync)`,
+            ...(sync.tooLarge.length > 0 ? [tooLargeLine(sync.tooLarge, show)] : []),
             authLine(r.auth),
           ]);
           return EXIT_OK;

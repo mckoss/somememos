@@ -178,6 +178,33 @@ describe('mv', () => {
     expect(read('wiki/Old Name.md')).toBe('# Old\n');
     await ok(['mv', 'wiki/Old Name.md', 'wiki/old-name.md']);
   });
+
+  it('holds the folders a move makes on the way to the rule, never those that exist', async () => {
+    writeNote(dir, 'memos/Field Notes/day-one.md', '# Day one\n', NOW - 50);
+    await ok(['index']);
+    // A new folder on the way, even under a new name that follows the rule.
+    const made = await cli(['mv', 'wiki/mulch.md', 'wiki/Garden Beds/straw-mulch.md']);
+    expect(made.code).toBe(2);
+    expect(made.stderr).toContain(
+      'the new folder "Garden Beds" is not lower-case words joined by hyphens; use wiki/garden-beds/straw-mulch.md',
+    );
+    const deeper = await cli(['mv', 'wiki/mulch.md', 'wiki/beds/Raised Ones/mulch.md']);
+    expect(deeper.code).toBe(2);
+    expect(deeper.stderr).toContain('use wiki/beds/raised-ones/mulch.md');
+    const both = await cli(['mv', 'wiki/mulch.md', 'wiki/Garden Beds/Straw Mulch.md']);
+    expect(both.stderr).toContain('use wiki/garden-beds/straw-mulch.md');
+    // A folder move makes its parents too.
+    const folder = await cli(['mv', 'wiki', 'Old Stuff/wiki']);
+    expect(folder.code).toBe(2);
+    expect(folder.stderr).toContain('the new folder "Old Stuff"');
+    expect(existsSync(join(dir, 'wiki/mulch.md'))).toBe(true);
+    // A folder that exists is never checked, in any spelling of its case.
+    await ok(['mv', 'wiki/mulch.md', 'memos/Field Notes/mulch.md']);
+    await ok(['mv', 'memos/Field Notes/mulch.md', 'memos/field notes/straw.md']);
+    expect(existsSync(join(dir, 'memos/Field Notes/straw.md'))).toBe(true);
+    await ok(['mv', 'memos/Field Notes/straw.md', 'wiki/garden-beds/straw.md']);
+    expect(existsSync(join(dir, 'wiki/garden-beds/straw.md'))).toBe(true);
+  });
 });
 
 describe('commit and names', () => {

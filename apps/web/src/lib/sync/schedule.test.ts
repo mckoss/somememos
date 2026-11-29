@@ -370,6 +370,10 @@ describe('indicatorFor', () => {
     expect(indicatorFor({ ...base, pendingNotes: 1 })).toBe('waiting');
     expect(indicatorFor({ ...base, pendingChanges: 1 })).toBe('waiting');
     expect(indicatorFor({ ...base, failures: 1 })).toBe('waiting');
+    // A note too large to sync is worth a look, below anything that waits or fails.
+    expect(indicatorFor({ ...base, tooLarge: 1 })).toBe('notice');
+    expect(indicatorFor({ ...base, tooLarge: 1, pendingNotes: 1 })).toBe('waiting');
+    expect(indicatorFor({ ...base, tooLarge: 1, conflicts: 1 })).toBe('attention');
     expect(indicatorFor({ ...base, failures: 3 })).toBe('attention');
     expect(indicatorFor({ ...base, offline: true, failures: 5, pendingNotes: 2 })).toBe('offline');
     expect(indicatorFor({ ...base, offline: true, conflicts: 1 })).toBe('attention');

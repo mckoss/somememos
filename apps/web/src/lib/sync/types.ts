@@ -15,6 +15,11 @@ export type SyncIndicator =
   | 'syncing'
   /** Notes or change records are waiting to be sent. */
   | 'waiting'
+  /**
+   * Synced, with something to look at that does not stop sync: a note too
+   * large to sync, which stays on this device.
+   */
+  | 'notice'
   | 'offline'
   /** Conflicts to resolve, or a problem automatic sync can't get past (the token). */
   | 'attention';
@@ -86,8 +91,8 @@ export interface SyncRunSummary {
   readonly pushed: { readonly edits: number; readonly events: number; readonly changes: number };
   /** Changes the server did not apply this run (stale edits kept as conflict copies, refused renames). */
   readonly conflicts: number;
-  /** Notes too large to sync, by path: they stay on this device only. */
-  readonly tooLarge: readonly string[];
+  /** Notes too large to sync, by path, with their sizes: they stay on this device only. */
+  readonly tooLarge: readonly TooLargeView[];
   /**
    * What the person should know about this run, in plain words: each change
    * the server did not apply (what happened, what was kept, what they can
@@ -95,6 +100,13 @@ export interface SyncRunSummary {
    * server after an upgrade).
    */
   readonly notices: readonly SyncNotice[];
+}
+
+/** A note too large to sync (over 2 MB): it stays on this device; other devices get only its name. */
+export interface TooLargeView {
+  readonly path: string;
+  /** Its size in bytes. */
+  readonly bytes: number;
 }
 
 /** One thing a sync did that the person should know about. */
@@ -154,6 +166,8 @@ export interface SyncView {
     readonly changes: number;
   };
   readonly progress: SyncProgress | null;
+  /** Notes on this device too large to sync (`Engine.syncStatus().tooLarge`), sorted by path. */
+  readonly tooLarge: readonly TooLargeView[];
   /** Conflict copies (`*.conflict-<client>-<date>.md`) on this device. */
   readonly conflicts: number;
   readonly lastRun: SyncRunSummary | null;

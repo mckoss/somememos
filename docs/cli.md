@@ -214,7 +214,9 @@ $ somememos mv memos/beekeeping/frame-log.md "memos/beekeeping/Frame Journal.md"
 somememos: mv: the new name "Frame Journal" is not lower-case words joined by hyphens; use memos/beekeeping/frame-journal.md
 ```
 
-A move that keeps the name is never refused, so a note named before this rule (or imported with spaces or capitals) can still move, and keeps its name until you rename it. `commit` checks new notes and folders the same way, but only warns (`somememos: warning: memos/Field Notes: the name of this new folder is not lower-case words joined by hyphens; committed as it is …`) and commits them.
+A folder the move makes on the way is held to the same rule (`the new folder "Frame Logs" is not lower-case words joined by hyphens; use memos/frame-logs/frame-journal.md`); a folder that exists is never checked, whatever its name.
+
+A move that keeps the name is never refused, so a note named before this rule (or imported with spaces or capitals) can still move, and keeps its name until you rename it. `commit` checks new notes and folders the same way (in remote mode too, for the folders the server makes for new notes), but only warns (`somememos: warning: memos/Field Notes: the name of this new folder is not lower-case words joined by hyphens; committed as it is …`) and commits them.
 
 `mv` moves a whole folder too, on disk, with everything in it (pictures and other files as well), and rewrites the folder roles in `.somememos/config.json` that name it:
 
@@ -584,7 +586,9 @@ synced with brain garden on https://brain.example.com: pushed 1 change (1 applie
 
 A note changed both here and on the server is a conflict: the server's version stays, and yours is kept beside it as a new note, `<name>.conflict-<client>-<date>.md`. Merge it by hand and delete the conflict file. A rename to a name already taken on the server, or a folder moved inside itself, is refused: the server's name stays, and `sync` says which. A new note whose file name another copy gave a folder (a note `willow.md` and a folder `willow.md`) cannot be both: the server keeps the folder and gives the note a conflict name, which every copy then uses.
 
-A note over 2 MB stays in this copy only: `sync` names it (`tooLarge` in `--json`, with its id and path). Its name still reaches the server, so other copies see a note with no text; split it, or delete it with `somememos rm`, to tidy that up.
+A note over 2 MB stays in this copy only: `sync` warns with its path and size (`tooLarge` in `--json`, `[{id, path, bytes}]`), and `status` lists it the same way (it is not counted under "to push"). Its name still reaches the server and the other copies, but its text does not; split it into smaller notes and they sync.
+
+**A note whose text is not in this copy.** In another copy (and in remote mode, since the server has no text either) such a note is known by name only, and never shown as empty: `read` exits 1 with "the text of memos/huge.md is not on this device", `status` lists it under "not here" (never as missing, so new files are still picked up), and `tree` marks it "(text not on this device)". `search` and `hot` leave it out, since there are no words of it here to match or open. Saving it, restoring it and deleting it are refused, because this copy never had the text it would replace (and a delete would take the only copy from the device that has it); renaming and moving it work, and the device with the text follows. A file you write at its path is not taken as its text: `commit` warns and leaves it alone (naming only that file fails), `sync` never sends it, and when the note's text does arrive the file is kept beside it as a conflict copy. A sync that stopped part way can leave the same state for a moment (a note's name arrived, its text not yet); the next sync brings the text.
 
 **A copy belongs to one account.** On a server with sign-in, the first sync records the account the token belongs to in this machine's trusted-folders list (and in `.somememos/remote.json`, as a second check); from then on `sync` (and `config pull` or `push`) with another account's token is refused before anything is sent: "this copy belongs to the account ada@example.com …". Log in as that account, or make a fresh copy. A copy made elsewhere (one someone else prepared, or made by somememos 0.8.0 or earlier) syncs only after `somememos trust`.
 
@@ -706,7 +710,7 @@ Put it outside the checkout. Then follow [An existing folder of notes](#an-exist
 ## Known limitations
 
 - **Remote mode and `clone` need a server that speaks protocol 2**, the release this CLI belongs to. An older server is refused plainly, with a message to update.
-- **A note too large to sync** (over 2 MB) is known to other copies by name only: they list it with no text until it is split or deleted.
+- **A note too large to sync** (over 2 MB) is known to other copies by name only, and only the device that has it can edit or delete it. If that device is gone, the name stays on the others; nothing there can delete it.
 - **In environment-variable remote mode, `hot` and `search` print absolute paths** into `~/somememos/<brain id>/` instead of brain-relative paths. `read` accepts either form, so it works, but the output is long.
 - **The default `eval` compares two settings that are identical on orientation cases** (see above), so its first table never shows a difference.
 - **On a single-user server, `history` names clients by their copy id**, which says little about who made a change; a server with sign-in names them.

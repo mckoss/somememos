@@ -96,7 +96,7 @@ Collected while Mike was away overnight (from 2026-11-27). None of these blocked
     - Two rare cases around excluded folders leave other devices needing a full resync: excluding a folder and later including it again, and moving a note out of an excluded folder.
     - A clone made by the CLI before 0.7.0 cannot keep syncing after it converts; `sync` says how to start a fresh copy. Nothing is lost locally.
     - Run `import-git` before anything else indexes a folder, or the history of names before that point is not recorded (scores and change records still are).
-    - A note over 2 MB stays on its own device, but its name still syncs, so other devices show it as a note with no text. Not fixed in 0.7.0; it is next on the list unless you say otherwise.
+    - A note over 2 MB stays on its own device while its name syncs. Since 0.10.1 other devices say its text is not there and refuse to save over it, and the device that has it lists it. A device without the text cannot delete such a note; say if you want a way to remove one whose only copy is gone.
     - Converting a second brain from the old format had a bug that left some deleted notes out of the name table (scores were right; the note could not be found or restored by name). Fixed before release, with the failing case kept as a test.
     - An independent security review of the new server code found three high-severity leaks of excluded notes' text and several smaller ones. All were fixed before release; see docs/security-review-2026-11-29.md. Its list of things that are safe only with one user is now part of the sign-in milestone.
 

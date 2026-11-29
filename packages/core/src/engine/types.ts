@@ -116,6 +116,14 @@ export type EngineErrorCode =
    * which it was (PLAN.md section 4: renames are never inferred).
    */
   | 'unknown-file'
+  /**
+   * The note has a name here but its text is not on this device (`NoteAbsence`):
+   * its name came through sync and its text did not (a note over 2 MB stays on
+   * the device that has it; otherwise the text has not arrived yet). Reading it
+   * says so; saving, restoring or deleting it is refused, since this device
+   * never had the text it would replace.
+   */
+  | 'text-absent'
   /** Any other bad argument (a malformed date, an unknown mode, a bad export line). */
   | 'invalid-argument';
 
@@ -446,6 +454,11 @@ export interface TreeNote {
   readonly role: NoteRole | null;
   /** Its title (first heading, front matter or name); its name without `.md` when it is not indexed. */
   readonly title: string;
+  /**
+   * Present (true) when the note's text is not on this device: its name came
+   * through sync and its text did not (`text-absent`). Absent otherwise.
+   */
+  readonly absent?: true;
 }
 
 /** A second name for a note (a link object; PLAN.md section 4, "Links"). */
@@ -600,6 +613,13 @@ export interface CommitResult {
   readonly remaining: NoteName[];
   /** Unknown files committed as new notes, with their new ids. */
   readonly created: NoteName[];
+  /**
+   * Files a working folder holds over notes whose text is not on this device
+   * (`NoteAbsence.file`): never committed, since this device never had the
+   * text they would replace. A commit that names only such files is refused
+   * (`text-absent`).
+   */
+  readonly refused: NoteName[];
   /** The index pass the commit ran first. */
   readonly index: IndexSummary;
 }
@@ -651,9 +671,15 @@ export interface EngineStatus {
   readonly changes: number;
   /** Notes changed since the last change record, sorted by path. */
   readonly uncommitted: NoteName[];
-  /** A working folder's unknown files and missing notes (both empty for other hosts). */
+  /**
+   * A working folder's unknown files and missing notes (both empty for other
+   * hosts). A note whose text never reached this device is not missing: it
+   * is in `absent`.
+   */
   readonly unknown: readonly string[];
   readonly missing: WorkingScan['missing'];
+  /** Notes placed here whose text is not on this device (`NoteAbsence`), sorted by path. */
+  readonly absent: readonly NoteAbsence[];
   readonly names: {
     /** The current names revision. */
     readonly revision: number;
@@ -677,6 +703,32 @@ export interface EngineStatus {
     readonly analyzer: BrainConfig['analyzer'];
     readonly changeOps: readonly string[];
   };
+}
+
+/**
+ * A note that has a name on this device but whose text is not here: its name
+ * came through sync and its text did not. Either it is over 2 MB
+ * (`sync.SYNC_LIMITS.maxNoteBytes`), which does not sync and stays on the
+ * device that has it, or its text has not arrived yet (a sync that stopped
+ * part way). Never shown as empty; never saved over here.
+ */
+export interface NoteAbsence {
+  readonly id: NoteId;
+  readonly path: string;
+  /**
+   * True when a working folder has a file at its path that is not taken as
+   * the note's text (this device never had the text it would replace). The
+   * file is left as it is; when the note's text arrives, the file is kept as
+   * a conflict copy beside it.
+   */
+  readonly file: boolean;
+}
+
+/** A note too large to sync (over `sync.SYNC_LIMITS.maxNoteBytes`): it stays on this device only. */
+export interface TooLargeNote {
+  readonly id: NoteId;
+  /** Its stored form's size in bytes (UTF-8). */
+  readonly bytes: number;
 }
 
 export interface NoteTitle {
@@ -823,7 +875,8 @@ export interface SyncStatus {
   readonly lastSyncAt: number | null;
   /**
    * What the next sync would push: name entries still pending, notes whose
-   * text changed since their base, events and change records.
+   * text changed since their base (not those too large to sync), events and
+   * change records.
    */
   readonly pending: {
     readonly names: number;
@@ -831,6 +884,11 @@ export interface SyncStatus {
     readonly events: number;
     readonly changes: number;
   };
+  /**
+   * Notes whose text is too large to sync, with their paths: they stay on
+   * this device only (their names still sync), sorted by path.
+   */
+  readonly tooLarge: readonly (TooLargeNote & { readonly path: string })[];
 }
 
 export interface PrepareSyncOptions {
@@ -857,7 +915,7 @@ export interface PreparedSync {
   /** True when there was more to push than fits in one request. */
   readonly more: boolean;
   /** Notes too large to sync (over `sync.SYNC_LIMITS.maxNoteBytes`); they stay local. */
-  readonly tooLarge: NoteId[];
+  readonly tooLarge: TooLargeNote[];
 }
 
 export interface SyncConflict {

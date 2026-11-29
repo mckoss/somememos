@@ -17,7 +17,7 @@
   import Icon from './Icon.svelte';
   import SyncConflicts from './SyncConflicts.svelte';
   import { changed, host } from '#lib/ui/brain.svelte.ts';
-  import { plural, relativeTime } from '#lib/ui/format.ts';
+  import { formatBytes, plural, relativeTime } from '#lib/ui/format.ts';
   import { INDICATOR_LABEL, syncState } from '#lib/ui/sync.svelte.ts';
   import { brainIdFromName, describePlan, maskToken } from '#lib/sync/connect-plan.ts';
   import { auth, loadMe, signInHref, signOut } from '#lib/ui/auth.svelte.ts';
@@ -417,20 +417,25 @@
         The last sync sent {plural(view.lastRun.pushed.edits, 'note change')}.
       </p>
     {/if}
-    {#if view.lastRun && view.lastRun.tooLarge.length > 0}
+    {#if view.tooLarge.length > 0}
       <div class="notice" data-testid="sync-too-large">
         <p>
-          {view.lastRun.tooLarge.length === 1
+          {view.tooLarge.length === 1
             ? 'One note is too large to sync (over 2 MB), so it stays on this device only:'
-            : `${view.lastRun.tooLarge.length} notes are too large to sync (over 2 MB each), so they stay on this device only:`}
+            : `${view.tooLarge.length} notes are too large to sync (over 2 MB each), so they stay on this device only:`}
         </p>
         <ul>
-          {#each view.lastRun.tooLarge.slice(0, 20) as p (p)}<li><code>{p}</code></li>{/each}
+          {#each view.tooLarge.slice(0, 20) as t (t.path)}
+            <li><code>{t.path}</code> ({formatBytes(t.bytes)})</li>
+          {/each}
         </ul>
-        {#if view.lastRun.tooLarge.length > 20}
-          <p>…and {view.lastRun.tooLarge.length - 20} more.</p>
+        {#if view.tooLarge.length > 20}
+          <p>…and {view.tooLarge.length - 20} more.</p>
         {/if}
-        <p>Split a note into smaller ones to sync it.</p>
+        <p>
+          Your other devices see its name but not its text, and can’t edit it. Everything else keeps
+          syncing. Split a note into smaller ones to sync it.
+        </p>
       </div>
     {/if}
     {#if view.notices.length > 0}

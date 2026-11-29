@@ -39,5 +39,6 @@ export const ENGINE_ERROR_STATUS: Readonly<Record<coreEngine.EngineErrorCode, nu
   'not-empty': 409,
   'unknown-file': 409,
   'source-immutable': 409,
+  'text-absent': 409,
   'no-dated-pattern': 422,
 };

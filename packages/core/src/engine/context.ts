@@ -68,6 +68,15 @@ export interface EngineOptions {
 /** Durable meta: the config the index was last built for (`serializeBrainConfig`). Also in ./reconfigure.ts. */
 export const META_APPLIED_CONFIG = 'config.applied';
 
+/**
+ * Durable meta, working folders only: the notes placed here whose text this
+ * copy never had (`NoteAbsence`), as a JSON array of ids, as last found. A
+ * file that later appears at one of their paths is not taken as the note's
+ * text: the working folder is seen through a mask that hides it
+ * (`BrainContext.working`), until the note's text arrives through sync.
+ */
+export const META_ABSENT = 'text.absent';
+
 /** The names as the engine sees them now. */
 export interface Names {
   /** The effective table, at its head. */
@@ -112,8 +121,16 @@ export function nameError(rejection: NameRejection, path: string | null): Engine
 /** The brain the engine works on (see the top of this file). */
 export class BrainContext {
   readonly stores: Stores;
+  /** Where the text lives; for a working folder, the masked view (`working`). */
   readonly text: NoteTextStore;
+  /**
+   * The working folder as the engine sees it: files at the paths of notes
+   * whose text this copy never had (`META_ABSENT`) are hidden, so they are
+   * never indexed, committed or sent as that note's text. Null for other hosts.
+   */
   readonly working: WorkingFolder | null;
+  /** The working folder itself, unmasked (to read a file the mask hides). */
+  readonly rawWorking: WorkingFolder | null;
   readonly now: () => number;
   readonly newId: IdGenerator;
   readonly onConfigChange: ((config: BrainConfig) => Awaitable<void>) | undefined;
@@ -140,13 +157,189 @@ export class BrainContext {
 
   constructor(options: EngineOptions) {
     this.stores = options.stores;
-    this.text = options.text;
-    this.working = isWorkingFolder(options.text) ? options.text : null;
+    this.rawWorking = isWorkingFolder(options.text) ? options.text : null;
+    this.working = this.rawWorking ? this.#masked(this.rawWorking) : null;
+    this.text = this.working ?? options.text;
     this.now = options.now ?? unixNow;
     this.newId = options.newId ?? idGenerator();
     this.onConfigChange = options.onConfigChange;
     this.config = options.config;
     this.classifier = markdown.createRoleClassifier(options.config.roles);
+  }
+
+  // --- Notes whose text is not on this device (`NoteAbsence`)
+
+  #absentIds: Set<NoteId> | null = null;
+
+  /** The working folder's recorded absent notes (`META_ABSENT`). */
+  async absentRecorded(): Promise<ReadonlySet<NoteId>> {
+    if (this.#absentIds) return this.#absentIds;
+    const out = new Set<NoteId>();
+    try {
+      const value = JSON.parse((await this.stores.meta.get(META_ABSENT)) ?? '[]') as unknown;
+      if (Array.isArray(value)) for (const id of value) if (typeof id === 'string') out.add(id);
+    } catch {
+      // A damaged record is found again by the next pass.
+    }
+    this.#absentIds = out;
+    return out;
+  }
+
+  async #recordAbsent(ids: ReadonlySet<NoteId>): Promise<void> {
+    const before = await this.absentRecorded();
+    if (before.size === ids.size && [...ids].every((id) => before.has(id))) return;
+    this.#absentIds = new Set(ids);
+    if (ids.size === 0) await this.stores.meta.delete(META_ABSENT);
+    else await this.stores.meta.set(META_ABSENT, JSON.stringify([...ids].sort()));
+  }
+
+  /** The note's text arrived (sync wrote it): it is no longer absent. */
+  async #arrived(id: NoteId): Promise<void> {
+    const recorded = await this.absentRecorded();
+    if (!recorded.has(id)) return;
+    const next = new Set(recorded);
+    next.delete(id);
+    await this.#recordAbsent(next);
+  }
+
+  /** The working folder seen through the absent notes' mask (see `working`). */
+  #masked(inner: WorkingFolder): WorkingFolder {
+    const hidden = async (id: NoteId) => (await this.absentRecorded()).has(id);
+    return {
+      revision: () => inner.revision(),
+      pathOf: (id) => inner.pathOf(id),
+      scan: () => inner.scan(),
+      readFile: (path) => inner.readFile(path),
+      respell: (to) => inner.respell(to),
+      resume: () => inner.resume(),
+      list: async () => {
+        const recorded = await this.absentRecorded();
+        const all = await inner.list();
+        return recorded.size === 0 ? all : all.filter((e) => !recorded.has(e.id));
+      },
+      stat: async (id) => ((await hidden(id)) ? undefined : inner.stat(id)),
+      read: async (id) => ((await hidden(id)) ? undefined : inner.read(id)),
+      remove: async (id) => ((await hidden(id)) ? false : inner.remove(id)),
+      write: async (id, stored, options) => {
+        const entry = await inner.write(id, stored, options);
+        await this.#arrived(id);
+        return entry;
+      },
+    };
+  }
+
+  /**
+   * The ids among `ids` this copy placed itself: a name entry creating the
+   * note in a folder, under this copy's client id. A note it placed had its
+   * text here (or still has), so it is never absent.
+   */
+  async createdHere(ids: Iterable<NoteId>): Promise<Set<NoteId>> {
+    const wanted = new Set(ids);
+    const out = new Set<NoteId>();
+    if (wanted.size === 0) return out;
+    for (const e of await this.stores.events.names()) {
+      const r = e.record;
+      if (
+        r.op === 'create' &&
+        r.object === 'note' &&
+        r.parent !== null &&
+        wanted.has(r.id) &&
+        e.client === this.config.clientId
+      ) {
+        out.add(r.id);
+      }
+    }
+    return out;
+  }
+
+  /** True when a placed note's path is one sync stores text for here (it has a role, not excluded). */
+  #holdsText(path: string): boolean {
+    const role = this.roleAt(path);
+    return role !== null && role !== 'excluded';
+  }
+
+  /**
+   * Placed notes with no text here that this copy did not place itself
+   * (`NoteAbsence`), by id, at their paths. `missing` is a working folder's
+   * scan (notes whose file is gone), when the caller has one.
+   */
+  async findAbsent(
+    missing?: readonly { id: NoteId; path: string }[],
+  ): Promise<Map<NoteId, string>> {
+    const { table } = await this.names();
+    const candidates = new Map<NoteId, string>();
+    const placedPath = (id: NoteId): string | null => {
+      const e = table.get(id);
+      if (!e || e.id !== id || e.object !== 'note') return null;
+      const path = table.path(id);
+      return path !== null && this.#holdsText(path) ? path : null;
+    };
+    if (this.rawWorking) {
+      const scanned = missing ?? (await this.rawWorking.scan()).missing;
+      for (const m of scanned) {
+        const path = placedPath(m.id);
+        if (path !== null) candidates.set(m.id, path);
+      }
+      for (const id of await this.absentRecorded()) {
+        const path = placedPath(id);
+        if (path !== null) candidates.set(id, path);
+      }
+    } else {
+      // Indexed notes have text. The rest are read (a store may offer
+      // nothing but `read`, as the server's snapshot for reads without its lock).
+      const indexed = new Set((await this.stores.notes.listNotes()).map((n) => n.id));
+      for (const n of table.notes()) {
+        if (indexed.has(n.id)) continue;
+        const path = placedPath(n.id);
+        if (path !== null && (await this.text.read(n.id)) === undefined) {
+          candidates.set(n.id, path);
+        }
+      }
+    }
+    for (const id of await this.createdHere(candidates.keys())) candidates.delete(id);
+    return candidates;
+  }
+
+  /** True when the note is placed here, has no text here, and this copy did not place it (`NoteAbsence`). */
+  async isAbsent(id: NoteId): Promise<boolean> {
+    const { table } = await this.names();
+    const e = table.get(id);
+    if (!e || e.id !== id || e.object !== 'note') return false;
+    const path = table.path(id);
+    if (path === null || !this.#holdsText(path)) return false;
+    if (this.rawWorking) {
+      if ((await this.absentRecorded()).has(id)) return true;
+      if ((await this.text.stat(id)) !== undefined) return false;
+    } else if ((await this.text.read(id)) !== undefined) return false;
+    return !(await this.createdHere([id])).has(id);
+  }
+
+  /** The `text-absent` error for a note, saying what the person can do. */
+  absentError(path: string, doing: 'read' | 'save' | 'delete'): EngineError {
+    const why =
+      'its name came through sync but its text has not: a note over 2 MB does not sync and stays on the device that has it, or the text has not arrived yet (sync again)';
+    const what =
+      doing === 'read'
+        ? `the text of ${path} is not on this device`
+        : doing === 'save'
+          ? `${path} cannot be saved here: this device never had its text, so saving would replace a version it has not seen`
+          : `${path} cannot be deleted here: this device never had its text, and the device that has it would lose it unseen`;
+    return new EngineError('text-absent', `${what}; ${why}`, path);
+  }
+
+  /**
+   * A working folder's file at an absent note's path, as the stored form it
+   * reads back to; undefined when there is none.
+   */
+  async strayFile(id: NoteId): Promise<string | undefined> {
+    const raw = this.rawWorking;
+    if (!raw || !(await this.absentRecorded()).has(id)) return undefined;
+    const path = await raw.pathOf(id);
+    if (path === null) return undefined;
+    const visible = await raw.readFile(path);
+    if (visible === undefined) return undefined;
+    const { table } = await this.names();
+    return readBack(visible, table, id, this.readBackOptions(table)).text;
   }
 
   // --- Config and roles
@@ -371,6 +564,7 @@ export class BrainContext {
     const working = this.working;
     if (!working) return this.text.read(id);
     await this.syncWorking();
+    if ((await this.absentRecorded()).has(id)) return undefined;
     const path = await working.pathOf(id);
     if (path === null) return undefined;
     const visible = await working.readFile(path);
@@ -442,7 +636,14 @@ export class BrainContext {
       this.#excludedFiles = excluded;
       this.#excludedHead = null;
     }
-    const missing = scan.missing.filter((m) => this.roleAt(m.path) !== 'excluded');
+    // A note whose text never reached this device is not missing: it never
+    // had a file here. It is recorded, so that a file made at its path later
+    // is not taken for its text.
+    const absent = await this.findAbsent(scan.missing);
+    await this.#recordAbsent(new Set(absent.keys()));
+    const missing = scan.missing.filter(
+      (m) => this.roleAt(m.path) !== 'excluded' && !absent.has(m.id),
+    );
     const forced = (p: string) => force.some((f) => pathCovers(f, p));
     const adopt = missing.length === 0 ? candidates : candidates.filter(forced);
     const adopted: { id: NoteId; path: string }[] = [];

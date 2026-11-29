@@ -16,6 +16,8 @@ const MESSAGES: Record<engine.EngineErrorCode, string> = {
     'A file there isn’t known to somememos yet. Commit it as a new note, or move it, first.',
   'source-immutable':
     'This note is a source. Sources can’t be changed once they exist; make a memo that quotes it instead.',
+  'text-absent':
+    'This note’s text isn’t on this device yet. A note over 2 MB doesn’t sync: it stays on the device that has it. Otherwise its text hasn’t arrived; sync again.',
   'no-dated-pattern':
     'This second brain has no diary folder. Add a “dated” folder in More → Folder roles to use the diary.',
   'invalid-argument': 'Something in that request wasn’t valid.',
@@ -32,6 +34,13 @@ export function errorMessage(error: unknown): string {
     return 'This device is out of storage space for the app.';
   }
   return `Something went wrong: ${error instanceof Error ? error.message : String(error)}`;
+}
+
+/** The path an engine error names, when it names one. */
+export function errorPath(error: unknown): string | null {
+  if (!engine.isEngineError(error)) return null;
+  const path = (error as { path?: unknown }).path;
+  return typeof path === 'string' ? path : null;
 }
 
 /** The error's code, when it is an engine error. */
