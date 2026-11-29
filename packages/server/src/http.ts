@@ -42,6 +42,12 @@
 //   GET    /api/brains/{b}/blog/slug?slug=                       → { slug, available, taken, problem }
 //   GET    /api/brains/{b}/blog/address?path=                    → { url } (null unless the blog is on and path is a post)
 //
+// Accounts mode (./auth-routes.ts) adds `/auth/…` (sign-in pages and device
+// approval), `GET /api/auth/me`, `POST /api/auth/sign-out`,
+// `POST /api/auth/device[/token]` and `/api/clients…`; there every request
+// is authorized by a session cookie or a client token, brains are resolved
+// within the account, and every record is bound to the authenticated client.
+//
 // `{ref}` is a note id (`n_…`) or a note path (`a/Name.md`, a link's path
 // reaching its note). Text in these routes is **visible** text (links by
 // name); the sync route alone carries the stored form. Every brain route
