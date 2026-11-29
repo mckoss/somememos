@@ -102,9 +102,7 @@ test('the plus sign opens the editor in that folder, and the name becomes a name
   // The name never touched the text.
   expect((await read(page, 'memos/garden/sweet-basil.md')).text).toBe('Pinch the flowers off.');
   await expect(page).toHaveURL(/\/edit\/memos\/garden\/sweet-basil\.md$/);
-  await expect(page.locator('h1.path-title')).toContainText(
-    'Editing memos/garden/sweet-basil.md',
-  );
+  await expect(page.locator('h1.path-title')).toContainText('Editing memos/garden/sweet-basil.md');
   // Editing goes on as for any note.
   await typeAtEnd(page, ' Water at dawn.');
   await page.getByRole('button', { name: 'Save', exact: true }).click();
@@ -288,9 +286,7 @@ test('renaming holds to the rule; a name from before it opens, saves and can be 
   // The old-style note opens and saves exactly as before.
   const old = await read(page, 'memos/Reading list.md');
   await clientGo(page, '/edit/memos/Reading list.md');
-  await expect(page.locator('h1.path-title')).toContainText(
-    'Editing memos/Reading list.md',
-  );
+  await expect(page.locator('h1.path-title')).toContainText('Editing memos/Reading list.md');
   await expect(nameField(page)).toHaveCount(0);
   await page.locator('.cm-content').click();
   await page.keyboard.press('ControlOrMeta+End');
