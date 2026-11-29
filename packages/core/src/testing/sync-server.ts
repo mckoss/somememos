@@ -24,32 +24,44 @@
 //     unplaced note: merged into it the same way;
 //   - placing a note another replica already placed, or that is an alias
 //     (a dangling target claimed twice): `rejected`, `claimed`;
-//   - a name in excluded territory: `rejected`, `excluded`;
+//   - a name in excluded territory, or a record acting on an excluded object
+//     from outside (its object, a link's note, or something inside a folder
+//     it moves, renames or deletes is excluded): `rejected`, `excluded`;
 //   - anything else the table refuses: `rejected`, `invalid`.
 // - `write` ops: applied when `baseHash` is the note's current hash (null:
 //   no text); the same text again is `duplicate`; otherwise `conflict` with the
 //   current hash and text. A write to an existing `source` note is `rejected`,
-//   `source-immutable`; to an excluded note, `rejected`, `excluded`.
+//   `source-immutable`; to an excluded note (or an alias or link of one),
+//   `rejected`, `excluded`, with no text or hash.
 // - `delete` ops: the same base check; deleting text that is already gone is
 //   `duplicate`.
 // - Dependencies: an op on an object whose earlier op in the request failed
 //   (rejected, or a stale write or delete), or whose folder or link target
 //   failed, is `rejected`, `depends-on-rejected`. So a stale delete keeps the
 //   note whole: its delete name record after it is rejected too.
-// - Every failed `write` or `delete` carries the server's current hash and
-//   text (null when it has none), so the copy can take them.
+// - Every other failed `write` or `delete` carries the server's current hash
+//   and text (null when it has none), so the copy can take them.
+// - A placed name is stored only at a path a client can hold (`syncPathProblem`;
+//   for a folder moved or renamed, every path inside it too).
 // - Events and change records are deduplicated by id.
 // - The response holds every name entry, note state, event and change record
 //   after the request's `since` (the copy's own included), and the counter.
 
+import { isMarkdownPath } from '../markdown/paths.js';
 import { createRoleClassifier, type RoleClassifier } from '../markdown/roles.js';
 import { normalizeDanglingKey } from '../markdown/resolve.js';
-import { mergeRecord, type NameRecord } from '../names/records.js';
+import { mergeRecord, newNameProblem, type NameRecord } from '../names/records.js';
 import { NameTable, entryKey } from '../names/table.js';
 import type { BrainConfig } from '../storage/config.js';
 import { contentHash } from '../storage/content.js';
 import type { ChangeInput, EventInput, NoteId, RejectReason } from '../storage/types.js';
-import { conflictName, type SyncOpResult, type SyncResponse } from '../sync/protocol.js';
+import {
+  conflictName,
+  folderPathProblem,
+  syncPathProblem,
+  type SyncOpResult,
+  type SyncResponse,
+} from '../sync/protocol.js';
 import { SyncRequestSchema, issueMessage, parseWith } from '../sync/schema.js';
 
 interface Entry {
@@ -160,6 +172,83 @@ export class ModelSyncServer {
     return { seq, status: 'rejected', reason, ...extra };
   }
 
+  /** The object's path role is excluded (an unplaced note: its name read as a path). */
+  #excludedObject(id: string): boolean {
+    const t = this.table;
+    const entry = t.get(id);
+    if (!entry) return false;
+    const role = (p: string) => this.#classifier.classify(p)?.role ?? null;
+    const path = t.path(entry.id);
+    if (path === null) {
+      if (entry.object !== 'note' || entry.name === null) return false;
+      return role(isMarkdownPath(entry.name) ? entry.name : `${entry.name}.md`) === 'excluded';
+    }
+    if (entry.object === 'folder') return role(`${path}/x.md`) === 'excluded';
+    return role(path) === 'excluded';
+  }
+
+  /** As the real server's `isExcludedRef`: the object (alias resolved), or a link's note, is excluded. */
+  #excludedRef(id: string): boolean {
+    const t = this.table;
+    const resolved = t.resolveAlias(id);
+    if (this.#excludedObject(resolved)) return true;
+    const entry = t.get(resolved);
+    return (
+      entry?.object === 'link' &&
+      typeof entry.target === 'string' &&
+      this.#excludedObject(t.resolveAlias(entry.target))
+    );
+  }
+
+  #holdsExcluded(folder: string): boolean {
+    const stack = [folder];
+    for (let f = stack.pop(); f !== undefined; f = stack.pop()) {
+      for (const c of this.table.children(f)) {
+        if (this.#excludedObject(c.id)) return true;
+        if (c.object === 'folder') stack.push(c.id);
+      }
+    }
+    return false;
+  }
+
+  #touchesExcluded(record: NameRecord): boolean {
+    const t = this.table;
+    if (t.get(record.id) !== undefined) {
+      if (this.#excludedRef(record.id)) return true;
+      const id = t.resolveAlias(record.id);
+      if (t.get(id)?.object === 'folder' && this.#holdsExcluded(id)) return true;
+    }
+    if (typeof record.target === 'string' && this.#excludedRef(record.target)) return true;
+    if (typeof record.into === 'string' && this.#excludedRef(record.into)) return true;
+    return false;
+  }
+
+  /** As the real server: a placed name only at paths a client can hold, a folder's contents included. */
+  #storable(record: NameRecord): boolean {
+    if (record.name === null) return true;
+    if (record.parent === null) return newNameProblem(record.name) === null;
+    const t = this.table;
+    const folder = t.path(t.resolveAlias(record.parent));
+    if (folder === null) return true;
+    const path = folder === '' ? record.name : `${folder}/${record.name}`;
+    if (record.object !== 'folder') return syncPathProblem(`${path}.md`) === null;
+    if (folderPathProblem(path) !== null) return false;
+    const id = t.resolveAlias(record.id);
+    if (t.get(id)?.parent == null) return true;
+    const stack: { id: string; at: string }[] = [{ id, at: path }];
+    for (let f = stack.pop(); f !== undefined; f = stack.pop()) {
+      for (const c of t.children(f.id)) {
+        if (c.name === null) continue;
+        const at = `${f.at}/${c.name}`;
+        if (c.object === 'folder') {
+          if (folderPathProblem(at) !== null) return false;
+          stack.push({ id: c.id, at });
+        } else if (syncPathProblem(`${at}.md`) !== null) return false;
+      }
+    }
+    return true;
+  }
+
   #excludedPath(record: NameRecord): boolean {
     if (record.parent === null || record.name === null) return false;
     const folder = this.table.path(this.table.resolveAlias(record.parent));
@@ -182,7 +271,7 @@ export class ModelSyncServer {
       failed.add(rec.id);
       return this.#rejected(op.seq, 'depends-on-rejected');
     }
-    if (this.#excludedPath(rec)) {
+    if (this.#touchesExcluded(rec) || this.#excludedPath(rec)) {
       failed.add(rec.id);
       return this.#rejected(op.seq, 'excluded');
     }
@@ -233,6 +322,10 @@ export class ModelSyncServer {
         extra.mergedInto = check.existing;
       }
     }
+    if (!this.#storable(applied)) {
+      failed.add(rec.id);
+      return this.#rejected(op.seq, 'invalid');
+    }
     const result = t.apply(applied, next);
     if (!result.ok) {
       failed.add(rec.id);
@@ -255,6 +348,10 @@ export class ModelSyncServer {
       | { seq: number; op: 'delete'; id: string; baseHash: string },
     failed: Set<string>,
   ): Promise<SyncOpResult> {
+    if (this.#excludedRef(op.id)) {
+      failed.add(op.id);
+      return this.#rejected(op.seq, 'excluded');
+    }
     const cur = this.texts.get(op.id);
     const current = { currentHash: cur?.hash ?? null, currentText: cur?.text ?? null };
     if (failed.has(op.id)) return this.#rejected(op.seq, 'depends-on-rejected', current);
@@ -264,10 +361,6 @@ export class ModelSyncServer {
     }
     const path = this.table.path(op.id);
     const role = path === null ? null : (this.#classifier.classify(path)?.role ?? null);
-    if (role === 'excluded') {
-      failed.add(op.id);
-      return this.#rejected(op.seq, 'excluded', current);
-    }
     const curHash = cur?.hash ?? null;
     if (op.op === 'write') {
       if (cur && cur.text === op.text) return { seq: op.seq, status: 'duplicate', hash: cur.hash };

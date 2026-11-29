@@ -4,6 +4,9 @@
 // names revision the client's files were rendered at). Runs inside
 // `BrainService.withBrain`:
 //
+// 0. An op naming anything in excluded territory (by id, by path, or through
+//    a link to an excluded note) refuses the whole set with 403 `excluded`,
+//    before anything about that note is read: no id, path, hash or text.
 // 1. Every write and delete is checked against the notes as they are. A
 //    stale base on any of them refuses the whole set (409, each stale note
 //    with the server's version as visible text, rendered at the names of the
@@ -23,10 +26,11 @@
 //    `names.json`), whose names and note versions take one range of
 //    mutation numbers.
 
-import { engine as coreEngine, names, storage, sync } from '@somememos/core';
+import { engine as coreEngine, markdown, names, storage, sync } from '@somememos/core';
 import type { BrainContext } from './brains.js';
 import { HttpError } from './errors.js';
 import { batchCodes, parseRequest } from './requests.js';
+import { isExcludedRef, subtreePathProblem } from './server-names.js';
 
 /** A change set some op of which the names refused: the request rolls back, and the route answers 409. */
 export class BatchRejected extends Error {
@@ -78,6 +82,35 @@ export async function applyBatch(
       : { stored, hash: await storage.contentHash(stored) };
   };
   const visible = (stored: string | null) => (stored === null ? null : names.render(stored, table));
+
+  // --- 0. Nothing in excluded territory, by any name (see the top of this file).
+  const classifier = markdown.createRoleClassifier(ctx.config.roles);
+  const excludedPath = (path: string) => classifier.classify(path)?.role === 'excluded';
+  const refused = () =>
+    new HttpError(403, 'excluded', 'a change in the set names something excluded from somememos');
+  for (const op of batch.ops) {
+    const id =
+      op.op === 'write' && op.id === undefined
+        ? (then.lookupNote(op.path as string) ?? table.lookupNote(op.path as string))
+        : op.id;
+    if (
+      id !== undefined &&
+      (isExcludedRef(classifier, table, id) || isExcludedRef(classifier, then, id))
+    ) {
+      throw refused();
+    }
+    if (op.op === 'write' && op.path !== undefined && excludedPath(op.path)) throw refused();
+    if (op.op === 'move') {
+      const to = op.to;
+      if (excludedPath(markdown.isMarkdownPath(to) ? to : `${to}/x.md`)) throw refused();
+      // A folder moved takes everything inside it along: each path must still fit.
+      const object = table.get(table.resolveAlias(op.id));
+      if (object?.object === 'folder') {
+        const problem = subtreePathProblem(table, object.id, to.replace(/\/+$/, ''));
+        if (problem !== null) throw new HttpError(400, 'invalid-path', `to: ${problem}`);
+      }
+    }
+  }
 
   // --- 1. Judge every write and delete against the notes as they are.
   const conflicts: sync.BatchConflict[] = [];

@@ -481,15 +481,15 @@
         </div>
         <div>
           <dt>Reads</dt>
-          <dd data-stat="read">{status.events.read ?? 0}</dd>
+          <dd data-stat="read">{status.activity.read}</dd>
         </div>
         <div>
           <dt>Edits</dt>
-          <dd data-stat="edit">{status.events.edit ?? 0}</dd>
+          <dd data-stat="edit">{status.activity.edit}</dd>
         </div>
         <div>
           <dt>Mentions</dt>
-          <dd data-stat="mention">{status.events.mention ?? 0}</dd>
+          <dd data-stat="mention">{status.activity.mention}</dd>
         </div>
         <div>
           <dt>Changes</dt>

@@ -83,7 +83,7 @@ test('documentation screenshots', async ({ page }, info) => {
     const section = page.locator('#sync');
     await section.getByTestId('sync-token').fill(TOKEN);
     await section.getByRole('button', { name: 'Continue' }).click();
-    await section.getByRole('radio', { name: 'A new brain on the server' }).check();
+    await section.getByRole('radio', { name: 'A new second brain on the server' }).check();
     await section.getByTestId('sync-new-name').fill(process.env.DOCS_BRAIN ?? 'garden');
     await section.getByRole('button', { name: 'Next' }).click();
     await expect(section.getByTestId('sync-plan')).toBeVisible();

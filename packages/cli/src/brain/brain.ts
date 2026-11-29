@@ -32,7 +32,6 @@ import { configPath } from '../store/config.js';
 import { brainPaths } from '../store/open.js';
 import type { GlobalOptions } from './args.js';
 import { readCloneRemote, sidecarKind } from '../remote/config.js';
-import { adoptInBulk } from './adopt.js';
 import { type LinkFilesReport, reconcileLinkFiles } from './link-files.js';
 import { CommandError, plural, warn } from './output.js';
 
@@ -451,10 +450,7 @@ export async function withBrain<T>(
       return index;
     },
     async reindex(opts = {}) {
-      // Many new files at once (a first index): one name write, not one each.
-      const bulk = await adoptInBulk({ stores, working, files, config: engine.config, now });
-      const pass = await engine.index(opts.rebuild ? { rebuild: true } : {});
-      const summary = bulk.length > 0 ? { ...pass, adopted: [...bulk, ...pass.adopted] } : pass;
+      const summary = await engine.index(opts.rebuild ? { rebuild: true } : {});
       for (const w of summary.warnings) warn(ctx, w);
       if (!options.json && options.reportUnmatched !== false) {
         for (const line of unmatchedLines(summary.missing, summary.unknown, brain.displayPath)) {

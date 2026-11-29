@@ -42,7 +42,7 @@ test('import a folder, search, and explain a rank', async ({ page }) => {
   await importBrain(page);
   const s = await status(page);
   expect(s.notes.total).toBeGreaterThan(10);
-  expect(s.events.edit).toBeGreaterThan(10);
+  expect(s.activity.edit).toBeGreaterThan(10);
 
   await nav(page, 'Search');
   const box = page.getByRole('searchbox', { name: 'Search your notes' });
@@ -87,7 +87,7 @@ test('hot, trending, neglected and not-written-yet lists', async ({ page }) => {
 
 test('opening a note logs one read', async ({ page }) => {
   await importBrain(page);
-  const before = (await status(page)).events.read ?? 0;
+  const before = (await status(page)).activity.read ?? 0;
   await nav(page, 'Hot');
   const link = page
     .getByRole('list', { name: 'Hot' })
@@ -101,7 +101,7 @@ test('opening a note logs one read', async ({ page }) => {
   await expect(page.getByRole('heading', { name: 'History' })).toBeVisible();
   // Let any background refresh run; it must not log another read.
   await page.waitForTimeout(500);
-  expect((await status(page)).events.read).toBe(before + 1);
+  expect((await status(page)).activity.read).toBe(before + 1);
 });
 
 test('edit, preview, link autocomplete and save', async ({ page }) => {
@@ -112,7 +112,7 @@ test('edit, preview, link autocomplete and save', async ({ page }) => {
   )!;
   await clientGo(page, `/edit/${note.path}`);
   await expect(page.locator('.cm-content')).toBeVisible();
-  const editsBefore = (await status(page)).events.edit ?? 0;
+  const editsBefore = (await status(page)).activity.edit ?? 0;
 
   const name = other.path.split('/').pop()!.replace(/\.md$/, '');
   await typeAtEnd(page, `\n\nSee also [[${name.slice(0, 5)}`);
@@ -142,7 +142,7 @@ test('edit, preview, link autocomplete and save', async ({ page }) => {
   const inserted = saved.text.slice(note.text.length);
   expect(saved.text.startsWith(note.text)).toBe(true);
   expect(inserted).toMatch(/^\n\nSee also \[\[[^\]]+\]\] and \*\*bold\*\* words\.$/);
-  expect((await status(page)).events.edit).toBe(editsBefore + 1);
+  expect((await status(page)).activity.edit).toBe(editsBefore + 1);
   const log = await engineCall<{ message: string | null }[]>(page, 'log', { note: note.path });
   expect(log[0]?.message).toBe('update add a see-also link');
 });

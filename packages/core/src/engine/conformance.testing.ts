@@ -107,7 +107,12 @@ export function describeEngineConformance(
 ): void {
   const timeout = options.timeout ?? 60_000;
   const seeds = options.seeds ?? [1, 7];
-  const runs = options.runs ?? 12;
+  // `SOMEMEMOS_SYNC_RUNS=500` runs the generated properties at a higher count.
+  const envRuns = Number(
+    (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env
+      .SOMEMEMOS_SYNC_RUNS ?? Number.NaN,
+  );
+  const runs = Number.isSafeInteger(envRuns) && envRuns > 0 ? envRuns : (options.runs ?? 12);
 
   describe(`engine conformance: ${name}`, () => {
     const hosts: EngineHost[] = [];
@@ -1871,6 +1876,10 @@ export function describeEngineConformance(
             : 'property: two replicas through the model server end with the same names, text and scores',
           { timeout: timeout * 6 },
           async () => {
+            // A reset sends the names again only from a store that can make
+            // them pending again (the optional `unsettleNames`). A store that
+            // never syncs as a copy (pg-store: the server's own log) has none.
+            if (withReset && !(await brain()).stores.events.unsettleNames) return;
             const pool = ['alpha', 'beta', 'gamma', 'delta'];
             const folders = ['memos', 'memos/p', 'memos/q'];
             const command = fc.record({

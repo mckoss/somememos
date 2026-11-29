@@ -5,7 +5,7 @@
 // sends it back as `asOf`). The engine keeps its own local revisions in
 // pg-store's `NameStore`; `revisionAt` maps a mutation number onto them.
 
-import { markdown, names, storage } from '@somememos/core';
+import { markdown, names, storage, sync } from '@somememos/core';
 import { HttpError } from './errors.js';
 
 /** The server's name table and the accepted entries it was built from. */
@@ -53,9 +53,70 @@ export function isExcludedObject(
 }
 
 /**
+ * True when `id` leads to excluded territory in `view`: the object (an alias
+ * resolved) is excluded, or it is a link whose note is. Anything that is
+ * true for must be refused without its text, hash, name or path.
+ */
+export function isExcludedRef(
+  classifier: markdown.RoleClassifier,
+  view: names.NameView,
+  id: string,
+): boolean {
+  const resolved = view.resolveAlias(id);
+  if (isExcludedObject(classifier, view, resolved)) return true;
+  const entry = view.get(resolved);
+  if (entry?.object === 'link' && typeof entry.target === 'string') {
+    return isExcludedObject(classifier, view, view.resolveAlias(entry.target));
+  }
+  return false;
+}
+
+/** True when the folder `id` holds an excluded object anywhere inside it. */
+export function holdsExcluded(
+  classifier: markdown.RoleClassifier,
+  view: names.NameView,
+  id: string,
+): boolean {
+  const stack = [id];
+  for (let f = stack.pop(); f !== undefined; f = stack.pop()) {
+    for (const c of view.children(f)) {
+      if (isExcludedObject(classifier, view, c.id)) return true;
+      if (c.object === 'folder') stack.push(c.id);
+    }
+  }
+  return false;
+}
+
+/**
+ * Why moving or renaming the placed object `id` to `path` would give it or
+ * anything inside it a path no client can hold (`sync.syncPathProblem`:
+ * too long, a segment too long), or null. `path` is its new path (a note's
+ * with `.md`).
+ */
+export function subtreePathProblem(view: names.NameView, id: string, path: string): string | null {
+  const entry = view.get(id);
+  if (!entry) return null;
+  if (entry.object !== 'folder') return sync.syncPathProblem(path);
+  const own = sync.folderPathProblem(path);
+  if (own !== null) return own;
+  const stack: { id: string; at: string }[] = [{ id, at: path }];
+  for (let f = stack.pop(); f !== undefined; f = stack.pop()) {
+    for (const c of view.children(f.id)) {
+      if (c.name === null) continue;
+      const at = `${f.at}/${c.name}`;
+      const problem =
+        c.object === 'folder' ? sync.folderPathProblem(at) : sync.syncPathProblem(`${at}.md`);
+      if (problem !== null) return problem;
+      if (c.object === 'folder') stack.push({ id: c.id, at });
+    }
+  }
+  return null;
+}
+
+/**
  * True when a name entry must not leave the server (PLAN.md section 4: "the
  * server leaves excluded objects out of `names`"): its object is excluded
- * now, or the record put it in excluded territory.
+ * now, or the record put it in excluded territory (a link: or its note is).
  */
 export function isExcludedEntry(
   classifier: markdown.RoleClassifier,
@@ -63,9 +124,10 @@ export function isExcludedEntry(
   entry: { readonly record: names.NameRecord; readonly mutation: number | null },
 ): boolean {
   const id = entry.record.id;
-  if (isExcludedObject(classifier, table, id)) return true;
+  // A link whose note is excluded is that note's second name: it stays here too.
+  if (isExcludedRef(classifier, table, id)) return true;
   if (entry.mutation === null) return false;
-  return isExcludedObject(classifier, table.asOf(entry.mutation), id);
+  return isExcludedRef(classifier, table.asOf(entry.mutation), id);
 }
 
 /** A name entry as sync and `names?since=` send it. */

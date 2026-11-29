@@ -35,7 +35,9 @@ import { dirName, baseName, isMarkdownPath, stripMd } from '../markdown/paths.js
 import { normalizeDanglingKey } from '../markdown/resolve.js';
 import { ROOT_FOLDER_ID, derivedId } from '../names/ids.js';
 import {
+  MAX_DANGLING_NAME_BYTES,
   createFolderRecord,
+  newNameProblem,
   createNoteRecord,
   deleteRecord,
   moveRecord,
@@ -208,10 +210,28 @@ function entryId(seed: string): string {
   return ENTRY_PREFIX + derivedId('note', `somememos-v1-entry\0${seed}`).slice(2);
 }
 
+const LONE_SURROGATES = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+
+/** `s` cut to at most `max` UTF-8 bytes, at a code point. */
+function cutToBytes(s: string, max: number): string {
+  const encoder = new TextEncoder();
+  if (encoder.encode(s).length <= max) return s;
+  let out = '';
+  let bytes = 0;
+  for (const ch of s) {
+    const n = encoder.encode(ch).length;
+    if (bytes + n > max) break;
+    out += ch;
+    bytes += n;
+  }
+  return out;
+}
+
 /** A name version 2 can place: invalid characters replaced, never empty. */
 function placeableName(name: string): string {
-  if (validateName(name) === null) return name;
+  if (validateName(name) === null && newNameProblem(name) === null) return name;
   let out = name
+    .replace(LONE_SURROGATES, '\ufffd')
     .normalize('NFC')
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u001f\u007f:/]/g, '-')
@@ -222,12 +242,16 @@ function placeableName(name: string): string {
 
 /** A name an unplaced note may have. */
 function unplacedName(name: string): string {
-  if (validateDanglingName(name) === null) return name;
-  const out = name
-    .normalize('NFC')
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u001f\u007f]/g, ' ')
-    .trim();
+  if (validateDanglingName(name) === null && newNameProblem(name) === null) return name;
+  const out = cutToBytes(
+    name
+      .replace(LONE_SURROGATES, '\ufffd')
+      .normalize('NFC')
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\u0000-\u001f\u007f]/g, ' ')
+      .trim(),
+    MAX_DANGLING_NAME_BYTES,
+  ).trim();
   return out === '' ? 'untitled' : out;
 }
 
@@ -421,7 +445,16 @@ export function convertV1(input: ConvertV1Input): ConvertV1Result {
       historySkipped++;
       continue;
     }
-    if (!moveTo(s.id, s.place, s.time, s.seed)) historySkipped++;
+    if (moveTo(s.id, s.place, s.time, s.seed)) continue;
+    historySkipped++;
+    // A note whose first place is taken (by a note a same-second rename has
+    // not moved out yet, say) still exists from its first time: unplaced,
+    // under its name, until a later rename or the final state places it.
+    // Without this, a note that is not current would never be created, and
+    // its events would name an id the table does not hold.
+    if (s.order === 0 && s.place.placed && table.get(s.id) === undefined) {
+      emit(createNoteRecord(s.id, null, unplacedName(s.place.name)), s.time, `${s.seed}\0unplaced`);
+    }
   }
 
   // The final state at `now`: unplace whatever is not where it ends, then

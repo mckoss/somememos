@@ -396,6 +396,35 @@ export class BrainRepo {
     return info;
   }
 
+  /**
+   * For each of `paths`, the latest commit at or before `head` that changed
+   * it (absent: none did). One `git log` for all of them.
+   */
+  async lastChanged(head: string, paths: readonly string[]): Promise<Map<string, string>> {
+    const found = new Map<string, string>();
+    if (paths.length === 0) return found;
+    if (!isCommitId(head)) throw new GitError('bad commit id');
+    const wanted = new Set(paths);
+    const out = await this.git([
+      'log',
+      '--no-decorate',
+      '--format=%x01%H',
+      '--name-only',
+      head,
+      '--',
+      ...wanted,
+    ]);
+    for (const record of out.split('\x01')) {
+      const [commit, ...files] = record.split('\n');
+      if (!commit) continue;
+      for (const f of files) {
+        if (wanted.has(f) && !found.has(f)) found.set(f, commit);
+      }
+      if (found.size === wanted.size) break;
+    }
+    return found;
+  }
+
   /** Runs `git gc --auto` (cheap when there is nothing to do). */
   async maintain(): Promise<void> {
     await this.git(['gc', '--auto', '--quiet']);

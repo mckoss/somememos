@@ -76,7 +76,8 @@ import { convertBrain } from './convert.js';
 import { BrainRepo, type CommitInput, type StagedChange } from './git.js';
 import { NeedsLockError, createGitTextStore, noteOfFile, snapshotTextStore } from './git-text.js';
 import { NAMES_FILE, namesFileOf, serializeNamesFile } from './names-file.js';
-import { revisionAt, serverNames, type ServerNames } from './server-names.js';
+import { NamesCache } from './names-cache.js';
+import { revisionAt, type ServerNames } from './server-names.js';
 import { TransactionPool } from './tx-pool.js';
 
 export { NeedsLockError } from './git-text.js';
@@ -226,6 +227,8 @@ export class BrainService {
   private readonly now: () => number;
   /** Brains known to be in log format 2 (a conversion never goes back). */
   private readonly format2 = new Set<string>();
+  /** The server's names per brain (./names-cache.ts). */
+  readonly namesCache = new NamesCache();
 
   constructor(options: BrainServiceOptions) {
     this.options = options;
@@ -445,7 +448,8 @@ export class BrainService {
     await ensureMigrated(this.options.pool);
     await this.ensureConverted(owner, id);
     const now = this.now();
-    return this.tx.run(async (client) => {
+    let published: (() => void) | null = null;
+    const done = await this.tx.run(async (client) => {
       await this.lock(client, id);
       const row = await this.brainRow(client, id);
       if (!row || row.owner_id !== owner) {
@@ -488,7 +492,9 @@ export class BrainService {
           values: readonly unknown[] = [],
         ) => (await client.query<R>(sql, values as unknown[])).rows;
         const counter = async () => this.counter(id);
-        const names = () => serverNames(stores.events);
+        const session = this.namesCache.session(id, stores.events, q);
+        const names = () => session.names();
+        published = session.publish;
         const ctx: BrainContext = {
           brainId: id,
           get engine() {
@@ -510,7 +516,7 @@ export class BrainService {
           names,
           revisionAt: async (asOf) => revisionAt(stores, await names(), asOf, await counter()),
           commitChanges: (input, mutations) =>
-            this.commitChanges(id, repo, stores, text, input, mutations),
+            this.commitChanges(id, repo, stores, text, names, input, mutations),
           numberEntries: async () => {
             crossed ||= (await this.stampNames(id)).crossed500;
             crossed ||= (await this.stampEntries(id)).crossed500;
@@ -526,7 +532,7 @@ export class BrainService {
           }
         }
         crossed ||= (await this.stampNames(id)).crossed500;
-        await this.commitLeftovers(id, repo, stores, text, clientId, now);
+        await this.commitLeftovers(id, repo, stores, text, names, clientId, now);
         crossed ||= (await this.stampEntries(id)).crossed500;
         const head = await repo.head();
         if (head !== recorded) {
@@ -545,6 +551,9 @@ export class BrainService {
         throw error;
       }
     });
+    // Committed: what the request read and added may now serve other requests.
+    (published as (() => void) | null)?.();
+    return done;
   }
 
   /**
@@ -603,7 +612,12 @@ export class BrainService {
           throw new NeedsLockError('a read-only request cannot commit');
         };
         const counter = () => this.counter(id);
-        const names = () => serverNames(stores.events);
+        const q = async <R extends pg.QueryResultRow>(
+          sql: string,
+          values: readonly unknown[] = [],
+        ) => (await client.query<R>(sql, values as unknown[])).rows;
+        const session = this.namesCache.session(id, stores.events, q);
+        const names = () => session.names();
         const ctx: BrainContext = {
           brainId: id,
           engine,
@@ -614,10 +628,7 @@ export class BrainService {
           useConfig: refuse,
           now,
           readOnly: true,
-          query: async <R extends pg.QueryResultRow>(
-            sql: string,
-            values: readonly unknown[] = [],
-          ) => (await client.query<R>(sql, values as unknown[])).rows,
+          query: q,
           counter,
           names,
           revisionAt: async (asOf) => revisionAt(stores, await names(), asOf, await counter()),
@@ -625,7 +636,10 @@ export class BrainService {
           numberEntries: refuse,
         };
         const result = await fn(ctx);
-        return { result, mutation: await counter() };
+        const at = { result, mutation: await counter() };
+        // A read-only snapshot holds only committed entries.
+        session.publish();
+        return at;
       });
     } catch (error) {
       const code = (error as { code?: unknown }).code;
@@ -659,12 +673,13 @@ export class BrainService {
     repo: BrainRepo,
     stores: storage.Stores,
     text: storage.NoteTextStore,
+    names: () => Promise<ServerNames>,
     input: CommitInput,
     mutations: ReadonlyMap<string, number> = new Map(),
   ): Promise<CommittedChanges | null> {
     // Names first: names.json says what the commit's notes are called.
     await this.stampNames(brainId);
-    const { table, entries } = await serverNames(stores.events);
+    const { table, entries } = await names();
     const file = join(repo.dir, NAMES_FILE);
     if (entries.length > 0 || existsSync(file)) {
       const last = entries.at(-1)?.mutation ?? 0;
@@ -714,6 +729,7 @@ export class BrainService {
     repo: BrainRepo,
     stores: storage.Stores,
     text: storage.NoteTextStore,
+    names: () => Promise<ServerNames>,
     clientId: string,
     now: number,
   ): Promise<void> {
@@ -729,7 +745,7 @@ export class BrainService {
       { client: string; message: string | null; time: string; notes: string } | undefined;
     const author = change?.client ?? clientId;
     const n = Number(change?.notes ?? 0);
-    await this.commitChanges(brainId, repo, stores, text, {
+    await this.commitChanges(brainId, repo, stores, text, names, {
       author,
       time: Math.min(change ? Number(change.time) : now, now),
       message:

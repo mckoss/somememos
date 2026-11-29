@@ -1,6 +1,6 @@
 // `somememos status`: what the brain holds, what is uncommitted, and the config in effect.
 
-import type { engine, storage } from '@somememos/core';
+import type { engine, storage, timescore } from '@somememos/core';
 import {
   GLOBAL_OPTIONS_HELP,
   brainOptions,
@@ -60,7 +60,10 @@ export interface StatusRecord {
   notes: { total: number } & Record<storage.NoteRole, number>;
   sections: number;
   dangling: number;
+  /** Log entries by kind, name records included. */
   events: Record<storage.LogKind, number>;
+  /** Activity events only (reads, edits, mentions) and their total: what "no activity" means. */
+  activity: Record<timescore.EventKind, number> & { total: number };
   changes: number;
   /** Notes changed and not committed, with their paths. */
   uncommitted: engine.NoteName[];
@@ -100,7 +103,7 @@ function formatStatus(r: StatusRecord, show: (path: string) => string = (p) => p
   const lines = [
     `brain: ${r.root}`,
     `notes: ${r.notes.total} (memo ${r.notes.memo}, dated ${r.notes.dated}, source ${r.notes.source}, blog ${r.notes.blog}); ${plural(r.sections, 'section')}; ${plural(r.dangling, 'dangling link target')}`,
-    `events: ${r.events.edit} edit, ${r.events.mention} mention, ${r.events.read} read; ${plural(r.events.name, 'name record')}; ${plural(r.changes, 'change record')}`,
+    `events: ${r.activity.edit} edit, ${r.activity.mention} mention, ${r.activity.read} read; ${plural(r.events.name, 'name record')}; ${plural(r.changes, 'change record')}`,
     `folded: through ${r.fold.cursor} of ${r.fold.lastSeq}`,
   ];
   if (r.uncommitted.length === 0) lines.push('uncommitted: none');
@@ -163,6 +166,7 @@ export const statusCommand: Command = {
           ...status,
           notes: { ...status.notes },
           events: { ...status.events },
+          activity: { ...status.activity },
           fold: { ...status.fold },
           names: { ...status.names },
           config: { ...status.config },

@@ -6,7 +6,12 @@ import { wikiLinkSpans } from '../markdown/links.js';
 import { hasNonMarkdownExtension } from '../markdown/paths.js';
 import { PathResolver, danglingDisplay, normalizeDanglingKey } from '../markdown/resolve.js';
 import { idGenerator, isNoteId, type IdGenerator } from './ids.js';
-import { createNoteRecord, validateDanglingName, type NameRecord } from './records.js';
+import {
+  createNoteRecord,
+  newNameProblem,
+  validateDanglingName,
+  type NameRecord,
+} from './records.js';
 import type { NameSnapshot, NameView } from './table.js';
 
 /** The prefix of a link target in stored form. */
@@ -229,7 +234,7 @@ export function resolveTarget(view: NameView, target: string, source: string): T
   const bound = cache.firstDangling.get(r.key);
   if (bound !== undefined) return { kind: 'id', id: bound, how: 'dangling', ambiguous: false };
   const name = danglingDisplay(target);
-  if (validateDanglingName(name) !== null) return { kind: 'keep' };
+  if (validateDanglingName(name) !== null || newNameProblem(name) !== null) return { kind: 'keep' };
   return { kind: 'new', key: r.key, name };
 }
 

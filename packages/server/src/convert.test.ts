@@ -51,6 +51,8 @@ async function writeV1Brain(pool: pg.Pool, dataDir: string, brainId: string) {
   await runGit(repo.dir, ['mv', 'memos/lamp.md', 'memos/lantern.md']);
   put('memos/lantern.md', LANTERN);
   put('memos/harbor.md', HARBOR_2);
+  // A file no client could have sent (not markdown): the conversion leaves it where it is.
+  put('attachments/kiln.txt', 'cone six\n');
   await repo.stageAll();
   const g2 = await repo.commit({ author: 'phone', time: T + 500, message: 'update rename' }, T);
 
@@ -205,7 +207,7 @@ describePg('converting a version 1 brain', () => {
         `server|${CONVERSION_MESSAGE}`,
       );
       expect([...(await repo.listTree(head)).keys()].sort()).toEqual(
-        [`${harbor}.md`, `${lantern}.md`, NAMES_FILE, V1_PATHS_FILE].sort(),
+        [`${harbor}.md`, `${lantern}.md`, NAMES_FILE, V1_PATHS_FILE, 'attachments/kiln.txt'].sort(),
       );
       const stored = await runGit(repo.dir, ['show', `${head}:${harbor}.md`]);
       expect(stored).toMatch(

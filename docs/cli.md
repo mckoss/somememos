@@ -20,7 +20,7 @@ git clone https://github.com/mckoss/somememos.git
 cd somememos
 npm ci
 npm run build
-npx somememos --version          # 0.5.0
+npx somememos --version          # the version in the root package.json
 ```
 
 `npx somememos` works from inside the checkout. To run it from anywhere, link the binary onto your `PATH`, for example `ln -s "$PWD/packages/cli/bin/somememos.js" ~/.local/bin/somememos`.
@@ -383,7 +383,7 @@ To work in a particular folder instead, connect it once:
 $ export SOMEMEMOS_TOKEN=…
 $ mkdir ~/garden-remote && cd ~/garden-remote
 $ somememos connect https://brain.example.com garden
-connected ~/garden-remote to brain garden on https://brain.example.com (server 0.5.0)
+connected ~/garden-remote to brain garden on https://brain.example.com (server <version>)
   config: ~/garden-remote/.somememos/config.json (no token stored; it comes from $SOMEMEMOS_TOKEN)
 next: cd ~/garden-remote; somememos hot; somememos search <words>; somememos read <path>; edit; somememos commit -m "<why>"
 ```
@@ -460,6 +460,8 @@ restored memos/compost-tea.md to 57b05b293f78
 
 The third column is the client that made the change: a random client id for a CLI or web app, or `server` for a change made through the API directly. Give `restore` the commit hash from `history` (a prefix is enough; names such as `HEAD` are refused).
 
+A deleted note has no path any more, but it keeps its id, and its history stays. Name it by id (from `history --json`, or the `notes` of `log --json`): `somememos history n_4k2m8q1z7c3x9v5b`, then `somememos restore n_4k2m8q1z7c3x9v5b <commit>` brings it back at its last path, with the same id.
+
 ## Offline copies: clone and sync
 
 `clone` makes a full local-mode copy of a brain on a server, with its notes as ordinary files and its whole event log, so every local command works offline. Folder roles come from the server.
@@ -476,13 +478,15 @@ Work as in local mode (edit, `commit`, `mv`, `ln`, `rm`), then `sync` to push wh
 ```
 $ somememos status
 ...
-sync: brain garden on https://brain.example.com; last synced 2026-11-27 11:42; to push: 1 note, 1 event, 1 change record (somememos sync)
+sync: brain garden on https://brain.example.com; last synced 2026-11-27 11:42; to push: 1 note, 0 name records, 1 event, 1 change record (somememos sync)
 
 $ somememos sync
 synced with brain garden on https://brain.example.com: pushed 1 change (1 applied), 1 event, 1 change record; received 0 name records, 0 notes, 0 events, 0 change records
 ```
 
-A note changed both here and on the server is a conflict: the server's version stays, and yours is kept beside it as a new note, `<name>.conflict-<client>-<date>.md`. Merge it by hand and delete the conflict file. A rename to a name already taken on the server, or a folder moved inside itself, is refused: the server's name stays, and `sync` says which.
+A note changed both here and on the server is a conflict: the server's version stays, and yours is kept beside it as a new note, `<name>.conflict-<client>-<date>.md`. Merge it by hand and delete the conflict file. A rename to a name already taken on the server, or a folder moved inside itself, is refused: the server's name stays, and `sync` says which. A new note whose file name another copy gave a folder (a note `willow.md` and a folder `willow.md`) cannot be both: the server keeps the folder and gives the note a conflict name, which every copy then uses.
+
+A note over 2 MB stays in this copy only: `sync` names it (`tooLarge` in `--json`, with its id and path). Its name still reaches the server, so other copies see a note with no text; split it, or delete it with `somememos rm`, to tidy that up.
 
 A brain that began on this machine can be pushed to a server with `somememos sync --server <url> --brain-id <id>` once. The brain must already exist on the server and declare the same folder roles.
 
@@ -602,7 +606,7 @@ Put it outside the checkout. Then follow [An existing folder of notes](#an-exist
 ## Known limitations
 
 - **Remote mode and `clone` need a server that speaks protocol 2**, the release this CLI belongs to. An older server is refused plainly, with a message to update.
-- **A move, or a link made to a note, records a change for the notes it touched**, and that change also covers an uncommitted edit of theirs, so the edit is recorded with the move's message instead of the one you give `commit` later.
+- **A note too large to sync** (over 2 MB) is known to other copies by name only: they list it with no text until it is split or deleted.
 - **In environment-variable remote mode, `hot` and `search` print absolute paths** into `~/somememos/<brain id>/` instead of brain-relative paths. `read` accepts either form, so it works, but the output is long.
 - **The default `eval` compares two settings that are identical on orientation cases** (see above), so its first table never shows a difference.
 - **`history` names clients by their random id**, which says little about who made a change.

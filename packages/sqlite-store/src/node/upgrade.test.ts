@@ -192,6 +192,49 @@ describe('converting a version 1 events.sqlite', () => {
     expect(itemOf('e12')).toBe(idOf('memos/x.md'));
     expect(itemOf('e05')).toBe(storage.v1NoteId('memos/gone.md'));
     expect(itemOf('e06')).toBe(storage.v1NoteId('tea cosy'));
+
+    // Every event and change record names a note the converted table holds.
+    await storage.refreshNames(s.events, s.names);
+    const table = await storage.namesAt(s.names);
+    for (const e of events as storage.StoredEvent[]) {
+      expect(table.get(e.item)?.object, e.id).toBe('note');
+    }
+    for (const c of await s.events.changes()) {
+      for (const n of [...c.notes, ...(c.conflictOf ? [c.conflictOf] : [])]) {
+        expect(table.get(n)?.object, c.id).toBe('note');
+      }
+    }
+  });
+
+  it('makes a note for every event even when its history cannot be replayed whole', async () => {
+    // d becomes a and c becomes d in one second, and c is read later; none
+    // of it is current. Replaying history cannot place c's note at its first
+    // name; it must exist all the same.
+    writeBrain({
+      events: [
+        ev('s2', 'rename', 'notes/d.md', 0, 'memos/a.md'),
+        ev('s3', 'read', 'memos/c.md', 2),
+        ev('s1', 'rename', 'memos/c.md', 0, 'notes/d.md'),
+      ],
+    });
+    const s = keep(
+      createSqliteStores({
+        events: openDb('events.sqlite'),
+        index: openDb('index.sqlite'),
+        now: () => NOW,
+        v1: { paths: [] },
+      }),
+    );
+    await storage.refreshNames(s.events, s.names);
+    const table = await storage.namesAt(s.names);
+    const events = (await s.events.readAfter(0)).filter(
+      (e) => e.kind !== 'name',
+    ) as storage.StoredEvent[];
+    expect(events.map((e) => e.item)).toEqual([storage.v1NoteId('memos/c.md')]);
+    expect(table.get(storage.v1NoteId('memos/c.md'))).toMatchObject({
+      object: 'note',
+      parent: null,
+    });
   });
 
   it('keeps seqs, turns renames into name entries, maps change records, and keeps v1 tables', async () => {

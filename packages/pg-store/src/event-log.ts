@@ -254,6 +254,15 @@ export async function insertChangeNotes(
   );
 }
 
+/**
+ * `storage.EventLog` over Postgres. It leaves out the optional
+ * `unsettleNames`: its only caller is the engine's `resetSync`, run by a copy
+ * (the web app, a CLI clone) that forgets its sync state to sync with another
+ * server. A Postgres store is the server's own log, where accepted entries
+ * are the brain's history; the server never resets sync and has no route
+ * that reaches `resetSync`, and the engine skips the step when a store has
+ * no `unsettleNames`.
+ */
 export class PgEventLog implements storage.EventLog {
   private readonly db: BrainDb;
   private readonly clock: () => number;
@@ -519,21 +528,26 @@ export class PgNameStore implements storage.NameStore {
     const at = revision ?? (await this.head());
     if (at === 0) return [];
     if (!Number.isSafeInteger(at)) throw new RangeError(`names revision ${at} is not stored`);
+    // One range scan, then the parent links walked here. (A recursive query
+    // walking them in Postgres took seconds on a brain with 5,000 revisions
+    // whenever the planner chose a scan per step.)
     const { rows } = await this.db.original<RevisionRow>(
-      `WITH RECURSIVE c AS (
-         SELECT ${REVISION_COLUMNS} FROM name_revisions WHERE brain_id = $1 AND revision = $2
-         UNION ALL
-         SELECT r.revision, r.parent, r.entry, r.record
-         FROM name_revisions r JOIN c ON r.brain_id = $1 AND r.revision = c.parent
-       )
-       SELECT ${REVISION_COLUMNS} FROM c ORDER BY revision`,
+      `SELECT ${REVISION_COLUMNS} FROM name_revisions
+       WHERE brain_id = $1 AND revision <= $2::float8 ORDER BY revision`,
       [this.db.brainId, at],
     );
-    const root = rows[0];
-    if (!root || root.parent !== 0) {
-      throw new RangeError(`names revision ${root ? root.parent : at} is not stored`);
+    const byRevision = new Map(rows.map((r) => [Number(r.revision), r]));
+    const out: RevisionRow[] = [];
+    for (let r = byRevision.get(at); r;) {
+      out.push(r);
+      const parent = Number(r.parent);
+      if (parent === 0) break;
+      const next = byRevision.get(parent);
+      if (!next) throw new RangeError(`names revision ${parent} is not stored`);
+      r = next;
     }
-    return rows.map(toRevision);
+    if (out.length === 0) throw new RangeError(`names revision ${at} is not stored`);
+    return out.reverse().map(toRevision);
   }
 
   async revisionsAfter(after: number): Promise<storage.NameRevision[]> {

@@ -13,6 +13,7 @@ import { normalizeDanglingKey } from '../markdown/resolve.js';
 import { isNoteId, isObjectId } from '../names/ids.js';
 import {
   createLinkRecord,
+  createNoteRecord,
   deleteRecord,
   moveRecord,
   renameRecord,
@@ -247,6 +248,16 @@ export function createEngine(options: EngineOptions): Engine {
     };
   }
 
+  /** A link whose note is excluded is that note's second name: it is not changed from outside. */
+  const refuseExcludedLink = (view: NameView, link: { readonly target?: string }): void => {
+    if (
+      typeof link.target === 'string' &&
+      ctx.isExcludedObject(view, view.resolveAlias(link.target))
+    ) {
+      throw new EngineError('excluded', 'that path is excluded from somememos', null);
+    }
+  };
+
   /** An object (note, folder or link) named by id or path. */
   const resolveObject = (view: NameView, ref: string): string => {
     if (typeof ref === 'string' && isObjectId(ref)) {
@@ -446,11 +457,25 @@ export function createEngine(options: EngineOptions): Engine {
     if (found) {
       if (found.notePath === null) {
         // An unplaced note by id (a dangling target or a deleted note): only
-        // a path places it.
-        throw new EngineError('not-found', 'that note has no folder; save it by path', ref);
+        // a path places it, given as `placeAt` (a restore), keeping its id.
+        if (opts.placeAt === undefined) {
+          throw new EngineError('not-found', 'that note has no folder; save it by path', ref);
+        }
+        if (ctx.isExcludedObject(table, found.id)) {
+          throw new EngineError('excluded', 'that path is excluded from somememos', null);
+        }
+        path = normalizeNotePath(opts.placeAt);
+        const folders = ensureFolders(table, markdown.dirName(path), ctx.newId);
+        if (!folders.ok) throw nameError(folders.rejection, path);
+        createRecords = [
+          ...folders.records,
+          createNoteRecord(found.id, folders.folder, markdown.stripMd(markdown.baseName(path))),
+        ];
+        id = found.id;
+      } else {
+        id = found.id;
+        path = found.notePath;
       }
-      id = found.id;
-      path = found.notePath;
     } else {
       path = normalizeNotePath(ref);
       const c = ctx.createRecords(table, path);
@@ -724,6 +749,7 @@ export function createEngine(options: EngineOptions): Engine {
           throw new EngineError('not-found', `nothing at ${from}`, from);
         }
         const object = current.object;
+        if (object === 'link') refuseExcludedLink(table, current);
         const fromPath = table.path(id) as string;
         if (object !== 'folder') ctx.roleOf(fromPath);
         const toPath = object === 'folder' ? normalizeFolderPath(to) : normalizeNotePath(to);
@@ -849,6 +875,9 @@ export function createEngine(options: EngineOptions): Engine {
         if (!entry || entry.object !== 'folder') {
           throw new EngineError('not-found', `no folder at ${ref}`, ref);
         }
+        if (ctx.isExcludedObject(table, id)) {
+          throw new EngineError('excluded', 'that path is excluded from somememos', null);
+        }
         const path = table.path(id) as string;
         if (table.children(id).length > 0) {
           throw new EngineError('not-empty', `the folder ${path} is not empty`, path);
@@ -878,6 +907,8 @@ export function createEngine(options: EngineOptions): Engine {
         const note = resolveNote(table, noteRef);
         if (note.notePath === null)
           throw new EngineError('not-found', 'that note has no folder', noteRef);
+        // No second name for an excluded note (named by id, its path was not checked).
+        ctx.roleOf(note.notePath);
         const linkPath = normalizeNotePath(path);
         ctx.roleOf(linkPath);
         const folders = ensureFolders(table, markdown.dirName(linkPath), ctx.newId);
@@ -906,7 +937,12 @@ export function createEngine(options: EngineOptions): Engine {
         const entry = table.get(id);
         if (!entry || entry.object !== 'link')
           throw new EngineError('not-found', `no link at ${linkRef}`, linkRef);
+        refuseExcludedLink(table, entry);
         const note = resolveNote(table, noteRef);
+        if (note.notePath !== null) ctx.roleOf(note.notePath);
+        else if (ctx.isExcludedObject(table, note.id)) {
+          throw new EngineError('excluded', 'that path is excluded from somememos', null);
+        }
         return linkChange(
           'retargeted',
           [retargetRecord(entry, note.id)],
@@ -924,6 +960,7 @@ export function createEngine(options: EngineOptions): Engine {
         const entry = table.get(id);
         if (!entry || entry.object !== 'link')
           throw new EngineError('not-found', `no link at ${linkRef}`, linkRef);
+        refuseExcludedLink(table, entry);
         return linkChange(
           'unlinked',
           [deleteRecord(entry)],

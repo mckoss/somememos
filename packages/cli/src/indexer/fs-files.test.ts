@@ -7,18 +7,10 @@ import { mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'n
 import { join } from 'node:path';
 import { storage } from '@somememos/core';
 import { describeEngineConformance } from '@somememos/core/testing/engine';
-import fc from 'fast-check';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { tempDir } from '../brain/testing.js';
 import { openBrainStores } from '../store/index.js';
 import { createFsFileStore, findRespellTemps } from './fs-files.js';
-
-// A fixed seed: the suite's two-replica property finds a failure in core on
-// some seeds (two replicas creating one note name with one new dangling
-// target end with different stored forms; it fails the same way on core's
-// memory working folder), which is core's to fix. Fixed here so this suite
-// stays deterministic meanwhile.
-fc.configureGlobal({ seed: 5 });
 
 describeEngineConformance(
   'cli (sqlite files, file system working folder)',

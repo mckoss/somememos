@@ -2,7 +2,7 @@
 
 The web app is somememos for people: an installable app for a phone or a desktop browser that keeps your whole second brain on the device. Search, the hot, trending and neglected views, reading and editing all work with no network. Connecting to a server is optional and adds sync between devices and a public blog.
 
-The screenshots on this page show an invented second brain. Some predate permanent ids (version 0.7) and are out of date: `phone-note.png` has no **Other names** or **Folder** section, and there is no screenshot yet of the Folders page, the folder rename confirmation or the upgrade notice.
+The screenshots on this page show an invented second brain, taken from the app with `docs/scripts/screenshots.spec.ts` (the header shows the version they were taken with). There is no screenshot yet of the Folders page, a note's **Other names**, the folder rename confirmation or the upgrade notice.
 
 ## Getting the app
 
@@ -152,6 +152,7 @@ In **More → Sync**:
    - an empty device with an existing second brain **downloads** it and takes its folder roles;
    - a device with notes and a new second brain **creates** it with this device's roles and **uploads** the notes;
    - when both sides have notes, it explains that both sets will be combined and that a note that differs on both sides is kept twice, and asks before going ahead.
+   - a device that last synced with a different second brain says so ("last synced with …") and asks before connecting; its notes, their names and their activity then go to the new one, where same-name folders are merged and a taken note name gets a conflict name, as between two devices.
 
 ![The connect plan on a phone](images/phone-sync-plan.png)
 

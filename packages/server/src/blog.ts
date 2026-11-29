@@ -22,9 +22,11 @@
 //   replaced (`publicText`): one of the snapshot's published posts becomes
 //   `post:<its key>`, which `BlogSnapshot.link` resolves (shown by the
 //   post's current name); anything else (a draft, a private note, a
-//   dangling target, an id the commit does not know) becomes the note's
-//   bare name as the commit's names spell it, which resolves to nothing and
-//   shows as plain text: never its folder, path, id or content.
+//   dangling target, an id the commit does not know) becomes plain text that
+//   resolves to nothing: the link's own label when it has one, else the
+//   note's bare name as the names of the post's own latest version spell it
+//   (what its author saw when saving it), never a name the note got later,
+//   and never its folder, path, id or content.
 // - Nothing here touches the engine: no events are logged and no score
 //   changes.
 //
@@ -235,13 +237,16 @@ const POST_TARGET = 'post:';
  * `stored` with every `id:` link target replaced by `replace(id)` (see the
  * top of this file); headings, labels and everything else kept.
  */
-export function publicText(stored: string, replace: (id: string) => string): string {
+export function publicText(
+  stored: string,
+  replace: (id: string, span: markdown.WikiLinkSpan) => string,
+): string {
   let out = '';
   let last = 0;
   for (const span of markdown.wikiLinkSpans(stored)) {
     const id = names.idFromTarget(span.target);
     if (id === null) continue;
-    out += stored.slice(last, span.targetStart) + replace(id);
+    out += stored.slice(last, span.targetStart) + replace(id, span);
     last = span.targetEnd;
   }
   return out + stored.slice(last);
@@ -449,36 +454,72 @@ export class PublicBlogs {
     });
     if (kept.length === 0) return EMPTY;
 
-    // First and latest version times, from versions the recorded commit includes.
-    const { rows } = await this.options.pool.query<{ note: string; first: string; last: string }>(
-      `SELECT note,
-              (array_agg(commit ORDER BY mutation ASC))[1] AS first,
-              (array_agg(commit ORDER BY mutation DESC))[1] AS last
+    // First version times from the version table (a converted brain's
+    // versions reach back before its conversion); the latest version is the
+    // last commit at or before the recorded one that changed the post's file
+    // (a commit that renamed something has no note version, so the version
+    // table alone cannot bound it).
+    const { rows } = await this.options.pool.query<{ note: string; first: string }>(
+      `SELECT note, (array_agg(commit ORDER BY mutation ASC))[1] AS first
        FROM note_versions
        WHERE brain_id = $1 AND note = ANY($2::text[]) AND hash IS NOT NULL
-         AND mutation <= (SELECT max(mutation) FROM note_versions WHERE brain_id = $1 AND commit = $3)
        GROUP BY note`,
-      [brainId, kept.map((k) => k.c.id), commit],
+      [brainId, kept.map((k) => k.c.id)],
     );
-    const info = await repo.commitInfo([commit, ...rows.flatMap((r) => [r.first, r.last])]);
+    const lastOf = await repo.lastChanged(
+      commit,
+      kept.map((k) => noteFile(k.c.id)),
+    );
+    const versions = new Map(
+      kept.map((k) => [
+        k.c.id,
+        {
+          first: rows.find((r) => r.note === k.c.id)?.first,
+          last: lastOf.get(noteFile(k.c.id)),
+        },
+      ]),
+    );
+    const info = await repo.commitInfo([
+      commit,
+      ...[...versions.values()].flatMap((v) => [v.first, v.last].filter((c) => c !== undefined)),
+    ]);
     const headTime = info.get(commit)?.time ?? 0;
     const timeOf = (c: string | undefined) => (c ? info.get(c)?.time : undefined) ?? headTime;
-    const versions = new Map(rows.map((r) => [r.note, r]));
 
-    // Links in public form: a published post by its key, anything else by its bare name.
+    // The names as of each post's latest version (what its author saw when saving it).
+    const namesAt = new Map<string, Promise<names.NameView>>();
+    const tableAt = (at: string | undefined): Promise<names.NameView> => {
+      if (at === undefined || at === commit) return Promise.resolve(table);
+      let p = namesAt.get(at);
+      if (!p) {
+        p = repo
+          .readAt([{ commit: at, path: NAMES_FILE }])
+          .then(([t]) =>
+            t === undefined ? new names.NameTable() : tableOfNamesFile(parseNamesFile(t)),
+          );
+        namesAt.set(at, p);
+      }
+      return p;
+    };
+
+    // Links in public form: a published post by its key; anything else by
+    // the link's label, else its bare name as the post's own version spelled it.
     const byId = new Map(kept.map((k) => [k.c.id, k.c]));
-    const bareName = (id: string): string => {
-      const entry = table.get(id);
-      return entry && entry.object === 'note' && entry.name !== null ? entry.name : '';
-    };
-    const target = (id: string) => {
-      const post = byId.get(table.resolveAlias(id));
-      return post ? `${POST_TARGET}${post.key}` : bareName(id);
-    };
-    const spelled = (id: string) => byId.get(table.resolveAlias(id))?.name ?? bareName(id);
     const posts = new Map<string, PublicPost>();
     for (const { c, text } of kept) {
       const v = versions.get(c.id);
+      const then = await tableAt(v?.last);
+      const bareName = (id: string, span: markdown.WikiLinkSpan): string => {
+        if (span.alias !== undefined && span.alias.trim() !== '') return span.alias.trim();
+        const entry = then.get(then.resolveAlias(id));
+        return entry && entry.object === 'note' && entry.name !== null ? entry.name : '';
+      };
+      const target = (id: string, span: markdown.WikiLinkSpan) => {
+        const post = byId.get(table.resolveAlias(id));
+        return post ? `${POST_TARGET}${post.key}` : bareName(id, span);
+      };
+      const spelled = (id: string, span: markdown.WikiLinkSpan) =>
+        byId.get(table.resolveAlias(id))?.name ?? bareName(id, span);
       const hash = createHash('sha256').update(text, 'utf8').digest('hex');
       const post = makePost(c, publicText(text, target), publicText(text, spelled), hash, {
         first: timeOf(v?.first),
