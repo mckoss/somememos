@@ -107,16 +107,34 @@ const infoOf = (r: ClientRow): ClientInfo => ({
   expiresAt: num(r.expires_at),
 });
 
-/** A client name as given: trimmed, control characters removed, at most `MAX_CLIENT_NAME`. */
+/**
+ * Characters a name never keeps because they show nothing or change how the
+ * text around them shows: format characters (`\p{Cf}`: bidi overrides and
+ * isolates, zero-width spaces and joiners, the byte-order mark, soft
+ * hyphens), line and paragraph separators, surrogates, private-use and
+ * unassigned code points, and the fillers that render as blanks.
+ */
+const INVISIBLE =
+  /[\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Co}\p{Cn}\u115f\u2800\u3164\uffa0]|\u034f|\u1160|\u17b4|\u17b5/gu;
+
+/**
+ * A client or machine name as given: control characters (C0, DEL and C1)
+ * become spaces, invisible characters (`INVISIBLE`) are removed, runs of
+ * white space become one space, trimmed, at most `MAX_CLIENT_NAME`
+ * characters. Every name that enters (device start, approval, rename, a
+ * copied token) goes through it.
+ */
 export function cleanClientName(name: string): string {
-  return (
-    name
-      // eslint-disable-next-line no-control-regex
-      .replace(/[\u0000-\u001f\u007f]/g, ' ')
+  return [
+    ...name
+      .replace(/\p{Cc}/gu, ' ')
+      .replace(INVISIBLE, '')
       .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, MAX_CLIENT_NAME)
-  );
+      .trim(),
+  ]
+    .slice(0, MAX_CLIENT_NAME)
+    .join('')
+    .trim();
 }
 
 /** A browser client's name, from its user agent: "Firefox on Mac", "Safari on iPhone", … */

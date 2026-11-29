@@ -4,12 +4,59 @@
 import { names } from '@somememos/core';
 import { describe, expect, it } from 'vitest';
 import { ADA, GRACE, accountsServer, setCookie } from './accounts-env.testing.js';
+import { cleanClientName } from './accounts.js';
 import { safeReturn } from './auth-routes.js';
 import { loadServerConfig } from './config.js';
 import { describePg } from './test-env.testing.js';
 
 const DAY = 86400;
 const NOTE = names.generateId('note');
+
+describe('client and machine names (finding 9)', () => {
+  it('drops format characters, C1 controls and other invisible characters', () => {
+    expect(cleanClientName('ada-laptop\u200b \u202eevil-box\u202c')).toBe('ada-laptop evil-box');
+    expect(cleanClientName('a\u0085b\u009fc')).toBe('a b c');
+    expect(cleanClientName('\u2066x\u2069\ufeff\u00ad\u2028y\u3164')).toBe('xy');
+    expect(cleanClientName('Hermes on the Mac mini 🦉')).toBe('Hermes on the Mac mini 🦉');
+    expect(cleanClientName('Zoë’s phone')).toBe('Zoë’s phone');
+    expect([...cleanClientName('🦉'.repeat(150))]).toHaveLength(100);
+  });
+});
+
+describePg('names that enter through every route (finding 9)', () => {
+  it('cleans the machine name, the approved name, a rename and a copied token’s name', async () => {
+    const s = await accountsServer();
+    const ada = await s.signIn(ADA);
+    const sneaky = 'ada-laptop\u200b \u202eevil-box\u202c';
+    const start = await s.fetch('POST', '/api/auth/device', { body: { machine: sneaky } });
+    const page = await s.fetch('GET', `/auth/device?code=${start.body.userCode}`, {
+      as: { session: ada },
+    });
+    expect(page.status).toBe(200);
+    expect(page.text).not.toMatch(/[\u200b\u202e\u202c]/);
+    expect(page.text).toContain('ada-laptop evil-box');
+    // An approved name that is nothing but invisible characters falls back to the machine's.
+    const approved = await s.fetch('POST', '/auth/device', {
+      as: { session: ada },
+      form: { code: start.body.userCode, decision: 'approve', name: '\u200b\u2066', days: '90' },
+    });
+    expect(approved.status).toBe(200);
+    expect(approved.text).not.toMatch(/[\u200b\u2066\u202e]/);
+    const made = await s.api('POST', '/api/clients', { session: ada }, { name: `copy\u202e1` });
+    expect(made.body.client.name).toBe('copy1');
+    const renamed = await s.api(
+      'POST',
+      `/api/clients/${made.body.client.id}/rename`,
+      { session: ada },
+      { name: 'new\u200dname\u0085' },
+    );
+    expect(renamed.body.name).toBe('newname');
+    const poll = await s.fetch('POST', '/api/auth/device/token', {
+      body: { deviceCode: start.body.deviceCode },
+    });
+    expect(poll.body.client.name).toBe('ada-laptop evil-box');
+  });
+});
 
 describe('the return path (finding 8)', () => {
   it('percent-encodes what is outside printable ASCII, and refuses what cannot be encoded', () => {

@@ -20,7 +20,13 @@
 //   POST /api/clients                   → a token to copy, shown once     (session only)
 //   POST /api/clients/{id}/rename|renew|revoke                           (session only)
 
-import { type Accounts, DEFAULT_TOKEN_DAYS, TOKEN_DAYS, type TokenDays } from './accounts.js';
+import {
+  type Accounts,
+  DEFAULT_TOKEN_DAYS,
+  TOKEN_DAYS,
+  type TokenDays,
+  cleanClientName,
+} from './accounts.js';
 
 import { approvalPage, codeEntryPage, messagePage } from './auth-pages.js';
 import {
@@ -405,7 +411,7 @@ export class AuthRoutes {
     if (!(TOKEN_DAYS as readonly number[]).includes(days)) {
       return messagePage(400, 'Not understood', 'Choose 30, 90 or 365 days.');
     }
-    const name = (form.get('name') ?? '').trim() || found.machine;
+    const name = cleanClientName(form.get('name') ?? '') || found.machine;
     const done = await this.accounts.decideDevice(account.id, code, {
       approve: true,
       name,
@@ -415,7 +421,7 @@ export class AuthRoutes {
     return messagePage(
       200,
       'Approved',
-      `"${name.slice(0, 100)}" can now finish signing in, and its token works for ${days} days. You can close this page.`,
+      `"${name}" can now finish signing in, and its token works for ${days} days. You can close this page.`,
     );
   }
 
