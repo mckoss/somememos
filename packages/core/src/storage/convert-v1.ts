@@ -421,7 +421,16 @@ export function convertV1(input: ConvertV1Input): ConvertV1Result {
       historySkipped++;
       continue;
     }
-    if (!moveTo(s.id, s.place, s.time, s.seed)) historySkipped++;
+    if (moveTo(s.id, s.place, s.time, s.seed)) continue;
+    historySkipped++;
+    // A note whose first place is taken (by a note a same-second rename has
+    // not moved out yet, say) still exists from its first time: unplaced,
+    // under its name, until a later rename or the final state places it.
+    // Without this, a note that is not current would never be created, and
+    // its events would name an id the table does not hold.
+    if (s.order === 0 && s.place.placed && table.get(s.id) === undefined) {
+      emit(createNoteRecord(s.id, null, unplacedName(s.place.name)), s.time, `${s.seed}\0unplaced`);
+    }
   }
 
   // The final state at `now`: unplace whatever is not where it ends, then

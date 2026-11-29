@@ -113,8 +113,30 @@ function v1Resolve(item: string, time: number): string {
   return current;
 }
 
+/**
+ * A log whose replayed history cannot place one note at its first name: d
+ * becomes a and c becomes d in one second, and c is read later. Nothing of
+ * it is current. Every event must still name a note the table holds.
+ */
+const SWAP_LOG: V1Event[] = [
+  { id: 's2', kind: 'rename', item: 'notes/d.md', to: 'memos/a.md', time: T },
+  { id: 's3', kind: 'read', item: 'memos/c.md', time: T + 2 },
+  { id: 's1', kind: 'rename', item: 'memos/c.md', to: 'notes/d.md', time: T },
+];
+
+interface V1Fixture {
+  readonly log: readonly V1Event[];
+  readonly changes: typeof CHANGES;
+  readonly texts: Readonly<Record<string, string>>;
+}
+const FIXTURE: V1Fixture = { log: LOG, changes: CHANGES, texts: TEXTS };
+
 /** Writes a version 1 brain with raw SQL in the version 1 shapes. */
-async function writeV1Brain(pool: pg.Pool, brainId: string): Promise<void> {
+async function writeV1Brain(
+  pool: pg.Pool,
+  brainId: string,
+  { log: LOG, changes: CHANGES, texts: TEXTS }: V1Fixture = FIXTURE,
+): Promise<void> {
   const q = (text: string, values: unknown[] = []) => query(pool, text, values);
   await q(
     `INSERT INTO brains (brain_id, created_at, event_seq, change_seq, mutation_seq)
@@ -190,6 +212,7 @@ async function writeV1Brain(pool: pg.Pool, brainId: string): Promise<void> {
 let pool: pg.Pool;
 const brain = newBrainId('v1');
 const other = newBrainId('v1-other');
+const swap = newBrainId('v1-swap');
 
 describePg('converting a version 1 brain', () => {
   beforeAll(async () => {
@@ -200,6 +223,7 @@ describePg('converting a version 1 brain', () => {
     );
     await writeV1Brain(pool, brain);
     await writeV1Brain(pool, other);
+    await writeV1Brain(pool, swap, { log: SWAP_LOG, changes: [], texts: {} });
     expect((await migrate(pool)).applied).toEqual([6]);
   }, 60_000);
 
@@ -208,7 +232,7 @@ describePg('converting a version 1 brain', () => {
       pool,
       `SELECT brain_id, log_format FROM brains ORDER BY brain_id`,
     );
-    expect(rows.map((r) => r.log_format)).toEqual([1, 1]);
+    expect(rows.map((r) => r.log_format)).toEqual([1, 1, 1]);
     await expect(createPgStores({ pool, brainId: brain, now: () => NOW })).rejects.toThrow(
       storage.MigrationRequiredError,
     );
@@ -301,6 +325,13 @@ describePg('converting a version 1 brain', () => {
         const table = new names.NameTable();
         for (const n of named) expect(table.apply(n.record, n.mutation as number).ok).toBe(true);
         for (const path of Object.keys(TEXTS)) expect(table.path(ids[path] as string)).toBe(path);
+        // Every event and change record names a note the table holds.
+        for (const e of events) expect(table.get(e.item)?.object, e.id).toBe('note');
+        for (const c of await s.events.changes()) {
+          for (const n of [...c.notes, ...(c.conflictOf ? [c.conflictOf] : [])]) {
+            expect(table.get(n)?.object, c.id).toBe('note');
+          }
+        }
         expect(table.path(storage.v1NoteId('ember plan'))).toBeNull();
         expect(table.path(storage.v1NoteId('memos/old.md'))).toBeNull();
 
@@ -409,6 +440,27 @@ describePg('converting a version 1 brain', () => {
     // Only notes it has text for are written to the text store (here, the one given).
     const text = await createPgTextStore({ pool, brainId: other });
     expect((await text.list()).map((e) => e.id)).toEqual([r.ids['memos/harbor.md']]);
+  });
+});
+
+describePg('converting a version 1 brain whose history cannot be replayed whole', () => {
+  it('still makes a note for every event', async () => {
+    const r = await convertBrainV1(pool, swap, { now: NOW, paths: [], texts: new Map() });
+    if (!r.converted) throw new Error('not converted');
+    const s = await createPgStores({ pool, brainId: swap, now: () => NOW });
+    try {
+      const named = await s.events.names();
+      const table = new names.NameTable();
+      for (const n of named) expect(table.apply(n.record, n.mutation as number).ok).toBe(true);
+      const events = (await s.events.readAfter(0)).filter(
+        (e) => e.kind !== 'name',
+      ) as storage.StoredEvent[];
+      expect(events.map((e) => e.item)).toEqual([storage.v1NoteId('memos/c.md')]);
+      for (const e of events) expect(table.get(e.item)).toMatchObject({ object: 'note' });
+      expect(r.report).toMatchObject({ notes: 3, placed: 0, unplaced: 3 });
+    } finally {
+      await s.close();
+    }
   });
 });
 

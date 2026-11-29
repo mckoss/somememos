@@ -24,6 +24,8 @@ import { createMemoryStores } from './memory.js';
 import { refreshNames } from './names.js';
 
 const NOW = 1_800_000_000;
+/** Cases for the main property; `SOMEMEMOS_CONVERT_RUNS=5000` runs more. */
+const RUNS = Number(process.env.SOMEMEMOS_CONVERT_RUNS ?? 1000);
 const ITEMS = ['memos/a.md', 'memos/b.md', 'memos/c.md', 'some key', 'notes/d.md', 'Other Key'];
 
 /**
@@ -105,6 +107,17 @@ const draftArb: fc.Arbitrary<Draft> = fc.oneof(
   },
 );
 
+const changeArb = fc.record({
+  time: timeArb,
+  paths: fc.subarray(
+    ITEMS.filter((i) => i.endsWith('.md')),
+    { minLength: 1 },
+  ),
+  conflictOf: fc.option(fc.constantFrom(...ITEMS.filter((i) => i.endsWith('.md'))), {
+    nil: null,
+  }),
+});
+
 const toLog = (drafts: readonly Draft[], seed: number): V1LogEntry[] =>
   drafts.map((d, i) => {
     // Ids in no relation to the order.
@@ -150,10 +163,22 @@ describe('convertV1', () => {
           fc.subarray(ITEMS.filter((i) => i.endsWith('.md'))),
           fc.integer({ min: 0, max: 1_000_000 }),
           fc.constantFrom(0, 3600),
-          async (drafts, current, seed, window) => {
+          fc.array(changeArb, { maxLength: 4 }),
+          async (drafts, current, seed, window, changeDrafts) => {
             const log = toLog(drafts, seed);
             renamed += log.filter((e) => e.kind === 'rename').length;
-            const { result, stores } = await load({ log, paths: current, now: NOW }, window);
+            const changes: V1Change[] = changeDrafts.map((c, i) => ({
+              id: `ch-${i}`,
+              time: c.time,
+              client: 'laptop',
+              message: c.conflictOf === null ? null : V1_CONFLICT_COPY_MESSAGE + c.conflictOf,
+              op: null,
+              paths: c.paths,
+            }));
+            const { result, stores } = await load(
+              { log, changes, paths: current, now: NOW },
+              window,
+            );
             const v1 = v1Scores(log, window);
             // Each final version 1 item is one note, and the scores agree.
             const mapped = new Map<string, ItemScores<string>>();
@@ -179,11 +204,27 @@ describe('convertV1', () => {
             }
             expect(result.table.notes().length).toBe(current.length);
             expect(result.report.renamed).toEqual([]);
-            // Every event and change names a note the table knows.
+            // Every event and change names a note the table knows, and every
+            // final version 1 item is a note in it (placed or not).
+            expect(result.events.length).toBe(log.filter((e) => e.kind !== 'rename').length);
             for (const e of result.events) expect(result.table.get(e.item)?.object).toBe('note');
+            for (const ch of result.changes) {
+              for (const n of ch.notes) expect(result.table.get(n)?.object).toBe('note');
+              if (ch.conflictOf !== null) {
+                expect(result.table.get(ch.conflictOf)?.object).toBe('note');
+              }
+            }
+            for (const item of v1.keys()) {
+              expect(result.table.get(v1NoteId(item))?.object).toBe('note');
+            }
+            expect(result.report.notes).toBe(result.report.placed + result.report.unplaced);
+            expect(result.table.notes().length + result.table.unplacedNotes().length).toBe(
+              result.report.notes,
+            );
             // Converting the same data in another order gives the same notes and names.
             const again = convertV1({
               log: shuffle(log, seed),
+              changes,
               paths: shuffle(current, seed),
               now: NOW,
             });
@@ -194,7 +235,7 @@ describe('convertV1', () => {
             );
           },
         ),
-        { numRuns: 200 },
+        { numRuns: RUNS },
       );
       expect(renamed).toBeGreaterThan(0);
     },
@@ -228,6 +269,29 @@ describe('convertV1', () => {
     expect(result.table.path(result.ids['memos/a.md'] as string)).toBe('memos/a.md');
     expect(result.table.path(result.ids['memos/b.md'] as string)).toBe('memos/b.md');
     expectScoresClose(byId, new Map([...v1Scores(log)].map(([k, v]) => [v1NoteId(k), v])));
+  });
+
+  it('creates a note whose first place is still taken in its second, so its events have a note', async () => {
+    // d becomes a and c becomes d in one second (c's rename replayed first,
+    // while d is still taken, so it is skipped); c is read later. In history
+    // c's note would start at memos/c.md, which the note renamed from c (now
+    // d) never left. Nothing is current, so the final state places
+    // nothing: c's note must still exist, unplaced.
+    const T = NOW - 3;
+    const log: V1LogEntry[] = [
+      { id: 'r2', kind: 'rename', item: 'notes/d.md', to: 'memos/a.md', time: T, client: 'c' },
+      { id: 'e1', kind: 'read', item: 'memos/c.md', time: T + 2, client: 'c' },
+      { id: 'r1', kind: 'rename', item: 'memos/c.md', to: 'notes/d.md', time: T, client: 'c' },
+    ];
+    const { result, stores } = await load({ log, paths: [], now: NOW });
+    const c = result.idOf('memos/c.md');
+    expect(result.events.map((e) => e.item)).toEqual([c]);
+    expect(result.table.get(c)).toMatchObject({ object: 'note', parent: null, name: 'c' });
+    expect(result.report).toMatchObject({ notes: 3, placed: 0, unplaced: 3 });
+    expectScoresClose(
+      await stores.scores.getAll(),
+      new Map([...v1Scores(log)].map(([k, v]) => [v1NoteId(k), v])),
+    );
   });
 
   it('carries a dangling key over to the note made from it, and keeps a dangling one unplaced', async () => {
