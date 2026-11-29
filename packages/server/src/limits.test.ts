@@ -5,6 +5,7 @@
 import { randomBytes } from 'node:crypto';
 import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { names } from '@somememos/core';
 import { expect, it } from 'vitest';
 import { ADA, accountsServer } from './accounts-env.testing.js';
 import { ORPHAN_REF_PREFIX, runGit } from './git.js';
@@ -64,6 +65,55 @@ describePg('limits per account', () => {
     expect(titles.body.notes).toHaveLength(1);
     expect(await runGit(dir, ['status', '--porcelain'])).toBe('');
   }, 120_000);
+
+  it('limits the events an account stores, over all its brains', async () => {
+    const s = await accountsServer({ limits: { events: 100 } });
+    const ada = await s.signIn(ADA);
+    const t = s.now() - 5;
+    // Events about a note the server has not seen yet are fine: sync order can deliver them first.
+    const unseen = names.generateId('note');
+    const sync = (brain: string, from: number, n: number) =>
+      s.api(
+        'POST',
+        `/api/brains/${brain}/sync`,
+        { session: ada },
+        {
+          since: 0,
+          client: 'ada-copy',
+          events: Array.from({ length: n }, (_, i) => ({
+            id: `ev-${brain}-${from + i}`,
+            kind: 'read',
+            item: unseen,
+            time: t,
+            client: 'ada-copy',
+          })),
+        },
+      );
+    const count = async () =>
+      (
+        await s.pool.query<{ n: number }>(
+          "SELECT count(*)::int AS n FROM events WHERE kind <> 'name'",
+        )
+      ).rows[0]!.n;
+    expect((await sync('main', 0, 60)).status).toBe(200);
+    const over = await sync('main', 60, 50);
+    expect(over.status).toBe(403);
+    expect(over.body.error.code).toBe('limit-exceeded');
+    expect(over.body.error.message).toMatch(/100 stored events/);
+    expect(await count()).toBe(60);
+    // Sending the same events again stores nothing new, so it is never over a limit.
+    expect((await sync('main', 0, 60)).status).toBe(200);
+    expect((await s.api('POST', '/api/brains', { session: ada }, { id: 'second' })).status).toBe(
+      201,
+    );
+    expect((await sync('second', 0, 41)).status).toBe(403);
+    expect((await sync('second', 0, 40)).status).toBe(200);
+    expect(await count()).toBe(100);
+    const { rows } = await s.pool.query<{ n: number }>(
+      'SELECT sum(usage_events)::int AS n FROM server_brains',
+    );
+    expect(rows[0]!.n).toBe(100);
+  }, 60_000);
 
   it('holds a limit when several brains of one account are written at once', async () => {
     const s = await accountsServer({ limits: { notes: 1 } });

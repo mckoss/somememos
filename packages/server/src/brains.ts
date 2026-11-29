@@ -141,9 +141,11 @@ interface Usage {
   readonly notes: number;
   readonly names: number;
   readonly bytes: number;
+  /** Stored events (name entries are counted as `names`). */
+  readonly events: number;
 }
 
-const USAGE_KEYS = ['notes', 'names', 'bytes'] as const;
+const USAGE_KEYS = ['notes', 'names', 'bytes', 'events'] as const;
 
 /** What a brain held when a request began (unmeasured: nothing). */
 function usageOf(row: BrainRow): Usage {
@@ -151,8 +153,12 @@ function usageOf(row: BrainRow): Usage {
     notes: Number(row.usage_notes ?? 0),
     names: Number(row.usage_names ?? 0),
     bytes: Number(row.usage_bytes ?? 0),
+    events: Number(row.usage_events ?? 0),
   };
 }
+
+/** The brain's stored events now, during a request. */
+type EventCounter = () => Promise<number>;
 
 /** Runs before a commit's files are staged, with the accepted name records; throws to refuse. */
 type CommitGuard = (acceptedNames: number) => Promise<void>;
@@ -298,6 +304,7 @@ interface BrainRow {
   usage_notes: string | null;
   usage_names: string | null;
   usage_bytes: string | null;
+  usage_events: string | null;
 }
 
 export class BrainService {
@@ -536,7 +543,7 @@ export class BrainService {
 
   private async brainRow(client: pg.PoolClient, id: string): Promise<BrainRow | undefined> {
     const { rows } = await client.query<BrainRow>(
-      `SELECT owner_id, config, git_head, usage_notes, usage_names, usage_bytes
+      `SELECT owner_id, config, git_head, usage_notes, usage_names, usage_bytes, usage_events
        FROM server_brains WHERE brain_id = $1`,
       [id],
     );
@@ -612,6 +619,7 @@ export class BrainService {
       await this.recover(repo, recorded);
       // Everything numbered above this belongs to this request (it holds the lock).
       const start = await this.counter(id);
+      const events = owner === OWNER_ID ? null : await this.eventCounter(client, id, row);
       try {
         const config = storage.parseBrainConfig({ ...JSON.parse(row.config), clientId });
         const stores = await createPgStores({
@@ -658,6 +666,7 @@ export class BrainService {
                 await this.checkLimits(client, owner, id, row, {
                   ...(await this.workingUsage(text)),
                   names: accepted,
+                  events: await (events as EventCounter)(),
                 });
               };
         const ctx: BrainContext = {
@@ -718,7 +727,8 @@ export class BrainService {
         }
         if (owner !== OWNER_ID) {
           const accepted = (await names()).entries.length;
-          await this.measure(client, owner, id, row, repo, head, recorded, accepted);
+          const stored = await (events as EventCounter)();
+          await this.measure(client, owner, id, row, repo, head, recorded, accepted, stored);
           if (auth !== null && head !== recorded) {
             await client.query(
               'UPDATE clients SET last_change_at = $2, last_change_brain = $3 WHERE client_id = $1',
@@ -963,6 +973,7 @@ export class BrainService {
     head: string | null,
     recorded: string | null,
     names: number,
+    events: number,
   ): Promise<void> {
     const before = usageOf(row);
     let { notes, bytes } = before;
@@ -976,19 +987,54 @@ export class BrainService {
         bytes += size;
       }
     }
-    const after: Usage = { notes, names, bytes };
-    if (unmeasured || row.usage_names === null || USAGE_KEYS.some((k) => after[k] !== before[k])) {
+    const after: Usage = { notes, names, bytes, events };
+    if (
+      unmeasured ||
+      row.usage_names === null ||
+      row.usage_events === null ||
+      USAGE_KEYS.some((k) => after[k] !== before[k])
+    ) {
       await client.query(
-        `UPDATE server_brains SET usage_notes = $2, usage_names = $3, usage_bytes = $4
+        `UPDATE server_brains SET usage_notes = $2, usage_names = $3, usage_bytes = $4, usage_events = $5
          WHERE brain_id = $1`,
-        [brainId, after.notes, after.names, after.bytes],
+        [brainId, after.notes, after.names, after.bytes, after.events],
       );
     }
     await this.checkLimits(client, owner, brainId, row, after);
   }
 
+  /**
+   * Counts the brain's stored events (not name entries) during a request:
+   * what it held when the request began (`usage_events`, counted once when
+   * unmeasured) plus the rows the request has added since (seq is per brain
+   * and has no gaps, so they are the rows past the first seq).
+   */
+  private async eventCounter(
+    client: pg.PoolClient,
+    brainId: string,
+    row: BrainRow,
+  ): Promise<EventCounter> {
+    const count = async (where: string, seq: number) => {
+      const { rows } = await client.query<{ n: string }>(
+        `SELECT count(*) AS n FROM events WHERE brain_id = $1 AND kind <> 'name' AND ${where}`,
+        [brainId, seq],
+      );
+      return Number(rows[0]?.n ?? 0);
+    };
+    const { rows } = await client.query<{ s: string }>(
+      'SELECT coalesce(max(seq), 0) AS s FROM events WHERE brain_id = $1',
+      [brainId],
+    );
+    const first = Number(rows[0]?.s ?? 0);
+    let base = row.usage_events === null ? null : Number(row.usage_events);
+    return async () => {
+      base ??= await count('seq <= $2', first);
+      return base + (await count('seq > $2', first));
+    };
+  }
+
   /** What the working tree is about to store: notes with text and their bytes (git's blob sizes). */
-  private async workingUsage(text: storage.NoteTextStore): Promise<Omit<Usage, 'names'>> {
+  private async workingUsage(text: storage.NoteTextStore): Promise<Pick<Usage, 'notes' | 'bytes'>> {
     let notes = 0;
     let bytes = 0;
     for (const entry of await text.list()) {
@@ -1022,7 +1068,7 @@ export class BrainService {
     ]);
     const { rows } = await client.query<Record<keyof Usage, string>>(
       `SELECT coalesce(sum(usage_notes), 0) AS notes, coalesce(sum(usage_names), 0) AS names,
-              coalesce(sum(usage_bytes), 0) AS bytes
+              coalesce(sum(usage_bytes), 0) AS bytes, coalesce(sum(usage_events), 0) AS events
        FROM server_brains WHERE owner_id = $1 AND brain_id <> $2`,
       [owner, brainId],
     );
@@ -1031,6 +1077,7 @@ export class BrainService {
       notes: [limits.notes, 'notes'],
       names: [limits.nameRecords, 'name records'],
       bytes: [limits.bytes, 'bytes of note text'],
+      events: [limits.events, 'stored events'],
     };
     for (const k of grew) {
       const [max, what] = limit[k];

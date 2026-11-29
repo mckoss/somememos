@@ -21,6 +21,7 @@
 //   SOMEMEMOS_OWNER_EMAIL      optional: the account with this verified address adopts
 //                              the brains a single-user server left (no owner).
 //   SOMEMEMOS_LIMIT_BRAINS, SOMEMEMOS_LIMIT_NOTES, SOMEMEMOS_LIMIT_NAME_RECORDS, SOMEMEMOS_LIMIT_BYTES,
+//   SOMEMEMOS_LIMIT_EVENTS,
 //   SOMEMEMOS_LIMIT_REQUESTS, SOMEMEMOS_LIMIT_AUTH_REQUESTS   per-account limits and the
 //                              per-address limit of the sign-in endpoints (`DEFAULT_LIMITS`).
 //   SOMEMEMOS_SESSION_MAX_DAYS optional: a session's absolute lifetime in days (default 180),
@@ -55,6 +56,8 @@ export interface Limits {
   readonly nameRecords: number;
   /** Bytes of note text stored, over all the account's brains. */
   readonly bytes: number;
+  /** Stored events (reads, edits, …; not name records), over all the account's brains. */
+  readonly events: number;
   /** API requests per minute per account. */
   readonly requestsPerMinute: number;
   /** Requests per minute per address to the sign-in and device endpoints. */
@@ -66,6 +69,7 @@ export const DEFAULT_LIMITS: Limits = Object.freeze({
   notes: 100_000,
   nameRecords: 1_000_000,
   bytes: 5 * 1024 * 1024 * 1024,
+  events: 10_000_000,
   requestsPerMinute: 600,
   authRequestsPerMinute: 30,
 });
@@ -78,6 +82,7 @@ const LIMIT_VARS: readonly (readonly [keyof Limits, string])[] = [
   ['notes', 'SOMEMEMOS_LIMIT_NOTES'],
   ['nameRecords', 'SOMEMEMOS_LIMIT_NAME_RECORDS'],
   ['bytes', 'SOMEMEMOS_LIMIT_BYTES'],
+  ['events', 'SOMEMEMOS_LIMIT_EVENTS'],
   ['requestsPerMinute', 'SOMEMEMOS_LIMIT_REQUESTS'],
   ['authRequestsPerMinute', 'SOMEMEMOS_LIMIT_AUTH_REQUESTS'],
 ];
