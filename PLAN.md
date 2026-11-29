@@ -612,6 +612,18 @@ Deferred to milestone 5, where it arrives as a remote endpoint with authenticati
 - **Act where you are.** Each row offers what applies to it: open, rename, move, delete, and for a folder "new note here" and "new folder here". Renames and moves are the name records of section 4, so nothing here is a new mechanism. Browse replaces the separate Folders page.
 - **A new note starts from a folder, not from a kind.** The New screen asks where the note goes (the folder you were browsing, else the memos folder) and for a title. Notes are not typed: what a note *is* comes only from the role of the folder it is in. The screen says what that folder gives you: in a dated folder, today's entry, named by its date, one per day; in a blog folder, a post named by date and title that can be published; in a sources folder, a source that cannot be changed once committed; anywhere else, a memo named from its title.
 - **The CLI gets the same view:** `somememos tree` prints the outline, with roles, for agents and people.
+
+**Revised 2026-11-29 (Mike, after seeing 0.9.0's screens): create from Browse, straight into the editor, with slug names.** Milestone B2 in IMPLEMENTATION.md, for 0.10.0. It replaces the "new note starts from a folder" screen above.
+
+- **No New entry in the bar and no New screen.** Every folder row in Browse has a plus sign. It opens the full editor for a note in that folder at once: a name field, then the text. Nothing exists until the first save. The bar becomes Search, Browse, Hot, More.
+- **The name is the file name.** There is no separate title to turn into a name. What shows as a note's title elsewhere is still its first heading when it has one, otherwise its name.
+- **Names are slugs.** A new or changed name of a note or a folder is lower-case letters and digits joined by single hyphens: no spaces, capitals or punctuation. The field turns what is typed into a slug as it is typed (a space becomes a hyphen) and shows the path the note will get.
+    - The rule is in core, so every host applies the same one. The web app enforces it on create and rename, and `somememos mv` on the new name.
+    - **Existing names are never changed by the rule.** A note imported or synced with another kind of name keeps it, opens and saves as before, and is only held to the rule when someone renames it. The server and sync never refuse a name for not being a slug.
+    - Names that tools look for by convention are allowed as they are: `AGENTS`, `CLAUDE`, `GEMINI`, `SKILL`, `README`.
+    - In a dated folder the plus sign opens today's entry, whose name is its date, so no name is asked. In a blog folder the date is put before the name typed.
+- **A quick way to start a memo stays:** the `N` key and the address `/new` open the editor for a new note in the memos folder.
+- **An empty folder can be made** (B.6): "New folder here" asks for a slug and makes the folder at once.
 - **Guidance folders come with it** (milestone G.1 brought forward): a second brain made by `somememos init` starts with `AGENTS.md`, `preferences/` and `skills/` beside `memos/`, `diary/`, `blog/` and `sources/`. Everywhere else (an existing second brain, and one started in the web app, which may be about to import a folder that has its own) they are offered on the Browse screen and by `somememos init --guidance`, never made unasked.
 - **The bottom bar becomes Search, Browse, Hot, New, More.** Trending and Neglected become tabs of the Hot screen; their addresses keep working. (Chosen 2026-11-29 to make room for Browse; the alternative was Browse at the top of More.)
 

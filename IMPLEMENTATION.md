@@ -168,6 +168,15 @@ Goal: PLAN.md section 6, "Browse". Asked for on 29 November; starts when the web
 
 - [ ] **B.6 An empty folder** as an engine operation, so "New folder here" makes the folder at once on every host.
 
+## Milestone B2 — Create from Browse, slug names
+
+Goal: PLAN.md section 6, "Revised 2026-11-29". Asked for on 29 November after 0.9.0's screens; released as 0.10.0.
+
+- [ ] **B2.1 The slug rule in core:** one function that says whether a name is a slug and one that makes a slug from typed text, with the short list of conventional names, shared by every host.
+- [ ] **B2.2 A plus sign on every folder in Browse** that opens the editor for a new note there: a name field that makes a slug as you type, the path shown, nothing created until the first save. Today's entry in a dated folder; the date before the name in a blog folder.
+- [ ] **B2.3 The New screen and the bar's New entry removed;** `/new` and the `N` key open the editor for a new memo.
+- [ ] **B2.4 Rename holds to the rule** in the web app (notes and folders) and in `somememos mv`; existing names are left alone.
+
 ## Milestone G — Guidance for agents (backlog)
 
 Goal: PLAN.md section 4, "Guidance for agents". After milestone S.

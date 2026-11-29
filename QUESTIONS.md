@@ -113,3 +113,9 @@ Collected while Mike was away overnight (from 2026-11-27). None of these blocked
     - After the fix, the CLI uses a folder's server settings only for a folder set up on this machine. **Each folder you connected before 0.9.0 needs `somememos trust` run in it once.** The refusal message says so.
     - A softer rule (warn but continue) would leave the leak open, so I did not choose it. Say if you want a different trade.
 
+26. **Slug names: how far the rule reaches** (PLAN.md section 6, "Revised 2026-11-29").
+    - A slug is lower-case letters and digits joined by single hyphens. I applied it to folders as well as notes, since both are parts of paths.
+    - It applies to names made or changed in the web app and by `somememos mv`. Existing names are never changed, and an imported note with spaces in its name keeps working.
+    - **Open: notes that agents create by writing files.** An agent can write `memos/My Note.md` straight into a working folder. Should `somememos commit` refuse such a new file, or only warn? I will make it warn until you say.
+    - `AGENTS`, `CLAUDE`, `GEMINI`, `SKILL` and `README` are allowed in capitals, because tools look for those names.
+
