@@ -6,7 +6,7 @@
 // list (durable meta, `indexer.uncommitted`), so a change already picked up
 // by an earlier command's automatic pass still gets its message here.
 
-import type { engine, storage } from '@somememos/core';
+import { markdown, names, type engine, type storage } from '@somememos/core';
 import {
   GLOBAL_OPTIONS_HELP,
   brainOptions,
@@ -41,6 +41,10 @@ A new .md file is picked up as a new note by itself, unless a note's file is
 missing at the same time (it may have been renamed with another tool): then
 both are only reported, and naming the new file here commits it as a new
 note. Renames go through 'somememos mv'; deletes through 'somememos rm'.
+
+Names of notes and folders are lower-case words joined by hyphens
+(sweet-basil.md). A new note or folder with another kind of name is still
+committed, with a warning that says the name 'somememos mv' would accept.
 
 In remote mode (a working folder; see 'somememos help setup') commit sends
 the files you edited, and each new .md file, to the server as one change: one
@@ -112,6 +116,65 @@ function formatCommit(r: CommitRecord, show: (path: string) => string): string[]
   return lines;
 }
 
+/** At most this many warnings about names, then a count of the rest. */
+const MAX_NAME_WARNINGS = 5;
+
+/**
+ * Warnings for new notes and folders whose names are not lower-case words
+ * joined by hyphens (core's `names.isSlug`). They are committed all the same:
+ * the rule is checked where names are made, never by refusing a commit.
+ */
+export function nameWarnings(
+  made: readonly { kind: 'note' | 'folder'; path: string }[],
+  show: (path: string) => string = (p) => p,
+): string[] {
+  const out: string[] = [];
+  for (const { kind, path } of made) {
+    const base = markdown.baseName(path);
+    const name = kind === 'note' ? base.replace(/\.md$/i, '') : base;
+    if (names.isSlug(name)) continue;
+    const slug = names.slugify(name);
+    const folder = markdown.dirName(path);
+    const better =
+      slug === ''
+        ? null
+        : `${folder === '' ? '' : `${folder}/`}${slug}${kind === 'note' ? '.md' : ''}`;
+    out.push(
+      `${show(path)}: the name of this new ${kind} is not lower-case words joined by hyphens; committed as it is${
+        better ? ` (to rename it: somememos mv ${JSON.stringify(show(path))} ${show(better)})` : ''
+      }`,
+    );
+  }
+  if (out.length > MAX_NAME_WARNINGS) {
+    const rest = out.length - MAX_NAME_WARNINGS;
+    return [...out.slice(0, MAX_NAME_WARNINGS), `and ${plural(rest, 'other new name')} like these`];
+  }
+  return out;
+}
+
+/** The new notes and folders a local commit made: notes first committed now, folders made by its pass. */
+async function madeByCommit(
+  e: engine.Engine,
+  change: storage.ChangeRecord | null,
+  paths: readonly (string | null)[],
+  foldersBefore: ReadonlySet<string>,
+): Promise<{ kind: 'note' | 'folder'; path: string }[]> {
+  const made: { kind: 'note' | 'folder'; path: string }[] = [];
+  for (const f of await e.folders()) {
+    if (!foldersBefore.has(f.id)) made.push({ kind: 'folder', path: f.path });
+  }
+  if (change) {
+    for (const [i, id] of change.notes.entries()) {
+      const path = paths[i] ?? null;
+      if (path === null) continue;
+      // New: this commit is the first change record that names it.
+      const earlier = await e.log({ note: id, all: true, limit: 2 });
+      if (earlier.length <= 1) made.push({ kind: 'note', path });
+    }
+  }
+  return made;
+}
+
 export const commitCommand: Command = {
   name: 'commit',
   summary: 'Record a change with a message (runs the index pass)',
@@ -138,6 +201,7 @@ export const commitCommand: Command = {
       });
       if (brain.remote)
         return commitRemote(ctx, brain, brain.remote, message, filters, globals.json);
+      const foldersBefore = new Set((await brain.engine.folders()).map((f) => f.id));
       const result: engine.CommitResult = await brain.engine.commit({ message, paths: filters });
       for (const w of result.index.warnings) warn(ctx, w);
       if (!globals.json) {
@@ -155,6 +219,13 @@ export const commitCommand: Command = {
         change = { ...rest, paths: view ? [...view.paths] : rest.notes.map(() => null) };
       }
       const record: CommitRecord = { ...result, change };
+      const made = await madeByCommit(
+        brain.engine,
+        result.change,
+        change?.paths ?? [],
+        foldersBefore,
+      );
+      for (const w of nameWarnings(made, brain.displayPath)) warn(ctx, w);
       emit(ctx, globals.json, record, (r) => formatCommit(r, (p) => p));
       return EXIT_OK;
     });
@@ -205,6 +276,10 @@ async function commitRemote(
   json: boolean,
 ): Promise<number> {
   const outcome = await commitFolder(remote, { message, filters, display: session.displayPath });
+  const made = outcome.saved
+    .filter((s) => s.created)
+    .map((s) => ({ kind: 'note' as const, path: s.path }));
+  for (const w of nameWarnings(made, session.displayPath)) warn(ctx, w);
   emit(ctx, json, outcome, (r) => formatRemoteCommit(session, r, message));
   if (!json) {
     const { missing, unknown } = outcome.undecided;

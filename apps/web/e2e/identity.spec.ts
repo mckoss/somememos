@@ -46,18 +46,18 @@ test('rename a note: links to it show the new name and no other note changes', a
   await page.getByRole('button', { name: 'Rename' }).click();
   const dialog = page.getByRole('dialog', { name: 'Rename or move this note' });
   await expect(dialog.getByText(/their text doesn’t change/)).toBeVisible();
-  await dialog.getByLabel('New path').fill('memos/garden/Heirloom tomatoes.md');
+  await dialog.getByLabel('Name', { exact: true }).fill('Heirloom tomatoes');
   await dialog.getByRole('button', { name: 'Rename' }).click();
-  await expect(page.getByTestId('note-path')).toHaveText('memos/garden/Heirloom tomatoes.md');
+  await expect(page.getByTestId('note-path')).toHaveText('memos/garden/heirloom-tomatoes.md');
 
   // The linking notes show the new name, and their stored text is unchanged.
   await clientGo(page, '/note/memos/kitchen/Sauce.md');
-  const link = page.locator('.prose a.wikilink', { hasText: 'Heirloom tomatoes' });
+  const link = page.locator('.prose a.wikilink', { hasText: 'heirloom-tomatoes' });
   await expect(link).toBeVisible();
-  await expect(link).toHaveAttribute('href', /Heirloom%20tomatoes\.md$/);
+  await expect(link).toHaveAttribute('href', /heirloom-tomatoes\.md$/);
   expect((await read(page, 'memos/kitchen/Sauce.md')).hash).toBe(sauce.hash);
   expect((await read(page, 'memos/garden/Basil.md')).hash).toBe(basil.hash);
-  expect((await read(page, 'memos/kitchen/Sauce.md')).text).toContain('[[Heirloom tomatoes]]');
+  expect((await read(page, 'memos/kitchen/Sauce.md')).text).toContain('[[heirloom-tomatoes]]');
 
   // "Linked from" on the renamed note still lists both.
   await link.click();
@@ -65,7 +65,7 @@ test('rename a note: links to it show the new name and no other note changes', a
 
   // The old address leads to the note where it is now.
   await clientGo(page, '/note/memos/garden/Tomatoes.md');
-  await expect(page.getByTestId('note-path')).toHaveText('memos/garden/Heirloom tomatoes.md');
+  await expect(page.getByTestId('note-path')).toHaveText('memos/garden/heirloom-tomatoes.md');
   await expect(page.getByText(/This note used to be at/)).toBeVisible();
   await expectNoHorizontalScroll(page);
 });
@@ -78,14 +78,15 @@ test('rename a folder: everything in it moves as one change', async ({ page }) =
   const dialog = page.getByRole('dialog', { name: 'Rename this folder' });
   await expect(dialog.getByLabel(/New name for/)).toHaveValue('garden');
   await dialog.getByLabel(/New name for/).fill('vegetable patch');
+  await expect(dialog.getByLabel(/New name for/)).toHaveValue('vegetable-patch');
   const preview = dialog.getByTestId('folder-preview');
-  await expect(preview).toContainText('This renames memos/garden to memos/vegetable patch');
+  await expect(preview).toContainText('This renames memos/garden to memos/vegetable-patch');
   await expect(preview).toContainText('2 notes inside it');
   await dialog.getByRole('button', { name: 'Rename' }).click();
-  await expect(page.getByText('Renamed memos/garden to memos/vegetable patch.')).toBeVisible();
+  await expect(page.getByText('Renamed memos/garden to memos/vegetable-patch.')).toBeVisible();
   await expectNoHorizontalScroll(page);
 
-  const moved = await read(page, 'memos/vegetable patch/Basil.md');
+  const moved = await read(page, 'memos/vegetable-patch/Basil.md');
   expect(moved.text).toContain('[[Tomatoes]]');
   const sauce = await read(page, 'memos/kitchen/Sauce.md');
   expect(sauce.hash).toBe(before.hash);

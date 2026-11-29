@@ -158,6 +158,48 @@ describe('mv', () => {
     expect(bad.code).toBe(2);
     expect(bad.stderr).toContain('give the new name with .md');
   });
+
+  it('refuses a new name that is not lower-case words joined by hyphens, and shows one it takes', async () => {
+    writeNote(dir, 'memos/Old Name.md', '# Old\n', NOW - 50);
+    await ok(['index']);
+    const bad = await cli(['mv', 'wiki/mulch.md', 'wiki/Straw Mulch.md']);
+    expect(bad.code).toBe(2);
+    expect(bad.stderr).toContain(
+      'the new name "Straw Mulch" is not lower-case words joined by hyphens; use wiki/straw-mulch.md',
+    );
+    expect(existsSync(join(dir, 'wiki/mulch.md'))).toBe(true);
+    const folder = await cli(['mv', 'wiki', 'Lasting Notes']);
+    expect(folder.code).toBe(2);
+    expect(folder.stderr).toContain('use lasting-notes');
+    // A slug or a conventional name is taken; a move that keeps an old name is too.
+    await ok(['mv', 'wiki/mulch.md', 'wiki/straw-mulch.md']);
+    await ok(['mv', 'wiki/compost.md', 'wiki/README.md']);
+    await ok(['mv', 'memos/Old Name.md', 'wiki/']);
+    expect(read('wiki/Old Name.md')).toBe('# Old\n');
+    await ok(['mv', 'wiki/Old Name.md', 'wiki/old-name.md']);
+  });
+});
+
+describe('commit and names', () => {
+  it('warns about a new note or folder whose name is not a slug, and commits it', async () => {
+    writeTestConfig(dir, { roles: ROLES });
+    writeNote(dir, 'memos/tidy-name.md', '# Tidy\n', NOW - 100);
+    await ok(['commit', '-m', 'ingest first']);
+    writeNote(dir, 'memos/Field Notes/Day One.md', '# Day one\n', NOW - 50);
+    writeNote(dir, 'memos/second-tidy.md', '# Second\n', NOW - 50);
+    const r = await ok(['commit', '-m', 'ingest more']);
+    expect(r.stdout).toContain('committed 2 notes');
+    expect(r.stderr).toContain(
+      'somememos: warning: memos/Field Notes/Day One.md: the name of this new note is not lower-case words joined by hyphens; committed as it is (to rename it: somememos mv "memos/Field Notes/Day One.md" memos/Field Notes/day-one.md)',
+    );
+    expect(r.stderr).toContain('memos/Field Notes: the name of this new folder is not');
+    expect(r.stderr).not.toContain('second-tidy');
+    expect(r.stderr).not.toContain('tidy-name');
+    // An existing name is never warned about again.
+    writeNote(dir, 'memos/Field Notes/Day One.md', '# Day one\n\nMore.\n', NOW - 10);
+    const again = await ok(['commit', '-m', 'update']);
+    expect(again.stderr).not.toContain('warning');
+  });
 });
 
 describe('ln: another name for a note', () => {

@@ -8,7 +8,7 @@
 
 import { mkdirSync, readdirSync, renameSync, rmdirSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
-import { engine, markdown } from '@somememos/core';
+import { engine, markdown, names } from '@somememos/core';
 import {
   type Brain,
   CommandError,
@@ -76,6 +76,10 @@ files with uncommitted edits; that is not an edit and logs nothing.
 - Moving a folder moves it on disk, with everything in it (other files
   too), creates missing folders, and rewrites folder role patterns in
   .somememos/config.json that name it (memos/ becomes notes/).
+- A new name is lower-case words joined by hyphens (sweet-basil.md, or
+  AGENTS.md, CLAUDE.md, GEMINI.md, SKILL.md and README.md as they are). A
+  move that keeps the name keeps any name, so notes named before this rule
+  can still move.
 - If you already renamed the file with another tool, somememos reports the
   old path as missing and the new one as new; run mv with both to say it was
   a rename.
@@ -144,6 +148,28 @@ export function typedPath(session: Session, given: string): string {
 }
 
 const isNotePath = (path: string) => markdown.isMarkdownPath(path);
+
+/**
+ * Why `to` can't be the new path of `from`: its name changes and is not
+ * lower-case words joined by hyphens (core's `names.isSlug`). The message
+ * shows the path that would be accepted. A move that keeps the name is
+ * never refused, whatever the name.
+ */
+export function newNameProblem(from: string, to: string): string | null {
+  const note = isNotePath(to);
+  const nameOf = (p: string) => {
+    const base = markdown.baseName(p);
+    return note ? base.replace(/\.md$/i, '') : base;
+  };
+  const name = nameOf(to);
+  if (name === nameOf(from) || names.isSlug(name)) return null;
+  const slug = names.slugify(name);
+  const rule = `the new name "${name}" is not lower-case words joined by hyphens`;
+  if (slug === '') return `${rule}; give a name with letters or digits`;
+  const folder = markdown.dirName(to);
+  const accepted = `${folder === '' ? '' : `${folder}/`}${slug}${note ? '.md' : ''}`;
+  return `${rule}; use ${accepted}`;
+}
 
 /**
  * The destination of a move or link: `to` itself, or `to/<name of from>`
@@ -323,6 +349,8 @@ export const mvCommand: Command = {
             : `a folder's new path cannot end in .md`,
         );
       }
+      const problem = newNameProblem(from, to);
+      if (problem !== null) throw new UsageError(problem);
       if (session.remote) {
         const record = await remoteMove(session, session.remote, from, to, message);
         emit(ctx, globals.json, record, (r) => formatMove(session, r));
