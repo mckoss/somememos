@@ -399,6 +399,13 @@ test('a token to copy is shown once; Clients renames, renews and revokes', async
     await page.getByRole('dialog').getByRole('button', { name: 'Revoke' }).click();
     await expect(owl).toHaveAttribute('data-status', 'revoked');
     await expect(owl.getByRole('button', { name: /^Revoke/ })).toHaveCount(0);
+    // Ended clients are folded into a closed section, after the active ones.
+    const ended = page.getByTestId('clients-ended');
+    await expect(ended.locator('summary')).toHaveText('No longer active (1)');
+    await expect(owl).toBeHidden();
+    await expect(page.getByTestId('clients').getByTestId('client-current')).toBeVisible();
+    await ended.locator('summary').click();
+    await expect(owl).toBeVisible();
     const refused = await fetch(`${server.url}/api/brains`, {
       headers: { authorization: `Bearer ${token}`, ...PROTOCOL },
     });
