@@ -66,9 +66,37 @@ export interface NameRecord {
 export type NameProblem =
   'empty' | 'slash' | 'colon' | 'dot' | 'not-nfc' | 'control' | 'whitespace';
 
+/**
+ * The longest name a new unplaced note (a dangling target) may get, in UTF-8
+ * bytes: the longest file name common file systems allow, so a dangling
+ * target can always become a note. (A placed name is bounded by its path:
+ * `sync.syncPathProblem`.)
+ */
+export const MAX_DANGLING_NAME_BYTES = 255;
+
+/**
+ * Why a name may not be given to a new object, beyond `validateName` and
+ * `validateDanglingName`, or null: longer than `MAX_DANGLING_NAME_BYTES`, or
+ * holding a lone surrogate (which has no UTF-8 form: stored or sent it
+ * becomes U+FFFD, so two replicas would hold different names). Tables and
+ * stores still read such names (entries accepted before 0.7.0 may hold
+ * them); new ones are never made: a link with such a target is kept as typed,
+ * and the server refuses a record with one.
+ */
+export function newNameProblem(name: string): 'too-long' | 'surrogate' | null {
+  if (name.length * 3 > MAX_DANGLING_NAME_BYTES && utf8Bytes(name) > MAX_DANGLING_NAME_BYTES) {
+    return 'too-long';
+  }
+  if (LONE_SURROGATE.test(name)) return 'surrogate';
+  return null;
+}
+
 // C0 controls and DEL. Newlines in particular would break links and lines.
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u001f\u007f]/;
+// A lone surrogate has no UTF-8 form: stored or sent, it would become U+FFFD,
+// and two replicas would hold different names.
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 
 /**
  * Checks the name of a placed note, folder or link: not empty, no `/` or `:`,
@@ -91,11 +119,15 @@ export function validateName(name: string): NameProblem | null {
  * Checks the name of an unplaced note (a dangling target or a deleted note).
  * It is shown wherever a link to it renders, and may be a folder-qualified
  * target as typed (`projects/Idea`), so `/` and `:` are allowed. Otherwise as
- * `validateName`.
+ * `validateName`. (A new one is also checked with `newNameProblem`.)
  */
 export function validateDanglingName(name: string): NameProblem | null {
   if (typeof name !== 'string' || name === '') return 'empty';
   return commonProblem(name);
+}
+
+function utf8Bytes(s: string): number {
+  return new TextEncoder().encode(s).length;
 }
 
 function commonProblem(name: string): NameProblem | null {

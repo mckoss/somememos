@@ -32,6 +32,8 @@ export {
   renameRecord,
   retargetRecord,
   validateDanglingName,
+  MAX_DANGLING_NAME_BYTES,
+  newNameProblem,
   validateName,
   type CurrentName,
   type NameOp,

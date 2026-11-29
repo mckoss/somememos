@@ -43,7 +43,14 @@ import { applySyncConfig } from './config-sync.js';
 import { HttpError } from './errors.js';
 import { noteFile } from './git-text.js';
 import { parseRequest, syncCodes } from './requests.js';
-import { isExcludedEntry, isExcludedObject, wireName } from './server-names.js';
+import {
+  holdsExcluded,
+  isExcludedEntry,
+  isExcludedObject,
+  isExcludedRef,
+  subtreePathProblem,
+  wireName,
+} from './server-names.js';
 
 /**
  * Validates a sync request: its shape and limits (`sync.SyncRequestSchema`,
@@ -138,6 +145,29 @@ class Run {
     return this.classifier.classify(path)?.role === 'excluded';
   }
 
+  /**
+   * True when a record would act on excluded territory from outside it: its
+   * object (or, for a link, its note) is excluded now, or it moves, renames
+   * or deletes a folder that holds an excluded object. A config that travels
+   * with the request (a folder rename that rewrote a role pattern) is
+   * already applied, so the patterns judged here are the new ones.
+   */
+  private touchesExcluded(record: names.NameRecord): boolean {
+    const t = this.table;
+    if (t.get(record.id) !== undefined) {
+      if (isExcludedRef(this.classifier, t, record.id)) return true;
+      const id = t.resolveAlias(record.id);
+      if (t.get(id)?.object === 'folder' && holdsExcluded(this.classifier, t, id)) return true;
+    }
+    if (typeof record.target === 'string' && isExcludedRef(this.classifier, t, record.target)) {
+      return true;
+    }
+    if (typeof record.into === 'string' && isExcludedRef(this.classifier, t, record.into)) {
+      return true;
+    }
+    return false;
+  }
+
   async name(op: NameOp): Promise<sync.SyncOpResult> {
     const done = this.done.get(op.id) ?? this.accepted.find((n) => n.id === op.id)?.mutation;
     if (done !== undefined) return { seq: op.seq, status: 'duplicate', mutation: done };
@@ -149,7 +179,7 @@ class Run {
     if (this.taken.has(op.id)) return fail('invalid');
     const deps = [rec.id, rec.parent, rec.target].filter((d): d is string => typeof d === 'string');
     if (deps.some((d) => this.failed.has(d))) return fail('depends-on-rejected');
-    if (this.excludedPath(rec)) return fail('excluded');
+    if (this.touchesExcluded(rec) || this.excludedPath(rec)) return fail('excluded');
     const t = this.table;
     let applied: names.NameRecord = rec;
     const extra: Partial<sync.SyncOpResult> = {};
@@ -225,10 +255,17 @@ class Run {
   }
 
   private storable(record: names.NameRecord): boolean {
-    if (record.parent === null || record.name === null) return true;
+    if (record.name === null) return true;
+    // A new unplaced name: at most 255 bytes, no lone surrogate (names.newNameProblem).
+    if (record.parent === null) return names.newNameProblem(record.name) === null;
     const folder = this.table.path(this.table.resolveAlias(record.parent));
     if (folder === null) return true; // the table refuses it anyway
     const path = folder === '' ? record.name : `${folder}/${record.name}`;
+    const id = this.table.resolveAlias(record.id);
+    // A folder moved or renamed takes everything inside it along: each path must still fit.
+    if (record.object === 'folder' && this.table.get(id)?.parent != null) {
+      return subtreePathProblem(this.table, id, path) === null;
+    }
     return record.object === 'folder'
       ? sync.folderPathProblem(path) === null
       : sync.syncPathProblem(`${path}.md`) === null;
@@ -243,6 +280,12 @@ class Run {
   }
 
   async text(op: TextOp): Promise<sync.SyncOpResult> {
+    // An excluded note is refused before anything about it is read: the
+    // result carries no text and no hash (knowing an id never yields content).
+    if (isExcludedRef(this.classifier, this.table, op.id)) {
+      this.failed.add(op.id);
+      return this.reject(op.seq, 'excluded');
+    }
     const cur = await this.current(op.id);
     const current = { currentHash: cur?.hash ?? null, currentText: cur?.text ?? null };
     if (this.failed.has(op.id)) return this.reject(op.seq, 'depends-on-rejected', current);
@@ -253,12 +296,6 @@ class Run {
     if (this.table.isAlias(op.id)) return fail('claimed');
     const path = this.table.path(op.id);
     const role = path === null ? null : (this.classifier.classify(path)?.role ?? null);
-    if (
-      role === 'excluded' ||
-      (path === null && isExcludedObject(this.classifier, this.table, op.id))
-    ) {
-      return fail('excluded');
-    }
     const curHash = cur?.hash ?? null;
     if (op.op === 'write') {
       if (cur && cur.text === op.text) return { seq: op.seq, status: 'duplicate', hash: cur.hash };

@@ -107,12 +107,28 @@ export function v1PathsOf(
   return out;
 }
 
-/** Removes everything in a working tree but its dot files and folders. */
-function clearTree(root: string): void {
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
-    if (entry.name.startsWith('.')) continue;
-    rmSync(join(root, entry.name), { recursive: true, force: true });
-  }
+/**
+ * Removes the converted notes' files from a working tree, then the folders
+ * left empty. Anything else (a file no client could have sent: not
+ * markdown, or at a path sync refuses) stays where it is, so the
+ * conversion never drops a file from the head.
+ */
+function clearTree(root: string, converted: Iterable<string>): void {
+  for (const path of converted) rmSync(join(root, path), { force: true });
+  const prune = (dir: string): boolean => {
+    let empty = true;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (dir === root && entry.name.startsWith('.')) {
+        empty = false;
+        continue;
+      }
+      if (entry.isDirectory() && prune(join(dir, entry.name))) {
+        rmSync(join(dir, entry.name), { recursive: true, force: true });
+      } else empty = false;
+    }
+    return empty;
+  };
+  prune(root);
 }
 
 export interface ConversionOutcome {
@@ -163,7 +179,7 @@ export async function convertBrain(options: {
   if (!result.converted) return null;
 
   // The tree: notes by id in stored form, the names, and the old paths.
-  clearTree(repo.dir);
+  clearTree(repo.dir, tree.keys());
   const written: { id: string; hash: string }[] = [];
   for (const [path, id] of Object.entries(result.ids)) {
     const stored = result.stored[id];

@@ -25,7 +25,10 @@ import { refreshNames } from './names.js';
 
 const NOW = 1_800_000_000;
 /** Cases for the main property; `SOMEMEMOS_CONVERT_RUNS=5000` runs more. */
-const RUNS = Number(process.env.SOMEMEMOS_CONVERT_RUNS ?? 1000);
+const RUNS = Number(
+  (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env
+    .SOMEMEMOS_CONVERT_RUNS ?? 1000,
+);
 const ITEMS = ['memos/a.md', 'memos/b.md', 'memos/c.md', 'some key', 'notes/d.md', 'Other Key'];
 
 /**
@@ -210,7 +213,7 @@ describe('convertV1', () => {
             for (const e of result.events) expect(result.table.get(e.item)?.object).toBe('note');
             for (const ch of result.changes) {
               for (const n of ch.notes) expect(result.table.get(n)?.object).toBe('note');
-              if (ch.conflictOf !== null) {
+              if (ch.conflictOf != null) {
                 expect(result.table.get(ch.conflictOf)?.object).toBe('note');
               }
             }

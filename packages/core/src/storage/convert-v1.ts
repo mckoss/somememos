@@ -35,7 +35,9 @@ import { dirName, baseName, isMarkdownPath, stripMd } from '../markdown/paths.js
 import { normalizeDanglingKey } from '../markdown/resolve.js';
 import { ROOT_FOLDER_ID, derivedId } from '../names/ids.js';
 import {
+  MAX_DANGLING_NAME_BYTES,
   createFolderRecord,
+  newNameProblem,
   createNoteRecord,
   deleteRecord,
   moveRecord,
@@ -208,10 +210,28 @@ function entryId(seed: string): string {
   return ENTRY_PREFIX + derivedId('note', `somememos-v1-entry\0${seed}`).slice(2);
 }
 
+const LONE_SURROGATES = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+
+/** `s` cut to at most `max` UTF-8 bytes, at a code point. */
+function cutToBytes(s: string, max: number): string {
+  const encoder = new TextEncoder();
+  if (encoder.encode(s).length <= max) return s;
+  let out = '';
+  let bytes = 0;
+  for (const ch of s) {
+    const n = encoder.encode(ch).length;
+    if (bytes + n > max) break;
+    out += ch;
+    bytes += n;
+  }
+  return out;
+}
+
 /** A name version 2 can place: invalid characters replaced, never empty. */
 function placeableName(name: string): string {
-  if (validateName(name) === null) return name;
+  if (validateName(name) === null && newNameProblem(name) === null) return name;
   let out = name
+    .replace(LONE_SURROGATES, '\ufffd')
     .normalize('NFC')
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u001f\u007f:/]/g, '-')
@@ -222,12 +242,16 @@ function placeableName(name: string): string {
 
 /** A name an unplaced note may have. */
 function unplacedName(name: string): string {
-  if (validateDanglingName(name) === null) return name;
-  const out = name
-    .normalize('NFC')
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u001f\u007f]/g, ' ')
-    .trim();
+  if (validateDanglingName(name) === null && newNameProblem(name) === null) return name;
+  const out = cutToBytes(
+    name
+      .replace(LONE_SURROGATES, '\ufffd')
+      .normalize('NFC')
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\u0000-\u001f\u007f]/g, ' ')
+      .trim(),
+    MAX_DANGLING_NAME_BYTES,
+  ).trim();
   return out === '' ? 'untitled' : out;
 }
 

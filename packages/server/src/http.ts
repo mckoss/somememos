@@ -89,7 +89,13 @@ import {
 import { loadServerConfig, type ServerConfig } from './config.js';
 import { ENGINE_ERROR_STATUS, HttpError } from './errors.js';
 import { noteHistory, pastVersion } from './history.js';
-import { isExcludedEntry, isExcludedObject, wireName } from './server-names.js';
+import {
+  isExcludedEntry,
+  isExcludedObject,
+  isExcludedRef,
+  subtreePathProblem,
+  wireName,
+} from './server-names.js';
 import { parseSyncRequest, runSync } from './sync.js';
 import {
   AddressQuery,
@@ -588,7 +594,10 @@ export function createApp(options: AppOptions): App {
         const { broken } = parseQuery(LinksQuery, params);
         return answer(
           await readBrain(async (ctx) => ({
-            links: await (broken ? ctx.engine.brokenLinks() : ctx.engine.links()),
+            links: await visibleLinks(
+              ctx,
+              await (broken ? ctx.engine.brokenLinks() : ctx.engine.links()),
+            ),
           })),
         );
       }
@@ -617,7 +626,11 @@ export function createApp(options: AppOptions): App {
     if (action === 'folders') {
       if (tail.length === 0) {
         allow('GET');
-        return answer(await readBrain(async (ctx) => ({ folders: await ctx.engine.folders() })));
+        return answer(
+          await readBrain(async (ctx) => ({
+            folders: await visibleFolders(ctx, await ctx.engine.folders()),
+          })),
+        );
       }
       if (tail.length === 1 && tail[0] === 'delete') {
         allow('POST');
@@ -648,12 +661,13 @@ export function createApp(options: AppOptions): App {
         const { from, to, asOf, message } = await body(request, MoveBody);
         movePathCheck(to);
         return answer(
-          await withBrain(async (ctx) =>
-            ctx.engine.move(from, to, {
+          await withBrain(async (ctx) => {
+            await movedSubtreeCheck(ctx, from, to);
+            return ctx.engine.move(from, to, {
               ...(asOf !== undefined ? { asOf: await ctx.revisionAt(asOf) } : {}),
               ...(message != null ? { message } : {}),
-            }),
-          ),
+            });
+          }),
         );
       }
       case 'log': {
@@ -838,6 +852,17 @@ function movePathCheck(to: string): void {
   if (problem !== null) throw new HttpError(400, 'invalid-path', `to: ${problem}`);
 }
 
+/** A folder move whose contents would get paths no client can hold is refused (400). */
+async function movedSubtreeCheck(ctx: BrainContext, from: string, to: string): Promise<void> {
+  const { table } = await ctx.names();
+  const id = names.isObjectId(from)
+    ? table.resolveAlias(from)
+    : table.lookup(from.replace(/\/+$/, ''));
+  if (id === undefined || table.get(id)?.object !== 'folder') return;
+  const problem = subtreePathProblem(table, id, to.replace(/\/+$/, ''));
+  if (problem !== null) throw new HttpError(400, 'invalid-path', `to: ${problem}`);
+}
+
 /**
  * The note `ref` names, for routes that read git and the version table
  * directly (history, versions, restore), with the engine's checks: an
@@ -870,7 +895,38 @@ async function noteIdOf(ctx: BrainContext, ref: string): Promise<string> {
   }
   const id = table.lookupNote(ref);
   if (id === undefined) throw new coreEngine.EngineError('not-found', `no note at ${ref}`, ref);
+  // A link (a second name) leads to its note: an excluded note stays refused.
+  if (isExcludedRef(classifier, table, id)) throw excluded();
   return id;
+}
+
+/** The links and folders a request may see: none in excluded territory, and no link into it. */
+async function visibleLinks(
+  ctx: BrainContext,
+  links: readonly coreEngine.LinkObjectView[],
+): Promise<coreEngine.LinkObjectView[]> {
+  const { table } = await ctx.names();
+  const classifier = markdown.createRoleClassifier(ctx.config.roles);
+  return links.filter((l) => !isExcludedRef(classifier, table, l.id));
+}
+
+async function visibleFolders(
+  ctx: BrainContext,
+  folders: readonly coreEngine.FolderView[],
+): Promise<coreEngine.FolderView[]> {
+  const { table } = await ctx.names();
+  const classifier = markdown.createRoleClassifier(ctx.config.roles);
+  return folders
+    .filter((f) => !isExcludedObject(classifier, table, f.id))
+    .map((f) => {
+      // Counts that would reveal what an excluded child folder holds are of visible children only.
+      const children = table.children(f.id).filter((c) => !isExcludedRef(classifier, table, c.id));
+      return {
+        ...f,
+        notes: children.filter((c) => c.object === 'note').length,
+        folders: children.filter((c) => c.object === 'folder').length,
+      };
+    });
 }
 
 /** The app for this process's environment. */
