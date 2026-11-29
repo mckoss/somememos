@@ -266,9 +266,12 @@ export async function insertChangeNotes(
 export class PgEventLog implements storage.EventLog {
   private readonly db: BrainDb;
   private readonly clock: () => number;
-  constructor(db: BrainDb, clock: () => number) {
+  private readonly changesBy: string | undefined;
+  /** `changesBy`: list only change records the server attributed to this client (`auth_client`). */
+  constructor(db: BrainDb, clock: () => number, changesBy?: string) {
     this.db = db;
     this.clock = clock;
+    this.changesBy = changesBy;
   }
 
   async append(
@@ -436,6 +439,7 @@ export class PgEventLog implements storage.EventLog {
     if (filter.op !== undefined) where.push(`c.op = ${param(filter.op)}`);
     if (filter.since !== undefined) where.push(`c.time >= ${param(filter.since)}`);
     if (filter.until !== undefined) where.push(`c.time < ${param(filter.until)}`);
+    if (this.changesBy !== undefined) where.push(`c.auth_client = ${param(this.changesBy)}`);
     const limit = param(sqlLimit(filter.limit));
     const { rows } = await this.db.original<{
       seq: number;

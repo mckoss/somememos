@@ -9,11 +9,67 @@
 //                        at least 24 characters, or `sha256:<64 hex>`, the SHA-256 of
 //                        one, so the raw token need not sit in the environment.
 //                        Required with DATABASE_URL.
+//                        Single-user mode only (ignored, with a warning, in accounts mode).
 //   PORT                 the HTTP port (read by adapter-node itself; checked here).
 //   SOMEMEMOS_MAX_PAGE   optional: mutations per sync response page (default 2000).
+//
+// Accounts mode (PLAN.md section 8, "Sign-in and client tokens") is on when
+// both of these are set; with neither, the server is single-user, as before:
+//
+//   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET   the Google OAuth client.
+//   SOMEMEMOS_ALLOWED_EMAILS   optional: comma-separated addresses; only they may sign in.
+//   SOMEMEMOS_OWNER_EMAIL      optional: the account with this verified address adopts
+//                              the brains a single-user server left (no owner).
+//   SOMEMEMOS_LIMIT_NOTES, SOMEMEMOS_LIMIT_NAME_RECORDS, SOMEMEMOS_LIMIT_BYTES,
+//   SOMEMEMOS_LIMIT_REQUESTS, SOMEMEMOS_LIMIT_AUTH_REQUESTS   per-account limits and the
+//                              per-address limit of the sign-in endpoints (`DEFAULT_LIMITS`).
+//   SOMEMEMOS_OIDC_ISSUER      TEST ONLY: an OpenID Connect issuer in place of Google's
+//                              (a local stub). http is allowed only for localhost.
 
 import { isAbsolute, resolve } from 'node:path';
 import { type TokenSet, parseTokens } from './auth.js';
+
+/** `single`: one owner, the environment token. `accounts`: Google sign-in, sessions and client tokens. */
+export type AuthMode = 'single' | 'accounts';
+
+/** Google's issuer; `SOMEMEMOS_OIDC_ISSUER` replaces it in tests. */
+export const GOOGLE_ISSUER = 'https://accounts.google.com';
+
+export interface OidcConfig {
+  readonly issuer: string;
+  readonly clientId: string;
+  readonly clientSecret: string;
+}
+
+/** Limits per account (accounts mode), and of the unauthenticated sign-in endpoints per address. */
+export interface Limits {
+  /** Notes with text, over all the account's brains. */
+  readonly notes: number;
+  /** Accepted name records (creates, renames, moves, deletes), over all the account's brains. */
+  readonly nameRecords: number;
+  /** Bytes of note text stored, over all the account's brains. */
+  readonly bytes: number;
+  /** API requests per minute per account. */
+  readonly requestsPerMinute: number;
+  /** Requests per minute per address to the sign-in and device endpoints. */
+  readonly authRequestsPerMinute: number;
+}
+
+export const DEFAULT_LIMITS: Limits = Object.freeze({
+  notes: 100_000,
+  nameRecords: 1_000_000,
+  bytes: 5 * 1024 * 1024 * 1024,
+  requestsPerMinute: 600,
+  authRequestsPerMinute: 30,
+});
+
+const LIMIT_VARS: readonly (readonly [keyof Limits, string])[] = [
+  ['notes', 'SOMEMEMOS_LIMIT_NOTES'],
+  ['nameRecords', 'SOMEMEMOS_LIMIT_NAME_RECORDS'],
+  ['bytes', 'SOMEMEMOS_LIMIT_BYTES'],
+  ['requestsPerMinute', 'SOMEMEMOS_LIMIT_REQUESTS'],
+  ['authRequestsPerMinute', 'SOMEMEMOS_LIMIT_AUTH_REQUESTS'],
+];
 
 export interface ServerConfig {
   /** Null when `DATABASE_URL` is unset: the API is off. */
@@ -24,6 +80,17 @@ export interface ServerConfig {
   readonly port: number | null;
   /** Mutations per sync response page. */
   readonly pageSize: number;
+  /** Defaults to `single` (tests and older callers). */
+  readonly mode?: AuthMode;
+  /** Accounts mode: the OpenID Connect client. */
+  readonly oidc?: OidcConfig | null;
+  /** Accounts mode: lower-cased addresses allowed to sign in; null: anyone. */
+  readonly allowedEmails?: readonly string[] | null;
+  /** Accounts mode: the lower-cased address whose account adopts ownerless brains. */
+  readonly ownerEmail?: string | null;
+  readonly limits?: Limits;
+  /** Things worth logging at start-up that are not errors (no secrets). */
+  readonly warnings?: readonly string[];
 }
 
 export type ConfigResult =
@@ -65,10 +132,73 @@ export function loadServerConfig(
     );
   }
 
+  const warnings: string[] = [];
+  const googleId = raw('GOOGLE_CLIENT_ID');
+  const googleSecret = raw('GOOGLE_CLIENT_SECRET');
+  if ((googleId === null) !== (googleSecret === null)) {
+    problems.push(
+      `${googleId === null ? 'GOOGLE_CLIENT_ID' : 'GOOGLE_CLIENT_SECRET'} is not set: set both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET for accounts mode, or neither for a single-user server`,
+    );
+  }
+  const mode: AuthMode = googleId !== null && googleSecret !== null ? 'accounts' : 'single';
+  let issuer = GOOGLE_ISSUER;
+  const issuerText = raw('SOMEMEMOS_OIDC_ISSUER');
+  if (issuerText !== null) {
+    let url: URL | null = null;
+    try {
+      url = new URL(issuerText);
+    } catch {
+      problems.push('SOMEMEMOS_OIDC_ISSUER is not a URL');
+    }
+    if (url) {
+      const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+      if (url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) {
+        problems.push('SOMEMEMOS_OIDC_ISSUER must be https (http only for localhost)');
+      } else {
+        issuer = issuerText.replace(/\/+$/, '');
+        warnings.push(
+          'SOMEMEMOS_OIDC_ISSUER is set: sign-in uses a test issuer, not Google (never set it in production)',
+        );
+      }
+    }
+  }
+  const addresses = (name: string): string[] | null => {
+    const text = raw(name);
+    if (text === null) return null;
+    const list = text
+      .split(',')
+      .map((a) => a.trim().toLowerCase())
+      .filter((a) => a !== '');
+    if (list.some((a) => !/^[^\s@]+@[^\s@]+$/.test(a))) {
+      problems.push(`${name} must be comma-separated email addresses`);
+    }
+    return list;
+  };
+  const allowedEmails = addresses('SOMEMEMOS_ALLOWED_EMAILS');
+  const owner = addresses('SOMEMEMOS_OWNER_EMAIL');
+  if (owner !== null && owner.length !== 1) {
+    problems.push('SOMEMEMOS_OWNER_EMAIL must be one email address');
+  }
+  const ownerEmail = owner?.[0] ?? null;
+  const limits: Record<keyof Limits, number> = { ...DEFAULT_LIMITS };
+  for (const [key, name] of LIMIT_VARS) {
+    const text = raw(name);
+    if (text === null) continue;
+    const n = Number(text);
+    if (!/^[0-9]+$/.test(text) || !Number.isSafeInteger(n) || n < 1) {
+      problems.push(`${name} must be a positive integer`);
+    } else limits[key] = n;
+  }
+
   const tokenText = raw('SOMEMEMOS_TOKEN');
-  const parsed = parseTokens(tokenText ?? '');
+  const parsed = parseTokens(mode === 'accounts' ? '' : (tokenText ?? ''));
   problems.push(...parsed.problems.map((p) => `SOMEMEMOS_TOKEN: ${p}`));
-  if (databaseUrl !== null && tokenText === null) {
+  if (mode === 'accounts' && tokenText !== null) {
+    warnings.push(
+      'SOMEMEMOS_TOKEN is set but ignored: in accounts mode only sessions and client tokens are accepted',
+    );
+  }
+  if (mode === 'single' && databaseUrl !== null && tokenText === null) {
     problems.push(
       'SOMEMEMOS_TOKEN is not set: every API request needs a bearer token (a random string of 24 or more characters, or sha256:<hex of one>)',
     );
@@ -103,6 +233,15 @@ export function loadServerConfig(
       tokens: parsed.tokens,
       port,
       pageSize,
+      mode,
+      oidc:
+        mode === 'accounts'
+          ? { issuer, clientId: googleId as string, clientSecret: googleSecret as string }
+          : null,
+      allowedEmails,
+      ownerEmail,
+      limits,
+      warnings,
     },
   };
 }

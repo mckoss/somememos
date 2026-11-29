@@ -25,6 +25,14 @@
 // 5. The response page: everything after `since`, from any client (this
 //    copy's own included, so it settles its pending names), paged.
 //
+// Clients (accounts mode, `SyncOptions.bindClients`). The route has already
+// bound every client id the request names to the authenticated client
+// (`Accounts.bindCopies`). A name op whose entry id the brain holds under
+// another client is `rejected`, `invalid`, never `duplicate`; an event or
+// change record whose id the brain holds under another client refuses the
+// whole request (409 `id-taken`). The model server does the same with
+// `bindClients`.
+//
 // Paging. A page is a window of mutation numbers `(since, mutation]`: at most
 // `pageSize` numbers that carry something, and about `PAGE_TEXT_BYTES` of
 // note text (always at least one note). A page carries every name entry,
@@ -106,19 +114,24 @@ class Run {
 
   private readonly ctx: BrainContext;
   private readonly table: names.NameTable;
-  private readonly done: ReadonlyMap<string, number>;
+  private readonly done: ReadonlyMap<
+    string,
+    { readonly mutation: number; readonly client: string }
+  >;
   /** Entry ids the log holds that are not accepted names (events): never reused. */
   private readonly taken: ReadonlySet<string>;
   private readonly classifier: markdown.RoleClassifier;
   private readonly client: string;
+  private readonly bindClients: boolean;
 
   constructor(
     ctx: BrainContext,
     table: names.NameTable,
-    done: ReadonlyMap<string, number>,
+    done: ReadonlyMap<string, { readonly mutation: number; readonly client: string }>,
     taken: ReadonlySet<string>,
     classifier: markdown.RoleClassifier,
     client: string,
+    bindClients: boolean,
   ) {
     this.ctx = ctx;
     this.table = table;
@@ -126,6 +139,7 @@ class Run {
     this.taken = taken;
     this.classifier = classifier;
     this.client = client;
+    this.bindClients = bindClients;
   }
 
   private reject(
@@ -169,13 +183,18 @@ class Run {
   }
 
   async name(op: NameOp): Promise<sync.SyncOpResult> {
-    const done = this.done.get(op.id) ?? this.accepted.find((n) => n.id === op.id)?.mutation;
-    if (done !== undefined) return { seq: op.seq, status: 'duplicate', mutation: done };
+    const prior = this.done.get(op.id);
+    const done = prior?.mutation ?? this.accepted.find((n) => n.id === op.id)?.mutation;
     const rec = op.record;
     const fail = (reason: storage.RejectReason, extra: Partial<sync.SyncOpResult> = {}) => {
       this.failed.add(rec.id);
       return this.reject(op.seq, reason, extra);
     };
+    // Another client's entry id is refused, not taken for a retry of it.
+    if (this.bindClients && prior !== undefined && prior.client !== this.client) {
+      return fail('invalid');
+    }
+    if (done !== undefined) return { seq: op.seq, status: 'duplicate', mutation: done };
     if (this.taken.has(op.id)) return fail('invalid');
     const deps = [rec.id, rec.parent, rec.target].filter((d): d is string => typeof d === 'string');
     if (deps.some((d) => this.failed.has(d))) return fail('depends-on-rejected');
@@ -337,10 +356,18 @@ class Run {
  * Runs a validated sync request against a held brain and builds the
  * response page (see the top of this file).
  */
+export interface SyncOptions {
+  /** Accounts mode: refuse record ids another client used (see the top of this file). */
+  readonly bindClients?: boolean;
+  /** The client of the request's name ops when it names none (default `unknown-client`). */
+  readonly defaultClient?: string;
+}
+
 export async function runSync(
   ctx: BrainContext,
   request: sync.SyncRequest,
   pageSize: number,
+  options: SyncOptions = {},
 ): Promise<sync.SyncResponse> {
   const counter = await ctx.counter();
   if (request.since > counter) {
@@ -354,11 +381,15 @@ export async function runSync(
     await applySyncConfig(ctx, request.configRevision as number, request.config);
   }
   const classifier = markdown.createRoleClassifier(ctx.config.roles);
-  const client = request.client ?? 'unknown-client';
+  const client = request.client ?? options.defaultClient ?? 'unknown-client';
+  const bindClients = options.bindClients ?? false;
+  if (bindClients) await refuseTakenIds(ctx, request);
 
   // --- The ops, in seq order.
   const server = await ctx.names();
-  const done = new Map(server.entries.map((e) => [e.id, e.mutation as number]));
+  const done = new Map(
+    server.entries.map((e) => [e.id, { mutation: e.mutation as number, client: e.client }]),
+  );
   const ids = request.ops.flatMap((op) => (op.op === 'name' && !done.has(op.id) ? [op.id] : []));
   const taken = new Set(
     ids.length === 0
@@ -371,7 +402,7 @@ export async function runSync(
         ).map((r) => r.id),
   );
   // The run applies records as it goes: to its own copy (the names handed out are read only).
-  const run = new Run(ctx, server.table.clone(), done, taken, classifier, client);
+  const run = new Run(ctx, server.table.clone(), done, taken, classifier, client, bindClients);
   for (const op of request.ops) {
     run.results.push(op.op === 'name' ? await run.name(op) : await run.text(op));
   }
@@ -431,6 +462,35 @@ export async function runSync(
     events: page.events,
     changes: page.changes,
   };
+}
+
+/**
+ * Refuses (409 `id-taken`) a request with an event or change record whose id
+ * the brain already holds under another client: never a duplicate of it.
+ */
+async function refuseTakenIds(ctx: BrainContext, request: sync.SyncRequest): Promise<void> {
+  for (const [table, records] of [
+    ['events', request.events],
+    ['changes', request.changes],
+  ] as const) {
+    if (records.length === 0) continue;
+    const held = new Map(
+      (
+        await ctx.query<{ id: string; client: string }>(
+          `SELECT id, client FROM ${table} WHERE brain_id = $1 AND id = ANY($2::text[])`,
+          [ctx.brainId, records.map((r) => r.id)],
+        )
+      ).map((r) => [r.id, r.client]),
+    );
+    const i = records.findIndex((r) => held.has(r.id) && held.get(r.id) !== r.client);
+    if (i >= 0) {
+      throw new HttpError(
+        409,
+        'id-taken',
+        `${table === 'events' ? 'event' : 'change'} ${i + 1} reuses the id of another client's record`,
+      );
+    }
+  }
 }
 
 export interface Page {

@@ -224,7 +224,15 @@ describePg('converting a version 1 brain', () => {
     await writeV1Brain(pool, brain);
     await writeV1Brain(pool, other);
     await writeV1Brain(pool, swap, { log: SWAP_LOG, changes: [], texts: {} });
-    expect((await migrate(pool)).applied).toEqual([6]);
+    expect(
+      (
+        await migrate(
+          pool,
+          MIGRATIONS.filter((m) => m.version <= 6),
+        )
+      ).applied,
+    ).toEqual([6]);
+    await migrate(pool); // and the later ones
   }, 60_000);
 
   it('marks existing brains as format 1, which the stores refuse', async () => {
