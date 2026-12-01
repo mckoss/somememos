@@ -125,3 +125,8 @@ Collected while Mike was away overnight (from 2026-11-27). None of these blocked
     - Now the edited text is kept as a conflict copy. A delete made by 0.10.1 or earlier that has not synced yet still behaves the old way.
     - It needed "Compare again" (or connecting to a different server) at just that moment, so it is unlikely to have happened to you. The server in production holds no second brain yet.
 
+28. **`somememos guide`: choices to confirm** (PLAN.md section 4, "Guidance for agents").
+    - Nothing is installed into an agent's own settings. An agent runs `somememos guide` because its instructions say to; `somememos help agents` now says so. A `somememos setup` command that adds that line on a machine for you, as Beads does, is not built. Say if you want it.
+    - Fetching your instructions through `guide` counts as one read of `AGENTS.md`, kept out of the hot lists.
+    - If your second brain has an `AGENTS.md` from before the guidance role existed, `guide` does not treat it as instructions until you run `somememos init --guidance` (or accept the offer on Browse), which gives it that role. It changes nothing in the file.
+

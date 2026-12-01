@@ -181,8 +181,8 @@ Goal: PLAN.md section 6, "Revised 2026-11-29". Asked for on 29 November after 0.
 
 Goal: PLAN.md section 4, "Guidance for agents". After milestone S.
 
-- [ ] **G.1 The `guide` role** (brought forward as B.5) in core and the default layout (`AGENTS.md`, `preferences/`, `skills/`), searchable and kept out of the activation lists.
-- [ ] **G.2 `somememos guide`,** and the agent help text pointing at it.
+- [x] **G.1 The `guide` role** (brought forward as B.5) in core and the default layout (`AGENTS.md`, `preferences/`, `skills/`), searchable and kept out of the activation lists.
+- [x] **G.2 `somememos guide`,** and the agent help text pointing at it.
 - [ ] **G.3 Skills on each machine.** Install the `skills/` folder where the agent looks for skills, and keep it in step. Needs the decision on files that are not markdown.
 - [ ] **G.4 Web app.** A place to see and edit instructions, preferences and skills.
 

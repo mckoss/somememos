@@ -326,7 +326,7 @@ A brain's config maps **roles** to path patterns. somememos works with whatever 
 | `dated`    | `diary/`       | An entry for one day, with the date known from the path. Searchable and a source of mentions. Whether dated entries are scored is an experiment |
 | `source`   | `sources/`     | Immutable source material. Searchable; a commit that changes one is refused        |
 | `blog`     | `blog/`        | A dated post the owner can publish on the somememos website (section 8). Scored and searchable like a memo, with its date known from the path |
-| `guide`    | `AGENTS.md`, `preferences/`, `skills/` | Guidance for agents (below). Searchable, kept out of the activation lists. Planned, not built |
+| `guide`    | `AGENTS.md`, `preferences/`, `skills/` | Guidance for agents (below). Searchable, kept out of the activation lists |
 | `excluded` | (none)         | Never indexed, logged or shown                                                     |
 
 - **The product calls the whole thing a "second brain"** in everything a person reads (decided 2026-11-28); "brain" remains the short name in code, the API and this plan.
@@ -345,6 +345,12 @@ Decided 2026-11-28; in the backlog as milestone G (IMPLEMENTATION.md), after sig
   - `skills/`: one folder per skill, each with a `SKILL.md`, shared by every agent connected to the second brain.
 - **Guide notes are searchable and have history like any note, but stay out of `hot`, `trending` and `neglected`.** Agents read their instructions at the start of every session; counted as activity, that would fill the hot list with them. Their reads are still logged, so an experiment can revisit this.
 - **Agents get them through the CLI:** `somememos guide` prints the instructions and lists preferences and skills; `somememos read` fetches one. A later command installs the `skills/` folder into the place an agent looks for skills on that machine, and keeps it in step.
+- **`somememos guide` as built (0.11.0).** It prints the instructions note in full, then the preferences and the skills one line each, with the command to read one. `engine.guide()` returns the same on every host, and the remote CLI reads it from `GET /api/brains/{b}/guide`.
+    - The instructions note is the root note the guide role names: `AGENTS.md` when it is one, otherwise the first by name. A root `AGENTS.md` that no guide pattern covers (a second brain from before the role existed) is not taken as instructions; `guide` says so and points to `somememos init --guidance`.
+    - A note's one line is its `description` (or `summary`) property when it has one, otherwise its first sentence, cut to 200 characters. It is worked out on each call and never stored.
+    - A skill is a folder directly in `skills/` with a `SKILL.md`; other markdown beside it is listed by path.
+    - Reading the instructions this way logs one read of that note, as `somememos read` would; the lists log nothing. `--no-record` skips the read.
+    - `somememos help agents` tells an agent to run `somememos guide` first. Nothing is installed into an agent's own settings: an agent runs it because its instructions say to.
 - **Open:** a skill is often more than markdown (scripts, templates). somememos stores only markdown today, so files of other kinds in `skills/` wait on the attachments question (section 12, item 0). Until then a skill is its `SKILL.md` and any other markdown beside it.
 
 ### What does *not* count

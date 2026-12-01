@@ -90,5 +90,5 @@ Decided with Mike on 28 November: PLAN.md section 4, "Identity"; tasks in IMPLEM
 - [x] Milestone B2 (v0.10.0): a plus sign on each folder in Browse opens the editor directly; the name is the file name and must be lower-case words joined by hyphens; no New entry in the bar; an empty folder can be made. (The leftovers were finished in v0.10.1.)
 - [x] Notes over 2 MB (v0.10.1): never shown as empty or editable on another device, and listed on the device that has them
 - [x] Sync after "Compare again" (v0.10.2, deployed as v0.10.3 after CI failed on a slow test's time limit): three faults found by the raised-count property tests and fixed, one of which silently deleted an edit made on another device; the properties now also cover empty folders, second names, too-large notes and repeated resets, and ran clean at 10,000 runs in memory
-- [ ] Milestone G: the `guide` role, `preferences/` and `skills/` (backlog)
+- [~] Milestone G: the `guide` role and the guidance places (v0.9.0) and `somememos guide` (v0.11.0) are done. Left: installing `skills/` where each machine's agent looks for skills (waits on storing files that are not markdown), and a web screen for guidance beyond Browse.
 

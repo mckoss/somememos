@@ -1,6 +1,6 @@
 {
   "name": "@somememos/pg-store",
-  "version": "0.10.3",
+  "version": "0.11.0",
   "private": true,
   "description": "somememos storage over Postgres, for the server.",
   "license": "Apache-2.0",
