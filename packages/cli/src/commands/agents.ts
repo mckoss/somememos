@@ -9,11 +9,8 @@ A somememos brain is markdown notes plus a time-aware index of what has been
 read, edited and linked. Use the CLI, not grep and cat. The flow is the same
 whether the brain is a local folder or on a server (remote mode):
 
-1. First, before anything else: \`somememos guide\`. It prints the owner's
-   instructions for agents in full, and lists their preferences (one note
-   per tool or topic) and skills, one line each. Follow the instructions;
-   read a preference or skill with \`somememos read <path>\` when its line
-   says it applies to your task.
+1. Start every session with \`somememos guide\`: the owner's instructions,
+   then preferences and skills one line each (read the ones that apply).
 2. Orient: \`somememos hot\` lists what is active now (also \`trending\`,
    \`neglected\`); \`somememos log\` shows what changed recently and why.
 3. Search before you grep: \`somememos search <words>\` prints one note per

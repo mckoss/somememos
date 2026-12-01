@@ -474,6 +474,7 @@ describe('help agents', () => {
     const r = await cli('/nonexistent', ['help', 'agents']);
     expect(r.code).toBe(EXIT_OK);
     for (const word of [
+      'somememos guide',
       'somememos hot',
       'somememos search',
       'somememos read',
@@ -481,6 +482,7 @@ describe('help agents', () => {
     ]) {
       expect(r.stdout).toContain(word);
     }
-    expect(r.stdout.trimEnd().split('\n').length).toBeLessThanOrEqual(25);
+    // Short enough to paste into AGENTS.md: 25 lines, and the guide step.
+    expect(r.stdout.trimEnd().split('\n').length).toBeLessThanOrEqual(27);
   });
 });
