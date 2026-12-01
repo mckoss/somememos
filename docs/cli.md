@@ -196,6 +196,40 @@ Until you commit, every command reminds you on standard error:
 somememos: 1 changed note not committed; run somememos commit -m "<why>"
 ```
 
+### Guidance for agents: guide
+
+The guidance places (`AGENTS.md`, `preferences/`, `skills/`; see [A new brain](#a-new-brain)) hold what every agent working with the second brain should know. `somememos guide` is the one command an agent runs at the start of a session to receive it: the instructions in full under a heading, then the preferences and the skills as short tables, a name and one line each, with the command that reads one:
+
+```
+$ somememos guide
+Instructions: AGENTS.md
+-----------------------
+
+# Instructions for agents
+
+Write commit subjects in the imperative. Ask before deleting a note.
+
+Preferences: 2
+--------------
+
+  commit-messages  Short subject, then a body that says why.
+  editor           Two spaces, never tabs.
+
+Read one: somememos read preferences/<name>.md
+
+Skills: 1
+---------
+
+  release  Cut a release: bump the version, tag it, write the notes.
+      also: skills/release/checklist.md
+
+Read one: somememos read skills/<name>/SKILL.md
+```
+
+A note's line is its front matter's `description` (or `summary`), else the first sentence of its first paragraph, at most 200 characters; it is worked out when you run `guide` and never stored. A skill is a folder in `skills/` with a `SKILL.md`; other markdown in its folder is listed under it by path. A place that is missing or empty is one line saying so, and when places are missing `guide` says how to add them (`somememos init --guidance`). No guidance is a normal state: `guide` exits 0.
+
+Reading the instructions through `guide` records one read of that note, as `somememos read` does; `--no-record` skips it. Listing the preferences and skills records nothing. Excluded notes never appear. `--json` prints the whole result: `{namesRevision, instructions, preferences, skills, looseSkillFiles, status}` (see `somememos help guide`).
+
 ### Renaming, moving and deleting: mv and rm
 
 A note is not its path. Rename or move it with `somememos mv`: it keeps its id, so its history, scores and change log stay with it, and no note gets a new version. Every `[[link]]` that names it is respelled in the files that link to it, so it still finds it, including files you have edited and not committed. That is not an edit, and logs nothing.
@@ -303,6 +337,7 @@ Run `somememos help <command>` (or `somememos <command> --help`) for the full he
 
 | Command | What it does |
 |---|---|
+| `guide` | Print the guidance for agents: the instructions (`AGENTS.md`) in full, then the preferences and skills, one line each. Agents run it first in every session. Records a read of the instructions (`--no-record` to skip). |
 | `search <words…>` | Keyword search over every indexed note, ranked by `--mode` (hot, trending, neglected or all). Logs nothing. |
 | `hot` | Notes ranked by recent activity (the week half-life). |
 | `trending` | Notes whose activity is rising, as a pace against their usual rate. |

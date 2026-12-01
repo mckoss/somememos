@@ -9,20 +9,25 @@ A somememos brain is markdown notes plus a time-aware index of what has been
 read, edited and linked. Use the CLI, not grep and cat. The flow is the same
 whether the brain is a local folder or on a server (remote mode):
 
-1. Orient: \`somememos hot\` lists what is active now (also \`trending\`,
+1. First, before anything else: \`somememos guide\`. It prints the owner's
+   instructions for agents in full, and lists their preferences (one note
+   per tool or topic) and skills, one line each. Follow the instructions;
+   read a preference or skill with \`somememos read <path>\` when its line
+   says it applies to your task.
+2. Orient: \`somememos hot\` lists what is active now (also \`trending\`,
    \`neglected\`); \`somememos log\` shows what changed recently and why.
-2. Search before you grep: \`somememos search <words>\` prints one note per
+3. Search before you grep: \`somememos search <words>\` prints one note per
    line (path, heading, snippet). \`--mode all\` ranks by keywords only.
-3. Read with \`somememos read <path>\`, never cat: it prints the note exactly
+4. Read with \`somememos read <path>\`, never cat: it prints the note exactly
    and records the read. In remote mode it also places the note in the
    working folder at that path; edit that file.
-4. Edit with your usual tools; new notes are new .md files. Write today's
+5. Edit with your usual tools; new notes are new .md files. Write today's
    diary entry at the path \`somememos diary\` prints.
-5. Commit with a reason: \`somememos commit -m "<op> <summary>"\` (op: ingest,
+6. Commit with a reason: \`somememos commit -m "<op> <summary>"\` (op: ingest,
    update, session, query or lint). In remote mode, if someone changed a note
    meanwhile, commit saves theirs as <name>.server.md: merge it into your
    file, delete the .server.md, and commit again. Never write changelog files.
-6. Rename, move, delete only with \`somememos mv\` / \`rm\` (notes or folders):
+7. Rename, move, delete only with \`somememos mv\` / \`rm\` (notes or folders):
    links follow; a file renamed by other means is reported with what to run.
 
 Every command reminds you of uncommitted edits; \`--json\` gives full records;
@@ -107,5 +112,7 @@ http:// (anyone on the network could read it), except to this machine
 to connect, clone or sync, or set SOMEMEMOS_ALLOW_INSECURE=1 (needed for
 every command of a working folder or environment-only mode on such a server).
 
-Then follow \`somememos help agents\`.
+Then, at the start of every session, run \`somememos guide\` first: it
+prints the owner's instructions for agents and lists their preferences and
+skills. After that, follow \`somememos help agents\`.
 `;

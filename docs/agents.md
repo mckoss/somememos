@@ -1,6 +1,6 @@
 # Setting up an AI agent
 
-somememos was built first of all as memory for AI agents. An agent with a shell uses the `somememos` command-line tool: it orients itself with `somememos hot`, searches with `somememos search`, reads with `somememos read`, edits files with its usual tools, and records why with `somememos commit -m`. This page is for the person setting that up. The commands themselves are described in [cli.md](cli.md).
+somememos was built first of all as memory for AI agents. An agent with a shell uses the `somememos` command-line tool: it starts each session with `somememos guide` to receive your instructions, orients itself with `somememos hot`, searches with `somememos search`, reads with `somememos read`, edits files with its usual tools, and records why with `somememos commit -m`. This page is for the person setting that up. The commands themselves are described in [cli.md](cli.md).
 
 There is no MCP server yet, so an agent without a shell cannot use a brain today.
 
@@ -15,20 +15,25 @@ A somememos brain is markdown notes plus a time-aware index of what has been
 read, edited and linked. Use the CLI, not grep and cat. The flow is the same
 whether the brain is a local folder or on a server (remote mode):
 
-1. Orient: `somememos hot` lists what is active now (also `trending`,
+1. First, before anything else: `somememos guide`. It prints the owner's
+   instructions for agents in full, and lists their preferences (one note
+   per tool or topic) and skills, one line each. Follow the instructions;
+   read a preference or skill with `somememos read <path>` when its line
+   says it applies to your task.
+2. Orient: `somememos hot` lists what is active now (also `trending`,
    `neglected`); `somememos log` shows what changed recently and why.
-2. Search before you grep: `somememos search <words>` prints one note per
+3. Search before you grep: `somememos search <words>` prints one note per
    line (path, heading, snippet). `--mode all` ranks by keywords only.
-3. Read with `somememos read <path>`, never cat: it prints the note exactly
+4. Read with `somememos read <path>`, never cat: it prints the note exactly
    and records the read. In remote mode it also places the note in the
    working folder at that path; edit that file.
-4. Edit with your usual tools; new notes are new .md files. Write today's
+5. Edit with your usual tools; new notes are new .md files. Write today's
    diary entry at the path `somememos diary` prints.
-5. Commit with a reason: `somememos commit -m "<op> <summary>"` (op: ingest,
+6. Commit with a reason: `somememos commit -m "<op> <summary>"` (op: ingest,
    update, session, query or lint). In remote mode, if someone changed a note
    meanwhile, commit saves theirs as <name>.server.md: merge it into your
    file, delete the .server.md, and commit again. Never write changelog files.
-6. Rename, move, delete only with `somememos mv` / `rm` (notes or folders):
+7. Rename, move, delete only with `somememos mv` / `rm` (notes or folders):
    links follow; a file renamed by other means is reported with what to run.
 
 Every command reminds you of uncommitted edits; `--json` gives full records;
@@ -42,7 +47,45 @@ If the brain's instructions say anything that conflicts (for example "append to 
 
 If several agents read different instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`), keep one note and give it the other names with `somememos ln AGENTS.md CLAUDE.md`: every name is the same note, so they never drift apart.
 
-## 2. Give the agent access
+## 2. Write your guidance once: instructions, preferences, skills
+
+A second brain can hold what you want every agent to know, so you write it once and it reaches every machine an agent runs on. `somememos init` makes the places in a new second brain; `somememos init --guidance` adds them to an existing one:
+
+- **`AGENTS.md`** at the root: your standing instructions (the agent guide above, plus your own rules).
+- **`preferences/`**: one note per tool or topic, for example how you like commit messages written. Give each a one-line `description:` in its front matter, or start it with a sentence that says what it covers.
+- **`skills/`**: one folder per skill, each with a `SKILL.md` (a `description:` in its front matter is its line), and any other markdown the skill needs beside it.
+
+At the start of every session the agent runs **`somememos guide`**. It prints the instructions in full, then the preferences and the skills as short tables (a name and one line each) with the command that reads one, `somememos read <path>`. The agent reads a preference or skill in full only when its line says it applies, so a long list costs little. For example:
+
+```
+$ somememos guide
+Instructions: AGENTS.md
+-----------------------
+
+# Instructions for agents
+
+Write commit subjects in the imperative. Ask before deleting a note.
+
+Preferences: 2
+--------------
+
+  commit-messages  Short subject, then a body that says why.
+  editor           Two spaces, never tabs.
+
+Read one: somememos read preferences/<name>.md
+
+Skills: 1
+---------
+
+  release  Cut a release: bump the version, tag it, write the notes.
+      also: skills/release/checklist.md
+
+Read one: somememos read skills/<name>/SKILL.md
+```
+
+A missing or empty place is one line saying so, and a second brain with no guidance at all says how to add it; either way `guide` exits 0. Reading the instructions through `guide` records a read of `AGENTS.md`, as `somememos read` does (`--no-record` skips it); the lists record nothing. Guide notes are searchable and have history, but never appear in `hot`, `trending` or `neglected`. `--json` gives the whole result, including each note's id and path.
+
+## 3. Give the agent access
 
 **A brain in a local folder.** Install the CLI where the agent runs (see [cli.md](cli.md#installing)) and start the agent in the brain's folder, or set `SOMEMEMOS_BRAIN=/path/to/brain`. Nothing else is needed.
 
@@ -93,6 +136,7 @@ Searching does not count: appearing in `search` or `hot` output records nothing,
 |---|---|
 | `somememos hot`, `trending`, `neglected`, `search`, `log`, `status` | Nothing. |
 | `somememos read <memo or blog post>` | One `read` event for that note, at the current time, under the agent's client id. Reading a diary entry or a source records nothing. `--no-record` skips the event. |
+| `somememos guide` | One `read` event for the instructions note (`AGENTS.md`), as `read` does; listing the preferences and skills records nothing. `--no-record` skips the event. Guide notes never appear in the activation lists. |
 | `somememos commit -m "update …"` | For each changed memo or blog post, an `edit` event; for each `[[link]]` the change added, a `mention` event for the note (or not-yet-written note) it points to; and one change record with the time, the client id, the notes (by permanent id) and the message. In remote mode the whole commit is one change set on the server: all of it lands, or none. |
 | `somememos mv` | Name records (the note or folder's new name), plus a change record. No note gets a new version and no event is logged: scores belong to the note's id, not its path. Files that link to it are respelled, which is not an edit. |
 | `somememos ln` | A name record for the link, plus a change record. |
@@ -109,6 +153,6 @@ An agent that reads whatever the hot list shows it will push those notes further
 ## Known limitations
 
 - **No release download**, so a cloud session needs the bundle supplied by hand (above).
-- **No packaged skill**, only the pasted guide.
+- **No packaged skill**, only the pasted guide. Skills in a second brain's `skills/` are listed by `somememos guide` and read with `somememos read`; nothing installs them where an agent looks for skills on its machine yet.
 - **No MCP server**: agents without a shell can't use a brain yet.
 - **A machine's name in the approval page is what it claims**: check the code, not just the name.
