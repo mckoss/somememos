@@ -218,7 +218,8 @@ export function createRemoteEngine(client: RemoteClient): RemoteEngine {
       unavailable('the guidance places', 'run it in a clone, or add them from the web app'),
     createGuidance: async () =>
       unavailable('adding the guidance places', 'run it in a clone, or add them from the web app'),
-    guide: async () => unavailable('somememos guide', 'the server has no guide route yet'),
+    guide: (options = {}) =>
+      client.brain('GET', 'guide', { query: options.record === false ? { record: false } : {} }),
     tree: (options = {}) =>
       client.brain('GET', 'tree', { query: { folder: options.folder, depth: options.depth } }),
     createLink: (noteRef, path, options = {}) =>

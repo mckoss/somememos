@@ -31,6 +31,7 @@
 //   POST   /api/brains/{b}/links/delete { link, message? }       → LinkResult
 //   GET    /api/brains/{b}/folders                               → { folders: FolderView[] }
 //   GET    /api/brains/{b}/tree?folder=&depth=                   → TreeView
+//   GET    /api/brains/{b}/guide?record=false                    → GuideView (logs a read of the instructions)
 //   POST   /api/brains/{b}/folders/delete { folder, message? }   → { id, path }
 //   GET    /api/brains/{b}/log?note=&op=&since=&until=&limit=&all=&q=  → { changes: ChangeView[] }
 //   GET    /api/brains/{b}/status                                → EngineStatus
@@ -72,7 +73,7 @@
 //
 // Requests that log nothing (search, list, names, log, status, titles,
 // dangling, links, folders, tree, history and versions, GET diary, a note read
-// with `record=false`) run without the brain's lock on a read-only snapshot
+// or the guide with `record=false`) run without the brain's lock on a read-only snapshot
 // (`BrainService.readBrain`); everything else is serialized per brain
 // (`BrainService.withBrain`).
 //
@@ -751,6 +752,15 @@ export function createApp(options: AppOptions): App {
       allow('GET');
       const { folder, depth } = parseQuery(TreeQuery, params);
       return answer(await readBrain((ctx) => ctx.engine.tree(defined({ folder, depth }))));
+    }
+
+    // Guidance for agents (`somememos guide`). The engine leaves excluded
+    // notes out; reading the instructions logs a read, as a note read does.
+    if (action === 'guide' && tail.length === 0) {
+      allow('GET');
+      const { record } = parseQuery(ReadQuery, params);
+      const run = record === false ? readBrain : withBrain;
+      return answer(await run((ctx) => ctx.engine.guide(record === undefined ? {} : { record })));
     }
 
     if (tail.length > 0) throw new HttpError(404, 'not-found', 'no such route');
