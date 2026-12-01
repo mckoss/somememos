@@ -38,6 +38,14 @@ export {
 export { parseNote, type ParsedNote } from './note.js';
 export { isPublished } from './publish.js';
 export {
+  DESCRIPTION_MAX,
+  cutAtWord,
+  firstParagraph,
+  firstSentence,
+  frontMatterScalar,
+  noteDescription,
+} from './summary.js';
+export {
   baseName,
   dirName,
   hasNonMarkdownExtension,

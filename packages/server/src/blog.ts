@@ -137,47 +137,10 @@ export function postKey(path: string, date: string | null): { key: string; slug:
   return { key: `${y}/${m}/${d}/${slug}`, slug };
 }
 
-const SIMPLE_KEY = (key: string) => new RegExp(`^${key}[ \\t]*:[ \\t]*(.*)$`);
-
-/** A simple one-line scalar from front matter (`description: …`), or null. */
-function frontMatterScalar(raw: string, keys: readonly string[]): string | null {
-  for (const key of keys) {
-    const re = SIMPLE_KEY(key);
-    for (const line of raw.split('\n')) {
-      const m = re.exec(line);
-      if (!m) continue;
-      let v = (m[1] ?? '').trim();
-      const quoted = /^(["'])(.*)\1$/.exec(v);
-      if (quoted) v = quoted[2] as string;
-      else v = v.replace(/(^|[ \t])#.*$/, '').trim();
-      if (v !== '' && !/^[|>[{&*!%@`]/.test(v)) return v;
-    }
-  }
-  return null;
-}
-
-function firstParagraph(lines: readonly markdown.ScannedLine[], from: number): string | null {
-  const para: string[] = [];
-  // HTML comments are private remarks: never part of a summary.
-  let open = false;
-  for (let i = from; i < lines.length; i++) {
-    const line = lines[i] as markdown.ScannedLine;
-    if (open || line.kind === 'text') {
-      const stripped = markdown.stripHtmlComments(line.text, open);
-      open = stripped.open;
-      if (line.kind !== 'text') continue;
-      const text = stripped.text.trim();
-      if (text === '') {
-        if (para.length > 0 && !open) break;
-        continue;
-      }
-      if (/^\s*(?:[-*+>]|\d+[.)]|\||!\[)/.test(text) && para.length === 0) continue;
-      para.push(text);
-    } else if (para.length > 0) break;
-  }
-  const text = markdown.stripInlineMarkdown(para.join(' '));
-  if (text === '') return null;
-  return text.length > 200 ? `${text.slice(0, 199).replace(/\s+\S*$/, '')}…` : text;
+/** A post's first paragraph, cut to 200 characters on a word boundary. */
+function summaryOf(scan: markdown.BlockScan): string | null {
+  const text = markdown.firstParagraph(scan.lines, scan.bodyStart);
+  return text === null ? null : markdown.cutAtWord(text, 200);
 }
 
 function humanize(slug: string): string {
@@ -225,8 +188,8 @@ function headlineOf(
   const title = scan.frontMatter?.title ?? (heading ? headingText(heading) : humanize(slug));
   const description =
     (scan.frontMatter
-      ? frontMatterScalar(scan.frontMatter.raw, ['description', 'summary'])
-      : null) ?? firstParagraph(scan.lines, scan.bodyStart);
+      ? markdown.frontMatterScalar(scan.frontMatter.raw, ['description', 'summary'])
+      : null) ?? summaryOf(scan);
   return { title, description };
 }
 
