@@ -5,6 +5,7 @@ import { configCommand } from './config.js';
 import { connectCommand } from './connect.js';
 import { diaryCommand } from './diary.js';
 import { evalCommand } from './eval/command.js';
+import { guideCommand } from './guide.js';
 import { lnCommand, mvCommand, rmCommand } from './files.js';
 import { loginCommand, logoutCommand } from './login.js';
 import { historyCommand, restoreCommand } from './history.js';
@@ -31,6 +32,7 @@ export type { Command } from './types.js';
  * reminder behave the same everywhere.
  */
 export const commands: readonly Command[] = [
+  guideCommand,
   searchCommand,
   hotCommand,
   trendingCommand,

@@ -224,6 +224,15 @@ describePg(
         expect(rj.root, `${args.join(' ')} --json`).toEqual(lj.root);
       }
       expect(JSON.stringify(await json(work, ['tree']))).not.toContain(EXCLUDED_FOLDER);
+      // The guide: the same result but for the names revision; only the hint
+      // for adding the places differs (init --guidance needs a local copy).
+      const lg = await json<{ namesRevision: number }>(local, ['guide', '--no-record']);
+      const rg = await json<{ namesRevision: number }>(work, ['guide', '--no-record']);
+      expect({ ...rg, namesRevision: 0 }).toEqual({ ...lg, namesRevision: 0 });
+      const lgText = (await ok(local, ['guide', '--no-record'])).stdout.split('\n');
+      const rgText = (await ok(work, ['guide', '--no-record'])).stdout.split('\n');
+      expect(rgText.slice(0, -2)).toEqual(lgText.slice(0, -2));
+      expect(rgText.at(-2)).toContain('somememos clone');
       // Same usage errors and exit codes.
       for (const args of [
         ['search'],
