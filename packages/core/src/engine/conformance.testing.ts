@@ -1306,6 +1306,131 @@ export function describeEngineConformance(
     );
 
     it(
+      'gives an agent its guidance: the instructions read and logged, the lists with one line each',
+      { timeout },
+      async () => {
+        const b = await brain();
+        await b.engine.index();
+        // Nothing yet: a normal state, not an error, and nothing is logged.
+        const empty = await b.engine.guide();
+        expectJsonSafe(empty);
+        expect(empty).toMatchObject({
+          instructions: null,
+          preferences: [],
+          skills: [],
+          looseSkillFiles: [],
+          status: { complete: false },
+        });
+        expect(await b.entries()).toEqual([]);
+
+        await b.engine.createGuidance();
+        await b.engine.saveNote('memos/kiln.md', '# Kiln\n\nGlaze firing notes.\n');
+        const agents = '# Instructions\n\nCheck [[memos/kiln]] before firing.\n';
+        const agentsSaved = await b.engine.saveNote('AGENTS.md', agents, {
+          baseHash: (await b.engine.readNote('AGENTS.md', { record: false })).hash,
+        });
+        await b.engine.saveNote(
+          'preferences/commit-messages.md',
+          '---\ntitle: Commit messages\ndescription: "Short subject, then why."\n---\n\nLong body that is never listed.\n',
+        );
+        await b.engine.saveNote(
+          'preferences/editor/tabs.md',
+          '# Tabs\n\nUse two spaces. Never tabs, except in [[memos/kiln]] tables. More text here.\n',
+        );
+        await b.engine.saveNote('preferences/bare.md', '# Bare\n');
+        await b.engine.saveNote(
+          'skills/release/SKILL.md',
+          '---\nname: release\ndescription: Cut a release and tag it.\n---\n\n# Release\n\nSteps follow.\n',
+        );
+        await b.engine.saveNote('skills/release/checklist.md', '# Checklist\n\nTick each.\n');
+        await b.engine.saveNote('skills/release/notes/extra.md', '# Extra\n');
+        await b.engine.saveNote('skills/draft/plan.md', '# Plan\n\nNo skill file yet.\n');
+        await b.engine.saveNote('skills/loose.md', '# Loose\n');
+        b.tick();
+        const events = await b.entries();
+
+        const view = await b.engine.guide();
+        expectJsonSafe(view);
+        expect(view.instructions).toEqual({
+          id: agentsSaved.status === 'saved' ? agentsSaved.id : '',
+          path: 'AGENTS.md',
+          title: 'Instructions',
+          // As a reader sees it: the link by its name.
+          text: '# Instructions\n\nCheck [[kiln]] before firing.\n',
+          absent: false,
+          hash: agentsSaved.status === 'saved' ? agentsSaved.hash : '',
+          recorded: true,
+        });
+        expect(view.preferences.map((p) => [p.path, p.title, p.description])).toEqual([
+          ['preferences/bare.md', 'Bare', null],
+          ['preferences/commit-messages.md', 'Commit messages', 'Short subject, then why.'],
+          ['preferences/editor/tabs.md', 'Tabs', 'Use two spaces.'],
+        ]);
+        for (const p of view.preferences) expect(p.id).toMatch(/^n_/);
+        expect(view.skills).toEqual([
+          {
+            id: expect.stringMatching(/^n_/),
+            path: 'skills/release/SKILL.md',
+            title: 'Release',
+            description: 'Cut a release and tag it.',
+            name: 'release',
+            folder: 'skills/release',
+            files: ['skills/release/checklist.md', 'skills/release/notes/extra.md'],
+          },
+        ]);
+        expect(view.looseSkillFiles).toEqual(['skills/draft/plan.md', 'skills/loose.md']);
+        expect(view.status.complete).toBe(true);
+        // One read event, for the instructions note, dated now; the lists log nothing.
+        const after = await b.entries();
+        expect(after.slice(0, events.length)).toEqual(events);
+        expect(after.slice(events.length)).toEqual([
+          { kind: 'read', item: view.instructions?.id, time: b.clock() },
+        ]);
+        // Guide notes stay out of the activation lists.
+        for (const mode of ['hot', 'trending', 'neglected'] as const) {
+          const list = await b.engine.list(mode);
+          expect(list.results.every((r) => r.role !== 'guide')).toBe(true);
+        }
+        // Not recording: the same view, nothing logged.
+        b.tick();
+        const quiet = await b.engine.guide({ record: false });
+        expect(quiet.instructions).toMatchObject({ recorded: false, path: 'AGENTS.md' });
+        expect({ ...quiet, instructions: null }).toEqual({ ...view, instructions: null });
+        expect(await b.entries()).toEqual(after);
+
+        // Excluded notes never appear: a folder of preferences excluded later.
+        await b.engine.saveNote('preferences/private/secret-otter.md', '# Otter\n\nHidden.\n');
+        await b.engine.saveNote('skills/hush/SKILL.md', '# Hush\n\nQuiet skill.\n');
+        expect((await b.engine.guide({ record: false })).preferences).toHaveLength(4);
+        const roles = b.engine.config.roles;
+        const hidden = configWith({
+          ...roles,
+          excluded: [...(roles.excluded ?? []), 'preferences/private/', 'skills/hush/'],
+        });
+        await applyConfigChange({
+          stores: b.stores,
+          text: b.text,
+          from: b.engine.config,
+          to: hidden,
+        });
+        const e = createEngine({ stores: b.stores, text: b.text, config: hidden, now: b.clock });
+        const fenced = await e.guide({ record: false });
+        expect(JSON.stringify(fenced)).not.toMatch(/otter|hidden|hush|quiet/i);
+        expect(fenced.preferences.map((p) => p.path)).toEqual(view.preferences.map((p) => p.path));
+        expect(fenced.skills.map((x) => x.name)).toEqual(['release']);
+
+        // The guide role names the instructions: another root guide note when AGENTS.md is gone.
+        const other = await brain(configWith({ ...ROLES, guide: ['CLAUDE.md'] }));
+        await other.engine.index();
+        await other.engine.saveNote('CLAUDE.md', 'Plain words first. Then more.\n');
+        await other.engine.saveNote('AGENTS.md', '# Not guidance here\n').catch(() => null);
+        const g = await other.engine.guide({ record: false });
+        expect(g.instructions).toMatchObject({ path: 'CLAUDE.md', recorded: false });
+        expect(g.preferences).toEqual([]);
+      },
+    );
+
+    it(
       'makes an empty folder: a slug name, in a folder that exists, not taken, not excluded',
       { timeout },
       async () => {
@@ -2223,6 +2348,40 @@ export function describeEngineConformance(
             );
             expect((await b.engine.status()).absent).toEqual([]);
             expect((await b.engine.search('quartzite')).results.map((r) => r.item)).toEqual([id]);
+          },
+        );
+
+        it(
+          'is listed as such by guide, and an absent instructions note says so',
+          { timeout },
+          async () => {
+            const GUIDED = { ...ROLES, guide: ['AGENTS.md', 'preferences/', 'skills/'] };
+            const a = await brain(configWith(GUIDED, 'phone'));
+            const b = await brain(configWith(GUIDED, 'laptop'));
+            const server = new ModelSyncServer({ roles: GUIDED, now: a.clock });
+            const send = (r: unknown) => server.handle(r);
+            for (const x of [a, b]) await x.engine.index();
+            await a.engine.saveNote('AGENTS.md', bigText('basalt'));
+            await a.engine.saveNote('preferences/big.md', bigText('granite'));
+            await a.engine.saveNote('preferences/small.md', '# Small\n\nShort and kept.\n');
+            await runSync(a.engine, send);
+            await runSync(b.engine, send);
+            const view = await b.engine.guide();
+            expect(view.instructions).toMatchObject({
+              path: 'AGENTS.md',
+              text: null,
+              absent: true,
+              hash: null,
+              recorded: false,
+            });
+            expect(view.preferences.map((p) => [p.path, p.description, p.absent])).toEqual([
+              ['preferences/big.md', null, true],
+              ['preferences/small.md', 'Short and kept.', undefined],
+            ]);
+            expect(await b.entries().then((e) => e.filter((x) => x.kind === 'read'))).toEqual([]);
+            // The owner reads it whole.
+            const mine = await a.engine.guide({ record: false });
+            expect(mine.instructions?.text).toContain('basalt');
           },
         );
 

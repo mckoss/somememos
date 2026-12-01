@@ -314,7 +314,7 @@ describePg('the excluded boundary (security review 2026-11-29)', () => {
   it('5: links and folders leave excluded objects out', async () => {
     const server = await testServer();
     const fx = await excludedBrain(server, 'f5');
-    for (const path of ['links', 'links?broken=true', 'folders']) {
+    for (const path of ['links', 'links?broken=true', 'folders', 'tree', 'guide']) {
       const r = await server.request('GET', `${fx.base}/${path}`);
       expect(r.status).toBe(200);
       expect(leaks(fx, {}, r), path).toEqual([]);
@@ -600,6 +600,9 @@ describePg('the excluded boundary (security review 2026-11-29)', () => {
             'links',
             'links?broken=true',
             'folders',
+            'tree',
+            'guide',
+            'guide?record=false',
             'titles',
             'dangling',
             'log?all=true',

@@ -53,7 +53,15 @@ import { updateRemoved } from '../sync/state.js';
 import { BrainContext, nameError, pathCovers, type EngineOptions } from './context.js';
 import { localDate } from './dates.js';
 import { buildTree, treeDepth } from './tree.js';
-import { AGENTS_STARTER_TEXT, guidanceStatus, withGuidePatterns } from './guidance.js';
+import {
+  AGENTS_STARTER_TEXT,
+  GUIDANCE_PLACES,
+  guidanceStatus,
+  instructionsNote,
+  skillsIn,
+  guideNotesIn,
+  withGuidePatterns,
+} from './guidance.js';
 import { applyConfigChange } from './reconfigure.js';
 import { createSyncMethods } from './sync.js';
 import {
@@ -73,6 +81,10 @@ import {
   type Finite,
   type FolderView,
   type GuidanceResult,
+  type GuideEntry,
+  type GuideInstructions,
+  type GuideOptions,
+  type GuideView,
   type ImportResult,
   type LinkObjectView,
   type LinkResult,
@@ -92,6 +104,7 @@ import {
   type SaveResult,
   type SearchOptions,
   type SearchResponse,
+  type TreeNote,
   type TreeOptions,
   type TreeView,
 } from './types.js';
@@ -596,6 +609,88 @@ export function createEngine(options: EngineOptions): Engine {
     };
   };
 
+  /** `Engine.readNote` without the queue: guide reads its instructions through it. */
+  const readImpl = async (ref: string, opts: ReadNoteOptions): Promise<NoteView> => {
+    let { table } = await ctx.names();
+    const found = resolveNote(table, ref);
+    if (found.notePath === null) {
+      throw new EngineError(
+        'not-found',
+        'that note has no text (a dangling link or a deleted note)',
+        ref,
+      );
+    }
+    const role = ctx.roleOf(found.notePath);
+    const stored = await ctx.loadStored(found.id);
+    if (stored === undefined) {
+      if (await ctx.isAbsent(found.id)) throw ctx.absentError(found.notePath, 'read');
+      throw new EngineError('not-found', `no text for ${found.path}`, found.path);
+    }
+    const hash = await contentHash(stored);
+    let note = await stores.notes.getNote(found.id);
+    if (!note || note.contentHash !== hash || note.role !== role || note.path !== found.notePath) {
+      await ctx.pass({ ids: [found.id], only: true });
+      note = await stores.notes.getNote(found.id);
+    }
+    if (!note) throw new EngineError('not-found', `no note at ${found.path}`, found.path);
+    let recorded = false;
+    if ((opts.record ?? true) && markdown.recordsReads(note.role)) {
+      const time = now();
+      const event: LogInput = {
+        id: newId(),
+        kind: 'read',
+        item: found.id,
+        time,
+        client: ctx.config.clientId,
+      };
+      await stores.events.append([event], { now: time });
+      await foldWithNames(
+        stores.events,
+        stores.scores,
+        stores.indexMeta,
+        (await ctx.names()).table,
+        foldOptions(ctx.config),
+      );
+      recorded = true;
+    }
+    const names = await ctx.names();
+    table = names.table;
+    const links: LinkView[] = (await stores.notes.linksFrom(found.id)).map((l) => {
+      const target = table.resolveAlias(l.target);
+      const path = table.path(target);
+      return { id: target, path, name: linkSpelling(table, target), dangling: path === null };
+    });
+    links.sort(byPath);
+    const backlinks = (await stores.notes.backlinks(found.id)).map((b) => noteName(table, b));
+    backlinks.sort(byPath);
+    return {
+      id: found.id,
+      path: found.path,
+      notePath: found.notePath,
+      text: render(stored, table),
+      hash,
+      namesRevision: names.head,
+      mtime: note.mtime,
+      title: note.title,
+      role: note.role,
+      date: note.date,
+      published: note.role === 'blog' ? markdown.isPublished(stored) : null,
+      sections: (await stores.terms.sectionsOf(found.id)).map((s) => ({
+        index: s.index,
+        heading: s.heading,
+        startLine: s.startLine,
+        endLine: s.endLine,
+      })),
+      links,
+      backlinks,
+      aliases: table
+        .linksTo(found.id)
+        .map((l) => table.path(l.id) as string)
+        .sort(),
+      recorded,
+    };
+  };
+
   const sync = createSyncMethods(ctx);
 
   const engine: Engine = {
@@ -653,92 +748,7 @@ export function createEngine(options: EngineOptions): Engine {
     list: (mode = 'hot', opts: ListOptions = {}) =>
       serial(() => listImpl(checkMode(mode), checkLimit(opts.limit))),
 
-    readNote: (ref, opts: ReadNoteOptions = {}) =>
-      serial(async (): Promise<NoteView> => {
-        let { table } = await ctx.names();
-        const found = resolveNote(table, ref);
-        if (found.notePath === null) {
-          throw new EngineError(
-            'not-found',
-            'that note has no text (a dangling link or a deleted note)',
-            ref,
-          );
-        }
-        const role = ctx.roleOf(found.notePath);
-        const stored = await ctx.loadStored(found.id);
-        if (stored === undefined) {
-          if (await ctx.isAbsent(found.id)) throw ctx.absentError(found.notePath, 'read');
-          throw new EngineError('not-found', `no text for ${found.path}`, found.path);
-        }
-        const hash = await contentHash(stored);
-        let note = await stores.notes.getNote(found.id);
-        if (
-          !note ||
-          note.contentHash !== hash ||
-          note.role !== role ||
-          note.path !== found.notePath
-        ) {
-          await ctx.pass({ ids: [found.id], only: true });
-          note = await stores.notes.getNote(found.id);
-        }
-        if (!note) throw new EngineError('not-found', `no note at ${found.path}`, found.path);
-        let recorded = false;
-        if ((opts.record ?? true) && markdown.recordsReads(note.role)) {
-          const time = now();
-          const event: LogInput = {
-            id: newId(),
-            kind: 'read',
-            item: found.id,
-            time,
-            client: ctx.config.clientId,
-          };
-          await stores.events.append([event], { now: time });
-          await foldWithNames(
-            stores.events,
-            stores.scores,
-            stores.indexMeta,
-            (await ctx.names()).table,
-            foldOptions(ctx.config),
-          );
-          recorded = true;
-        }
-        const names = await ctx.names();
-        table = names.table;
-        const links: LinkView[] = (await stores.notes.linksFrom(found.id)).map((l) => {
-          const target = table.resolveAlias(l.target);
-          const path = table.path(target);
-          return { id: target, path, name: linkSpelling(table, target), dangling: path === null };
-        });
-        links.sort(byPath);
-        const backlinks = (await stores.notes.backlinks(found.id)).map((b) => noteName(table, b));
-        backlinks.sort(byPath);
-        return {
-          id: found.id,
-          path: found.path,
-          notePath: found.notePath,
-          text: render(stored, table),
-          hash,
-          namesRevision: names.head,
-          mtime: note.mtime,
-          title: note.title,
-          role: note.role,
-          date: note.date,
-          published: note.role === 'blog' ? markdown.isPublished(stored) : null,
-          sections: (await stores.terms.sectionsOf(found.id)).map((s) => ({
-            index: s.index,
-            heading: s.heading,
-            startLine: s.startLine,
-            endLine: s.endLine,
-          })),
-          links,
-          backlinks,
-          aliases: table
-            .linksTo(found.id)
-            .map((l) => table.path(l.id) as string)
-            .sort(),
-          recorded,
-        };
-      }),
+    readNote: (ref, opts: ReadNoteOptions = {}) => serial(() => readImpl(ref, opts)),
 
     saveNote: (ref, text, opts: SaveNoteOptions = {}) =>
       serial(async (): Promise<SaveResult> => {
@@ -1018,6 +1028,84 @@ export function createEngine(options: EngineOptions): Engine {
       serial(async () => {
         const { table } = await ctx.names();
         return guidanceStatus(table, ctx.config.roles, (id) => ctx.isExcludedObject(table, id));
+      }),
+
+    guide: (opts: GuideOptions = {}) =>
+      serial(async (): Promise<GuideView> => {
+        const record = opts.record ?? true;
+        const before = (await ctx.names()).table;
+        const id = instructionsNote(
+          before,
+          (path) => ctx.roleAt(path),
+          (obj) => ctx.isExcludedObject(before, obj),
+        );
+        let instructions: GuideInstructions | null = null;
+        if (id !== undefined) {
+          try {
+            const note = await readImpl(id, { record });
+            instructions = {
+              id: note.id,
+              path: note.notePath,
+              title: note.title,
+              text: note.text,
+              absent: false,
+              hash: note.hash,
+              recorded: note.recorded,
+            };
+          } catch (error) {
+            if (!(error instanceof EngineError) || error.code !== 'text-absent') throw error;
+            const name = before.get(id)?.name ?? '';
+            instructions = {
+              id,
+              path: before.path(id) as string,
+              title: (await stores.notes.getNote(id))?.title ?? name,
+              text: null,
+              absent: true,
+              hash: null,
+              recorded: false,
+            };
+          }
+        }
+
+        // The lists: the outline of each place, and one line of each note.
+        const { table, head } = await ctx.names();
+        const isExcluded = (obj: string) => ctx.isExcludedObject(table, obj);
+        const status = guidanceStatus(table, ctx.config.roles, isExcluded);
+        const notes = new Map((await stores.notes.listNotes()).map((n) => [n.id, n]));
+        const absent = new Set((await ctx.findAbsent()).keys());
+        const outline = (path: string) => {
+          const place = status.places.find((p) => p.path === path && p.object === 'folder');
+          if (place?.state !== 'present' || place.id === null) return null;
+          const input = { view: table, notes, config: ctx.config.roles, isExcluded, absent };
+          return buildTree(input, place.id, Infinity);
+        };
+        const entry = async (n: TreeNote): Promise<GuideEntry> => {
+          if (n.absent)
+            return { id: n.id, path: n.path, title: n.title, description: null, absent: true };
+          // Derived on read, never stored; reading text for a list logs nothing.
+          const stored = await ctx.loadStored(n.id, false);
+          const description =
+            stored === undefined ? null : markdown.noteDescription(render(stored, table));
+          return { id: n.id, path: n.path, title: n.title, description };
+        };
+        const [prefPlace, skillPlace] = GUIDANCE_PLACES.filter((p) => p.object === 'folder');
+        const prefTree = prefPlace ? outline(prefPlace.path) : null;
+        const skillTree = skillPlace ? outline(skillPlace.path) : null;
+        const preferences: GuideEntry[] = [];
+        for (const n of prefTree ? guideNotesIn(prefTree) : []) preferences.push(await entry(n));
+        const found = skillTree ? skillsIn(skillTree) : { skills: [], loose: [] };
+        const skills = [];
+        for (const s of found.skills) {
+          skills.push({ ...(await entry(s.note)), name: s.name, folder: s.folder, files: s.files });
+        }
+        return {
+          namesRevision: head,
+          instructions,
+          preferences,
+          skills,
+          looseSkillFiles: found.loose,
+          status,
+        };
       }),
 
     createGuidance: (opts: ChangeOptions = {}) =>

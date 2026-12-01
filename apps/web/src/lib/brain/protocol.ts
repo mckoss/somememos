@@ -39,6 +39,7 @@ export const ENGINE_METHODS = [
   'tree',
   'guidance',
   'createGuidance',
+  'guide',
   'createLink',
   'retargetLink',
   'deleteLink',
@@ -61,7 +62,8 @@ export const ENGINE_METHODS = [
 
 /**
  * Engine methods that change nothing: safe to retry when the tab that held
- * the brain closed mid-call. (`readNote` logs a read, so it is not here.)
+ * the brain closed mid-call. (`readNote` and `guide` log a read, so they
+ * are not here.)
  */
 export const READ_ONLY_METHODS: ReadonlySet<string> = new Set([
   'search',

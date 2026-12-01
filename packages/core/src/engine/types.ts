@@ -539,6 +539,73 @@ export interface GuidanceResult {
   readonly namesRevision: number;
 }
 
+/** `Engine.guide` options. */
+export interface GuideOptions {
+  /** Log a `read` event for the instructions note, as `readNote` does. Default true. */
+  readonly record?: boolean;
+}
+
+/** The owner's standing instructions (`AGENTS.md` by default), as a reader sees them. */
+export interface GuideInstructions {
+  readonly id: NoteId;
+  readonly path: string;
+  readonly title: string;
+  /** Its visible text (links by name); null when the text is not on this device (`absent`). */
+  readonly text: string | null;
+  /** True when its name came through sync and its text did not (`text-absent`). */
+  readonly absent: boolean;
+  /** The stored form's hash; null when absent. */
+  readonly hash: string | null;
+  /** True when a `read` event was logged for it. */
+  readonly recorded: boolean;
+}
+
+/** A preference (or a skill's `SKILL.md`) in `Engine.guide`'s lists: never more of its text than one line. */
+export interface GuideEntry {
+  readonly id: NoteId;
+  readonly path: string;
+  /** Its title (front matter, first heading or file name), as the outline shows it. */
+  readonly title: string;
+  /**
+   * One line, derived on read and never stored: its front matter's
+   * `description` (or `summary`), else its first paragraph's first sentence,
+   * cut to 200 characters on a word boundary (`markdown.noteDescription`).
+   * Null when it has neither, or its text is not on this device.
+   */
+  readonly description: string | null;
+  /** Present (true) when its text is not on this device (`text-absent`). */
+  readonly absent?: true;
+}
+
+/** A skill: a folder in `skills/` with a `SKILL.md`, which is the entry. */
+export interface GuideSkill extends GuideEntry {
+  /** The skill's name: its folder's name. */
+  readonly name: string;
+  /** Its folder's path (`skills/release`). */
+  readonly folder: string;
+  /** Other markdown in the skill's folder (at any depth), by path. */
+  readonly files: readonly string[];
+}
+
+/** `Engine.guide`: what an agent receives at the start of a session. */
+export interface GuideView {
+  /** The names revision it was read at (on the server, the mutation number). */
+  readonly namesRevision: number;
+  /**
+   * The root note the guide role names (`AGENTS.md` when it is one, else the
+   * first by name); null when there is none.
+   */
+  readonly instructions: GuideInstructions | null;
+  /** Guide notes in `preferences/` (at any depth), in name order: folders' notes before subfolders'. */
+  readonly preferences: readonly GuideEntry[];
+  /** Skills in `skills/`, by folder name. */
+  readonly skills: readonly GuideSkill[];
+  /** Markdown in `skills/` that belongs to no skill (no `SKILL.md` in its folder), by path. */
+  readonly looseSkillFiles: readonly string[];
+  /** Which places and patterns exist (`Engine.guidance`), to tell missing from empty. */
+  readonly status: GuidanceStatus;
+}
+
 // ---------------------------------------------------------------------------
 // Links: a second name for a note (PLAN.md section 4, "Links")
 
@@ -1057,6 +1124,14 @@ export interface Engine {
    * text (one change record, with `message`). Blocked places are left alone.
    */
   createGuidance(options?: ChangeOptions): Promise<GuidanceResult>;
+  /**
+   * What an agent reads at the start of a session (`somememos guide`): the
+   * instructions note's text, and the preferences and skills, each with one
+   * line. Reading the instructions logs one `read` event for that note, as
+   * `readNote` does (unless `record` is false); the lists log nothing.
+   * Excluded notes never appear.
+   */
+  guide(options?: GuideOptions): Promise<GuideView>;
 
   /** Gives `note` another name: a link at `path` (`a/CLAUDE.md`). */
   createLink(note: NoteRef, path: string, options?: ChangeOptions): Promise<LinkResult>;
